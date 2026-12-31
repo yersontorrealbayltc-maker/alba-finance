@@ -1,17 +1,45 @@
-import React from 'react';
-import { Link, useLocation } from 'react-router-dom';
-import { Dumbbell, LogOut, ShieldCheck, Store, UserCheck, Wallet } from 'lucide-react';
+import React, { useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import {
+  ArrowLeftRight,
+  CreditCard,
+  Dumbbell,
+  LogOut,
+  ShieldCheck,
+  Store,
+  UserCheck,
+  Wallet,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export const Navbar: React.FC = () => {
-  const { firebaseUser, profile, effectiveRole, logout } = useAuth();
+  const { firebaseUser, profile, effectiveRole, logout, switchAccount } = useAuth();
   const location = useLocation();
+  const navigate = useNavigate();
+  const [switching, setSwitching] = useState(false);
 
   const isActive = (path: string) => location.pathname === path;
 
+  const handleLogout = async () => {
+    await logout();
+    navigate('/', { replace: true });
+  };
+
+  const handleSwitchAccount = async () => {
+    setSwitching(true);
+    try {
+      const nextUser = await switchAccount();
+      if (nextUser) {
+        navigate('/', { replace: true });
+      }
+    } finally {
+      setSwitching(false);
+    }
+  };
+
   return (
     <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-xl">
-      <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3 sm:px-6">
+      <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-6">
         <Link to="/" className="flex items-center gap-2.5">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500 to-amber-600 text-slate-950 shadow-lg shadow-orange-500/20">
             <Dumbbell className="h-5 w-5" />
@@ -28,19 +56,32 @@ export const Navbar: React.FC = () => {
         </Link>
 
         {firebaseUser && (
-          <nav className="flex items-center gap-1.5 sm:gap-2">
+          <nav className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             {effectiveRole === 'client' && (
-              <Link
-                to="/mi-cuenta"
-                className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
-                  isActive('/mi-cuenta')
-                    ? 'bg-orange-500 text-slate-950'
-                    : 'text-slate-300 hover:bg-slate-800/80'
-                }`}
-              >
-                <Wallet className="h-4 w-4" />
-                <span>Mi cuenta</span>
-              </Link>
+              <>
+                <Link
+                  to="/mi-cuenta"
+                  className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+                    isActive('/mi-cuenta')
+                      ? 'bg-orange-500 text-slate-950'
+                      : 'text-slate-300 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Wallet className="h-4 w-4" />
+                  <span>Mi cuenta</span>
+                </Link>
+                <Link
+                  to="/mi-credito"
+                  className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+                    isActive('/mi-credito')
+                      ? 'bg-orange-500 text-slate-950'
+                      : 'text-slate-300 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <CreditCard className="h-4 w-4" />
+                  <span>Mi crédito</span>
+                </Link>
+              </>
             )}
 
             {(effectiveRole === 'staff' || effectiveRole === 'owner') && (
@@ -87,12 +128,23 @@ export const Navbar: React.FC = () => {
 
             <button
               type="button"
-              onClick={logout}
-              title="Cerrar sesión"
-              className="flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-rose-500/40 hover:text-rose-300"
+              disabled={switching}
+              onClick={handleSwitchAccount}
+              title="Cerrar sesión y abrir con otra cuenta de Google"
+              className="flex items-center gap-1.5 rounded-xl border border-orange-500/35 bg-orange-500/10 px-3 py-2 text-xs font-semibold text-orange-300 transition hover:bg-orange-500/20 disabled:opacity-50"
             >
-              <LogOut className="h-4 w-4" />
-              <span className="hidden sm:inline">Salir</span>
+              <ArrowLeftRight className="h-3.5 w-3.5" />
+              <span>{switching ? 'Cambiando...' : 'Cambiar cuenta'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              title="Cerrar sesión"
+              className="flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-300 transition hover:border-rose-500/40 hover:text-rose-300"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Salir</span>
             </button>
           </nav>
         )}

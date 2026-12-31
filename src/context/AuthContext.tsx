@@ -13,6 +13,7 @@ interface AuthContextValue {
   standaloneUrl: string;
   effectiveRole: UserRole;
   signInWithGoogle: () => Promise<User | null>;
+  switchAccount: () => Promise<User | null>;
   logout: () => Promise<void>;
   clearAuthError: () => void;
 }
@@ -151,6 +152,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = async () => {
     await signOut(auth);
     setProfile(null);
+    setAuthError(null);
+  };
+
+  const switchAccount = async (): Promise<User | null> => {
+    await signOut(auth);
+    setProfile(null);
+    setAuthError(null);
+    googleProvider.setCustomParameters({ prompt: 'select_account' });
+    return signInWithGoogle();
   };
 
   const isBootstrapOwner =
@@ -171,6 +181,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         standaloneUrl,
         effectiveRole,
         signInWithGoogle,
+        switchAccount,
         logout,
         clearAuthError: () => setAuthError(null),
       }}
