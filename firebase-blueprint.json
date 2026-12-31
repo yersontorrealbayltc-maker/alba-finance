@@ -1,0 +1,249 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered user profile with role-based access control and KYC verification status",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "idNumber": { "type": "string", "maxLength": 40 },
+        "role": { "type": "string", "enum": ["client", "staff", "owner"] },
+        "verificationStatus": { "type": "string", "enum": ["pendiente", "aprobado", "rechazado"] },
+        "termsAccepted": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "email", "fullName", "phone", "idNumber", "role", "verificationStatus", "termsAccepted", "createdAt"]
+    },
+    "IdentityVerification": {
+      "title": "IdentityVerification",
+      "description": "Private KYC selfie and optional ID photo stored for staff/owner verification only",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "selfieDataUrl": { "type": "string", "maxLength": 250000 },
+        "idCardDataUrl": { "type": "string", "maxLength": 250000 },
+        "status": { "type": "string", "enum": ["pendiente", "aprobado", "rechazado"] },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "selfieDataUrl", "status", "submittedAt"]
+    },
+    "FiadoAccount": {
+      "title": "FiadoAccount",
+      "description": "Client credit account tracking limits, debt, due date, reputation, and modality period",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerEmail": { "type": "string", "maxLength": 200 },
+        "customerPhone": { "type": "string", "maxLength": 30 },
+        "creditLimit": { "type": "number" },
+        "currentDebt": { "type": "number" },
+        "availableCredit": { "type": "number" },
+        "creditStatus": { "type": "string", "enum": ["activa", "suspendida", "bloqueada", "mora_grave"] },
+        "paymentDueDate": { "type": "string", "maxLength": 64 },
+        "reliabilityLevel": { "type": "string", "enum": ["nuevo", "basico", "confiable", "preferencial"] },
+        "reputationTier": { "type": "string", "enum": ["bronce", "plata", "oro", "platino"] },
+        "onTimePayments": { "type": "number" },
+        "currentDelays": { "type": "number" },
+        "activeModality": { "type": "string", "maxLength": 32 },
+        "activePeriodKey": { "type": "string", "maxLength": 64 },
+        "lateFeeAppliedForPeriod": { "type": "boolean" },
+        "lastPaymentId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["customerId", "customerName", "creditLimit", "currentDebt", "availableCredit", "creditStatus", "reliabilityLevel", "reputationTier", "onTimePayments", "currentDelays", "updatedAt"]
+    },
+    "FiadoTransaction": {
+      "title": "FiadoTransaction",
+      "description": "Immutable financial debit, late fee, or audited forgiveness record",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "type": { "type": "string", "enum": ["sesion", "semana", "mensualidad", "mora", "condonacion"] },
+        "amount": { "type": "number" },
+        "description": { "type": "string", "maxLength": 240 },
+        "periodKey": { "type": "string", "maxLength": 64 },
+        "authorizedBy": { "type": "string", "maxLength": 128 },
+        "authorizedByEmail": { "type": "string", "maxLength": 200 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["pendiente", "saldada", "condonada"] },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["customerId", "customerName", "type", "amount", "description", "authorizedBy", "status", "createdAt"]
+    },
+    "FiadoPayment": {
+      "title": "FiadoPayment",
+      "description": "Immutable payment or installment receipt reducing client debt and entering gym cash",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["efectivo", "pago_movil", "zelle", "transferencia", "binance"] },
+        "receivedBy": { "type": "string", "maxLength": 128 },
+        "receivedByEmail": { "type": "string", "maxLength": 200 },
+        "receiptId": { "type": "string", "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["customerId", "customerName", "amount", "paymentMethod", "receivedBy", "receiptId", "createdAt"]
+    },
+    "ExtensionRequest": {
+      "title": "ExtensionRequest",
+      "description": "Client request for a payment due-date extension (prórroga)",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "requestedDays": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "currentDueDate": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["pendiente", "aprobada", "rechazada"] },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "reviewedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["customerId", "customerName", "requestedDays", "reason", "status", "createdAt"]
+    },
+    "CollectionReminder": {
+      "title": "CollectionReminder",
+      "description": "Logged collection reminder sent to a client before, on, or after due date",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 30 },
+        "channel": { "type": "string", "enum": ["whatsapp", "in_app", "email"] },
+        "stage": { "type": "string", "maxLength": 64 },
+        "amountDue": { "type": "number" },
+        "dueDate": { "type": "string", "maxLength": 64 },
+        "message": { "type": "string", "maxLength": 600 },
+        "sentBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["customerId", "customerName", "channel", "stage", "amountDue", "message", "sentBy", "createdAt"]
+    },
+    "GymCreditConfig": {
+      "title": "GymCreditConfig",
+      "description": "Configurable tariffs, credit limits per level, global credit cap, and late fee rules",
+      "type": "object",
+      "properties": {
+        "sessionPrice": { "type": "number" },
+        "weekPrice": { "type": "number" },
+        "monthPrice": { "type": "number" },
+        "limits": { "type": "object" },
+        "globalCreditPercent": { "type": "number" },
+        "avgMonthlyIncome": { "type": "number" },
+        "lateFeeAmount": { "type": "number" },
+        "graceDays": { "type": "number" },
+        "suspendAfterDays": { "type": "number" },
+        "blockAfterDays": { "type": "number" },
+        "allowWeeklyOnCredit": { "type": "boolean" },
+        "allowMonthlyOnCredit": { "type": "boolean" },
+        "reminderBeforeEnabled": { "type": "boolean" },
+        "reminderDueDayEnabled": { "type": "boolean" },
+        "reminderAfterEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["sessionPrice", "weekPrice", "monthPrice", "globalCreditPercent", "avgMonthlyIncome", "lateFeeAmount"]
+    },
+    "FinanceLedgerEntry": {
+      "title": "FinanceLedgerEntry",
+      "description": "Owner-only real cash income and gym expense entries (strictly separated from pending fiados)",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["ingreso", "gasto"] },
+        "category": { "type": "string", "maxLength": 80 },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pagado", "pendiente"] },
+        "description": { "type": "string", "maxLength": 240 },
+        "date": { "type": "string", "maxLength": 32 },
+        "linkedPaymentId": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["kind", "category", "amount", "status", "description", "date", "createdBy", "createdAt"]
+    },
+    "FinanceDistributionConfig": {
+      "title": "FinanceDistributionConfig",
+      "description": "Owner-only cash allocation percentages (personal, gym, emergency reserve) and custom categories",
+      "type": "object",
+      "properties": {
+        "personalPercent": { "type": "number" },
+        "gymPercent": { "type": "number" },
+        "reservePercent": { "type": "number" },
+        "customIncomeCategories": { "type": "array" },
+        "customExpenseCategories": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["personalPercent", "gymPercent", "reservePercent"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable administrative audit trail for credits, payments, forgiveness, and role changes",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["actorUid", "actorEmail", "action", "targetId", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "User profiles with strict RBAC roles"
+    },
+    "/identity_verifications/{userId}": {
+      "schema": "IdentityVerification",
+      "description": "Private KYC selfie and ID photos"
+    },
+    "/fiado_accounts/{customerId}": {
+      "schema": "FiadoAccount",
+      "description": "Per-client smart credit accounts"
+    },
+    "/fiado_transactions/{txId}": {
+      "schema": "FiadoTransaction",
+      "description": "Immutable credit debits, late fees, and audited forgiveness records"
+    },
+    "/fiado_payments/{paymentId}": {
+      "schema": "FiadoPayment",
+      "description": "Immutable payment and installment receipts"
+    },
+    "/extension_requests/{requestId}": {
+      "schema": "ExtensionRequest",
+      "description": "Client due-date extension requests"
+    },
+    "/collection_reminders/{reminderId}": {
+      "schema": "CollectionReminder",
+      "description": "Smart collection reminder logs"
+    },
+    "/gym_credit_config/{configId}": {
+      "schema": "GymCreditConfig",
+      "description": "Gym tariffs, credit levels, and global credit cap"
+    },
+    "/alba_finance_ledger/{entryId}": {
+      "schema": "FinanceLedgerEntry",
+      "description": "Owner-only real cash income and expense ledger"
+    },
+    "/alba_finance_settings/{settingId}": {
+      "schema": "FinanceDistributionConfig",
+      "description": "Owner-only income distribution and custom categories"
+    },
+    "/audit_logs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Immutable audit log readable only by owner"
+    }
+  }
+}

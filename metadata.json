@@ -1,0 +1,5 @@
+{
+  "name": "Alba Finance",
+  "description": "Aplicación independiente de fiados inteligentes (tipo Cashea) y control financiero privado (tipo Treinta) para Alba Fitness.",
+  "requestFramePermissions": ["camera"]
+}

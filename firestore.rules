@@ -1,0 +1,579 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - users/{userId}: { uid: string, email: string, fullName: string(<=120), phone: string(<=30), idNumber: string(<=40), role: 'client'|'staff'|'owner', verificationStatus: 'pendiente'|'aprobado'|'rechazado', termsAccepted: bool, createdAt: string, updatedAt: string }
+// - identity_verifications/{userId}: { uid: string, selfieDataUrl: string(<=260000), idCardDataUrl?: string(<=260000), status: 'pendiente'|'aprobado'|'rechazado', submittedAt: string, reviewedBy?: string, reviewedAt?: string }
+// - fiado_accounts/{customerId}: { customerId: string, customerName: string, customerEmail: string, customerPhone: string, creditLimit: number(0..1000), currentDebt: number(0..1000), availableCredit: number(0..creditLimit), creditStatus: 'activa'|'suspendida'|'bloqueada'|'mora_grave', paymentDueDate: string|null, reliabilityLevel: 'nuevo'|'basico'|'confiable'|'preferencial', reputationTier: 'bronce'|'plata'|'oro'|'platino', onTimePayments: number(>=0), currentDelays: number(>=0), activeModality: string|null, activePeriodKey: string|null, lateFeeAppliedForPeriod: bool, lastPaymentId?: string|null, updatedAt: string }
+// - fiado_transactions/{txId}: immutable { customerId, customerName, type: 'sesion'|'semana'|'mensualidad'|'mora'|'condonacion', amount(>0), description, periodKey, authorizedBy, authorizedByEmail, reason?, status, createdAt }
+// - fiado_payments/{paymentId}: immutable { customerId, customerName, amount(>0), paymentMethod, receivedBy, receivedByEmail, receiptId, notes?, createdAt }
+// - extension_requests/{requestId}: { customerId, customerName, requestedDays(1..14), reason, currentDueDate, status, reviewedBy?, createdAt, reviewedAt? }
+// - collection_reminders/{reminderId}: immutable { customerId, customerName, customerPhone, channel, stage, amountDue(>0), dueDate, message, sentBy, createdAt }
+// - gym_credit_config/{configId}: tariffs, level limits, globalCreditPercent, avgMonthlyIncome, lateFeeAmount, toggles
+// - alba_finance_ledger/{entryId}: owner-only real cash income/expense entries
+// - alba_finance_settings/{settingId}: owner-only cash distribution percentages and custom categories
+// - audit_logs/{logId}: immutable audit trail (owner reads, staff/owner appends)
+//
+// Access Matrix:
+// - users: get/list -> self or staff/owner; create -> self (role='client', verificationStatus='pendiente', verified email) or owner bootstrap; update -> owner (all except uid/email/createdAt), staff (verificationStatus/updatedAt on client docs only), self (profile fields only); delete -> never
+// - identity_verifications: get/list -> self or staff/owner; create -> self (status='pendiente', no review fields); update -> staff/owner (reviewedBy == auth.uid, reviewedAt required); delete -> never
+// - fiado_accounts: get/list -> self or staff/owner; create -> self with strict zero/null defaults or owner; update -> owner (full control), staff (only atomic fiado increase coupled to brand-new fiado_transactions with matching amount, atomic payment decrease coupled to brand-new fiado_payments with matching amount and derived level/tier, or initial KYC limit matching config on zero-debt account); delete -> never
+// - fiado_transactions: get/list -> staff/owner or self (customerId); create -> staff/owner with verified email attribution (condonacion restricted to owner); update/delete -> never (immutable)
+// - fiado_payments: get/list -> staff/owner or self (customerId); create -> staff/owner with verified email attribution; update/delete -> never (immutable)
+// - extension_requests: get/list -> staff/owner or self (customerId); create -> self (status='pendiente', no review fields); update -> owner (reviewedBy == auth.uid, reviewedAt required); delete -> never
+// - collection_reminders: get/list -> staff/owner or self (customerId); create -> staff/owner; update/delete -> never
+// - gym_credit_config: get -> authenticated ('default' only) or staff/owner; list -> staff/owner; create/update -> owner; delete -> never
+// - alba_finance_ledger: get/list/create/update -> owner ONLY; delete -> never
+// - alba_finance_settings: get/list/create/update -> owner ONLY; delete -> never
+// - audit_logs: get/list -> owner ONLY; create -> staff/owner with verified email attribution; update/delete -> never
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSelf(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isOwner() {
+      return isAuthenticated()
+        && request.auth.token.email == 'yersontorrealbayltc@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function hasVerifiedEmail(email) {
+      return isAuthenticated()
+        && request.auth.token.email_verified == true
+        && email == request.auth.token.email;
+    }
+
+    function isStaff() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'staff';
+    }
+
+    function isAuthorizedStaff() {
+      return isOwner() || isStaff();
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() <= 200
+        && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function approxEqual(a, b) {
+      return a >= b - 0.01 && a <= b + 0.01;
+    }
+
+    function isConsistentAvailableCredit(data) {
+      return (data.creditLimit >= data.currentDebt && approxEqual(data.availableCredit, data.creditLimit - data.currentDebt))
+        || (data.creditLimit < data.currentDebt && data.availableCredit == 0);
+    }
+
+    function matchesConfiguredLimit(level, limitVal) {
+      return (exists(/databases/$(database)/documents/gym_credit_config/default)
+          && limitVal == get(/databases/$(database)/documents/gym_credit_config/default).data.limits[level])
+        || (!exists(/databases/$(database)/documents/gym_credit_config/default)
+          && ((level == 'nuevo' && limitVal == 0)
+            || (level == 'basico' && limitVal == 3)
+            || (level == 'confiable' && limitVal == 5)
+            || (level == 'preferencial' && limitVal == 10)));
+    }
+
+    function matchesDerivedReputation(onTime, level, tier) {
+      return (onTime >= 12 && level == 'preferencial' && tier == 'platino')
+        || (onTime >= 6 && onTime < 12 && level == 'confiable' && tier == 'oro')
+        || (onTime >= 3 && onTime < 6 && level == 'basico' && tier == 'plata')
+        || (onTime < 3 && level == 'nuevo' && tier == 'bronce');
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'fullName', 'phone', 'idNumber',
+          'role', 'verificationStatus', 'termsAccepted', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'fullName', 'phone', 'idNumber',
+          'role', 'verificationStatus', 'termsAccepted', 'createdAt', 'updatedAt'
+        ])
+        && isNonEmptyString(data.uid, 128)
+        && isValidEmail(data.email)
+        && isNonEmptyString(data.fullName, 120)
+        && data.phone is string && data.phone.size() <= 30
+        && isNonEmptyString(data.idNumber, 40)
+        && data.role in ['client', 'staff', 'owner']
+        && data.verificationStatus in ['pendiente', 'aprobado', 'rechazado']
+        && data.termsAccepted is bool
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidVerification(data) {
+      return data.keys().hasAll(['uid', 'selfieDataUrl', 'status', 'submittedAt'])
+        && data.keys().hasOnly(['uid', 'selfieDataUrl', 'idCardDataUrl', 'status', 'submittedAt', 'reviewedBy', 'reviewedAt'])
+        && isNonEmptyString(data.uid, 128)
+        && isNonEmptyString(data.selfieDataUrl, 260000)
+        && isOptionalString(data, 'idCardDataUrl', 260000)
+        && data.status in ['pendiente', 'aprobado', 'rechazado']
+        && isNonEmptyString(data.submittedAt, 64)
+        && isOptionalString(data, 'reviewedBy', 128)
+        && isOptionalString(data, 'reviewedAt', 64);
+    }
+
+    function isValidFiadoAccount(data) {
+      return data.keys().hasAll([
+          'customerId', 'customerName', 'customerEmail', 'customerPhone',
+          'creditLimit', 'currentDebt', 'availableCredit', 'creditStatus',
+          'paymentDueDate', 'reliabilityLevel', 'reputationTier',
+          'onTimePayments', 'currentDelays', 'activeModality',
+          'activePeriodKey', 'lateFeeAppliedForPeriod', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'customerId', 'customerName', 'customerEmail', 'customerPhone',
+          'creditLimit', 'currentDebt', 'availableCredit', 'creditStatus',
+          'paymentDueDate', 'reliabilityLevel', 'reputationTier',
+          'onTimePayments', 'currentDelays', 'activeModality',
+          'activePeriodKey', 'lateFeeAppliedForPeriod', 'lastPaymentId', 'updatedAt'
+        ])
+        && isNonEmptyString(data.customerId, 128)
+        && isNonEmptyString(data.customerName, 120)
+        && data.customerEmail is string && data.customerEmail.size() <= 200
+        && data.customerPhone is string && data.customerPhone.size() <= 30
+        && data.creditLimit is number && data.creditLimit >= 0 && data.creditLimit <= 1000
+        && data.currentDebt is number && data.currentDebt >= 0 && data.currentDebt <= 1000
+        && data.availableCredit is number && data.availableCredit >= 0 && data.availableCredit <= data.creditLimit
+        && data.creditStatus in ['activa', 'suspendida', 'bloqueada', 'mora_grave']
+        && isNullableString(data.paymentDueDate, 64)
+        && data.reliabilityLevel in ['nuevo', 'basico', 'confiable', 'preferencial']
+        && data.reputationTier in ['bronce', 'plata', 'oro', 'platino']
+        && data.onTimePayments is number && data.onTimePayments >= 0 && data.onTimePayments <= 10000
+        && data.currentDelays is number && data.currentDelays >= 0 && data.currentDelays <= 1000
+        && isNullableString(data.activeModality, 32)
+        && isNullableString(data.activePeriodKey, 64)
+        && data.lateFeeAppliedForPeriod is bool
+        && (!('lastPaymentId' in data) || isNullableString(data.lastPaymentId, 128))
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidStaffKycLimitUpdate() {
+      return isStaff()
+        && resource.data.currentDebt == 0
+        && request.resource.data.currentDebt == 0
+        && areImmutableFieldsUnchanged([
+          'customerId', 'customerName', 'customerEmail', 'customerPhone',
+          'currentDebt', 'creditStatus', 'paymentDueDate', 'reputationTier',
+          'onTimePayments', 'currentDelays', 'activeModality',
+          'activePeriodKey', 'lateFeeAppliedForPeriod', 'lastPaymentId'
+        ])
+        && request.resource.data.reliabilityLevel in ['nuevo', 'basico', 'confiable']
+        && matchesConfiguredLimit(request.resource.data.reliabilityLevel, request.resource.data.creditLimit)
+        && request.resource.data.availableCredit == request.resource.data.creditLimit;
+    }
+
+    function isValidStaffFiadoIncrease(customerId) {
+      return isStaff()
+        && resource.data.creditStatus == 'activa'
+        && request.resource.data.currentDebt > resource.data.currentDebt
+        && request.resource.data.currentDebt <= resource.data.creditLimit
+        && isConsistentAvailableCredit(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'customerId', 'customerName', 'customerEmail', 'customerPhone',
+          'creditLimit', 'creditStatus', 'reliabilityLevel', 'reputationTier',
+          'onTimePayments', 'currentDelays', 'lateFeeAppliedForPeriod', 'lastPaymentId'
+        ])
+        && (resource.data.paymentDueDate == null || request.resource.data.paymentDueDate == resource.data.paymentDueDate)
+        && request.resource.data.activePeriodKey is string
+        && !exists(/databases/$(database)/documents/fiado_transactions/$(('TX_' + customerId + '_' + request.resource.data.activePeriodKey)))
+        && existsAfter(/databases/$(database)/documents/fiado_transactions/$(('TX_' + customerId + '_' + request.resource.data.activePeriodKey)))
+        && getAfter(/databases/$(database)/documents/fiado_transactions/$(('TX_' + customerId + '_' + request.resource.data.activePeriodKey))).data.customerId == customerId
+        && getAfter(/databases/$(database)/documents/fiado_transactions/$(('TX_' + customerId + '_' + request.resource.data.activePeriodKey))).data.authorizedBy == request.auth.uid
+        && getAfter(/databases/$(database)/documents/fiado_transactions/$(('TX_' + customerId + '_' + request.resource.data.activePeriodKey))).data.type in ['sesion', 'semana', 'mensualidad']
+        && approxEqual(
+          request.resource.data.currentDebt - resource.data.currentDebt,
+          getAfter(/databases/$(database)/documents/fiado_transactions/$(('TX_' + customerId + '_' + request.resource.data.activePeriodKey))).data.amount
+        );
+    }
+
+    function isValidStaffPaymentDecrease(customerId) {
+      return isStaff()
+        && request.resource.data.currentDebt < resource.data.currentDebt
+        && isConsistentAvailableCredit(request.resource.data)
+        && areImmutableFieldsUnchanged(['customerId', 'customerName', 'customerEmail', 'customerPhone'])
+        && request.resource.data.lastPaymentId is string
+        && request.resource.data.lastPaymentId.size() > 0
+        && !exists(/databases/$(database)/documents/fiado_payments/$(request.resource.data.lastPaymentId))
+        && existsAfter(/databases/$(database)/documents/fiado_payments/$(request.resource.data.lastPaymentId))
+        && getAfter(/databases/$(database)/documents/fiado_payments/$(request.resource.data.lastPaymentId)).data.customerId == customerId
+        && getAfter(/databases/$(database)/documents/fiado_payments/$(request.resource.data.lastPaymentId)).data.receivedBy == request.auth.uid
+        && approxEqual(
+          resource.data.currentDebt - request.resource.data.currentDebt,
+          getAfter(/databases/$(database)/documents/fiado_payments/$(request.resource.data.lastPaymentId)).data.amount
+        )
+        && (
+          (request.resource.data.currentDebt > 0
+            && areImmutableFieldsUnchanged([
+              'creditLimit', 'creditStatus', 'paymentDueDate', 'reliabilityLevel',
+              'reputationTier', 'onTimePayments', 'currentDelays',
+              'activeModality', 'activePeriodKey', 'lateFeeAppliedForPeriod'
+            ]))
+          || (request.resource.data.currentDebt == 0
+            && request.resource.data.creditStatus == 'activa'
+            && request.resource.data.paymentDueDate == null
+            && request.resource.data.activeModality == null
+            && request.resource.data.activePeriodKey == null
+            && request.resource.data.lateFeeAppliedForPeriod == false
+            && request.resource.data.currentDelays == 0
+            && request.resource.data.onTimePayments >= resource.data.onTimePayments
+            && request.resource.data.onTimePayments <= resource.data.onTimePayments + 1
+            && matchesDerivedReputation(
+              request.resource.data.onTimePayments,
+              request.resource.data.reliabilityLevel,
+              request.resource.data.reputationTier
+            )
+            && (request.resource.data.creditLimit == resource.data.creditLimit
+              || matchesConfiguredLimit(request.resource.data.reliabilityLevel, request.resource.data.creditLimit)))
+        );
+    }
+
+    function isValidFiadoTransaction(data) {
+      return data.keys().hasAll([
+          'customerId', 'customerName', 'type', 'amount', 'description',
+          'periodKey', 'authorizedBy', 'authorizedByEmail', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'customerId', 'customerName', 'type', 'amount', 'description',
+          'periodKey', 'authorizedBy', 'authorizedByEmail', 'reason', 'status', 'createdAt'
+        ])
+        && isNonEmptyString(data.customerId, 128)
+        && isNonEmptyString(data.customerName, 120)
+        && data.type in ['sesion', 'semana', 'mensualidad', 'mora', 'condonacion']
+        && data.amount is number && data.amount > 0 && data.amount <= 500
+        && isNonEmptyString(data.description, 240)
+        && isNonEmptyString(data.periodKey, 64)
+        && isNonEmptyString(data.authorizedBy, 128)
+        && isValidEmail(data.authorizedByEmail)
+        && isOptionalString(data, 'reason', 300)
+        && data.status in ['pendiente', 'saldada', 'condonada']
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidFiadoPayment(data) {
+      return data.keys().hasAll([
+          'customerId', 'customerName', 'amount', 'paymentMethod',
+          'receivedBy', 'receivedByEmail', 'receiptId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'customerId', 'customerName', 'amount', 'paymentMethod',
+          'receivedBy', 'receivedByEmail', 'receiptId', 'notes', 'createdAt'
+        ])
+        && isNonEmptyString(data.customerId, 128)
+        && isNonEmptyString(data.customerName, 120)
+        && data.amount is number && data.amount > 0 && data.amount <= 500
+        && data.paymentMethod in ['efectivo', 'pago_movil', 'zelle', 'transferencia', 'binance']
+        && isNonEmptyString(data.receivedBy, 128)
+        && isValidEmail(data.receivedByEmail)
+        && isNonEmptyString(data.receiptId, 64)
+        && isOptionalString(data, 'notes', 240)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidExtensionRequest(data) {
+      return data.keys().hasAll([
+          'customerId', 'customerName', 'requestedDays', 'reason',
+          'currentDueDate', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'customerId', 'customerName', 'requestedDays', 'reason',
+          'currentDueDate', 'status', 'reviewedBy', 'createdAt', 'reviewedAt'
+        ])
+        && isNonEmptyString(data.customerId, 128)
+        && isNonEmptyString(data.customerName, 120)
+        && data.requestedDays is number && data.requestedDays >= 1 && data.requestedDays <= 14
+        && isNonEmptyString(data.reason, 300)
+        && isNullableString(data.currentDueDate, 64)
+        && data.status in ['pendiente', 'aprobada', 'rechazada']
+        && isOptionalString(data, 'reviewedBy', 128)
+        && isNonEmptyString(data.createdAt, 64)
+        && isOptionalString(data, 'reviewedAt', 64);
+    }
+
+    function isValidCollectionReminder(data) {
+      return data.keys().hasAll([
+          'customerId', 'customerName', 'customerPhone', 'channel',
+          'stage', 'amountDue', 'dueDate', 'message', 'sentBy', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'customerId', 'customerName', 'customerPhone', 'channel',
+          'stage', 'amountDue', 'dueDate', 'message', 'sentBy', 'createdAt'
+        ])
+        && isNonEmptyString(data.customerId, 128)
+        && isNonEmptyString(data.customerName, 120)
+        && data.customerPhone is string && data.customerPhone.size() <= 30
+        && data.channel in ['whatsapp', 'in_app', 'email']
+        && isNonEmptyString(data.stage, 80)
+        && data.amountDue is number && data.amountDue > 0 && data.amountDue <= 1000
+        && isNullableString(data.dueDate, 64)
+        && isNonEmptyString(data.message, 600)
+        && isNonEmptyString(data.sentBy, 128)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidGymCreditConfig(data) {
+      return data.keys().hasAll([
+          'sessionPrice', 'weekPrice', 'monthPrice', 'limits',
+          'globalCreditPercent', 'avgMonthlyIncome', 'lateFeeAmount',
+          'graceDays', 'suspendAfterDays', 'blockAfterDays',
+          'allowWeeklyOnCredit', 'allowMonthlyOnCredit',
+          'reminderBeforeEnabled', 'reminderDueDayEnabled', 'reminderAfterEnabled', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionPrice', 'weekPrice', 'monthPrice', 'limits',
+          'globalCreditPercent', 'avgMonthlyIncome', 'lateFeeAmount',
+          'graceDays', 'suspendAfterDays', 'blockAfterDays',
+          'allowWeeklyOnCredit', 'allowMonthlyOnCredit',
+          'reminderBeforeEnabled', 'reminderDueDayEnabled', 'reminderAfterEnabled', 'updatedAt'
+        ])
+        && data.sessionPrice is number && data.sessionPrice > 0 && data.sessionPrice <= 100
+        && data.weekPrice is number && data.weekPrice > 0 && data.weekPrice <= 200
+        && data.monthPrice is number && data.monthPrice > 0 && data.monthPrice <= 500
+        && data.limits is map
+        && data.limits.keys().hasAll(['nuevo', 'basico', 'confiable', 'preferencial'])
+        && data.limits.keys().hasOnly(['nuevo', 'basico', 'confiable', 'preferencial'])
+        && data.limits.nuevo is number && data.limits.nuevo >= 0 && data.limits.nuevo <= 500
+        && data.limits.basico is number && data.limits.basico >= 0 && data.limits.basico <= 500
+        && data.limits.confiable is number && data.limits.confiable >= 0 && data.limits.confiable <= 500
+        && data.limits.preferencial is number && data.limits.preferencial >= 0 && data.limits.preferencial <= 500
+        && data.globalCreditPercent is number && data.globalCreditPercent >= 1 && data.globalCreditPercent <= 50
+        && data.avgMonthlyIncome is number && data.avgMonthlyIncome >= 0 && data.avgMonthlyIncome <= 100000
+        && data.lateFeeAmount is number && data.lateFeeAmount >= 0 && data.lateFeeAmount <= 50
+        && data.graceDays is number && data.graceDays >= 0 && data.graceDays <= 30
+        && data.suspendAfterDays is number && data.suspendAfterDays >= 1 && data.suspendAfterDays <= 30
+        && data.blockAfterDays is number && data.blockAfterDays >= 1 && data.blockAfterDays <= 60
+        && data.allowWeeklyOnCredit is bool
+        && data.allowMonthlyOnCredit is bool
+        && data.reminderBeforeEnabled is bool
+        && data.reminderDueDayEnabled is bool
+        && data.reminderAfterEnabled is bool
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidLedgerEntry(data) {
+      return data.keys().hasAll([
+          'kind', 'category', 'amount', 'status', 'description',
+          'date', 'createdBy', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'kind', 'category', 'amount', 'status', 'description',
+          'date', 'linkedPaymentId', 'createdBy', 'createdAt'
+        ])
+        && data.kind in ['ingreso', 'gasto']
+        && isNonEmptyString(data.category, 80)
+        && data.amount is number && data.amount > 0 && data.amount <= 100000
+        && data.status in ['pagado', 'pendiente']
+        && isNonEmptyString(data.description, 240)
+        && isNonEmptyString(data.date, 32)
+        && isOptionalString(data, 'linkedPaymentId', 128)
+        && isNonEmptyString(data.createdBy, 128)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidDistributionConfig(data) {
+      return data.keys().hasAll([
+          'personalPercent', 'gymPercent', 'reservePercent',
+          'customIncomeCategories', 'customExpenseCategories', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'personalPercent', 'gymPercent', 'reservePercent',
+          'customIncomeCategories', 'customExpenseCategories', 'updatedAt'
+        ])
+        && data.personalPercent is number && data.personalPercent >= 0 && data.personalPercent <= 100
+        && data.gymPercent is number && data.gymPercent >= 0 && data.gymPercent <= 100
+        && data.reservePercent is number && data.reservePercent >= 0 && data.reservePercent <= 100
+        && data.personalPercent + data.gymPercent + data.reservePercent == 100
+        && data.customIncomeCategories is list && data.customIncomeCategories.size() <= 30
+        && data.customExpenseCategories is list && data.customExpenseCategories.size() <= 30
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['actorUid', 'actorEmail', 'action', 'targetId', 'details', 'createdAt'])
+        && data.keys().hasOnly(['actorUid', 'actorEmail', 'action', 'targetId', 'details', 'createdAt'])
+        && isNonEmptyString(data.actorUid, 128)
+        && isValidEmail(data.actorEmail)
+        && isNonEmptyString(data.action, 80)
+        && isNonEmptyString(data.targetId, 128)
+        && isNonEmptyString(data.details, 400)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    match /users/{userId} {
+      allow get, list: if isSelf(userId) || isAuthorizedStaff();
+      allow create: if isSelf(userId)
+        && isValidUser(request.resource.data)
+        && request.resource.data.uid == userId
+        && hasVerifiedEmail(request.resource.data.email)
+        && (
+          (isOwner() && request.resource.data.role == 'owner' && request.resource.data.verificationStatus == 'aprobado')
+          || (!isOwner() && request.resource.data.role == 'client' && request.resource.data.verificationStatus == 'pendiente')
+        );
+      allow update: if isValidUser(request.resource.data)
+        && areImmutableFieldsUnchanged(['uid', 'email', 'createdAt'])
+        && (
+          isOwner()
+          || (isStaff()
+              && resource.data.role == 'client'
+              && areImmutableFieldsUnchanged(['role', 'fullName', 'phone', 'idNumber', 'termsAccepted'])
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['verificationStatus', 'updatedAt']))
+          || (isSelf(userId) && areImmutableFieldsUnchanged(['role', 'verificationStatus', 'termsAccepted']))
+        );
+      allow delete: if false;
+    }
+
+    match /identity_verifications/{userId} {
+      allow get, list: if isSelf(userId) || isAuthorizedStaff();
+      allow create: if isSelf(userId)
+        && isValidVerification(request.resource.data)
+        && request.resource.data.uid == userId
+        && request.resource.data.status == 'pendiente'
+        && !('reviewedBy' in request.resource.data)
+        && !('reviewedAt' in request.resource.data);
+      allow update: if isAuthorizedStaff()
+        && isValidVerification(request.resource.data)
+        && areImmutableFieldsUnchanged(['uid', 'selfieDataUrl', 'idCardDataUrl', 'submittedAt'])
+        && request.resource.data.reviewedBy == request.auth.uid
+        && 'reviewedAt' in request.resource.data;
+      allow delete: if false;
+    }
+
+    match /fiado_accounts/{customerId} {
+      allow get, list: if isSelf(customerId) || isAuthorizedStaff();
+      allow create: if isValidFiadoAccount(request.resource.data)
+        && request.resource.data.customerId == customerId
+        && (
+          isOwner()
+          || (isSelf(customerId)
+              && request.resource.data.creditLimit == 0
+              && request.resource.data.currentDebt == 0
+              && request.resource.data.availableCredit == 0
+              && request.resource.data.creditStatus == 'activa'
+              && request.resource.data.paymentDueDate == null
+              && request.resource.data.reliabilityLevel == 'nuevo'
+              && request.resource.data.reputationTier == 'bronce'
+              && request.resource.data.onTimePayments == 0
+              && request.resource.data.currentDelays == 0
+              && request.resource.data.activeModality == null
+              && request.resource.data.activePeriodKey == null
+              && request.resource.data.lateFeeAppliedForPeriod == false
+              && (!('lastPaymentId' in request.resource.data) || request.resource.data.lastPaymentId == null))
+        );
+      allow update: if isValidFiadoAccount(request.resource.data)
+        && areImmutableFieldsUnchanged(['customerId'])
+        && (
+          isOwner()
+          || isValidStaffKycLimitUpdate()
+          || isValidStaffFiadoIncrease(customerId)
+          || isValidStaffPaymentDecrease(customerId)
+        );
+      allow delete: if false;
+    }
+
+    match /fiado_transactions/{txId} {
+      allow get: if isAuthorizedStaff() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
+      allow list: if isAuthorizedStaff() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow create: if isAuthorizedStaff()
+        && isValidFiadoTransaction(request.resource.data)
+        && request.resource.data.authorizedBy == request.auth.uid
+        && hasVerifiedEmail(request.resource.data.authorizedByEmail)
+        && (isOwner() || request.resource.data.type != 'condonacion');
+      allow update, delete: if false;
+    }
+
+    match /fiado_payments/{paymentId} {
+      allow get: if isAuthorizedStaff() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
+      allow list: if isAuthorizedStaff() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow create: if isAuthorizedStaff()
+        && isValidFiadoPayment(request.resource.data)
+        && request.resource.data.receivedBy == request.auth.uid
+        && hasVerifiedEmail(request.resource.data.receivedByEmail);
+      allow update, delete: if false;
+    }
+
+    match /extension_requests/{requestId} {
+      allow get: if isAuthorizedStaff() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
+      allow list: if isAuthorizedStaff() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidExtensionRequest(request.resource.data)
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status == 'pendiente'
+        && !('reviewedBy' in request.resource.data)
+        && !('reviewedAt' in request.resource.data);
+      allow update: if isOwner()
+        && isValidExtensionRequest(request.resource.data)
+        && areImmutableFieldsUnchanged(['customerId', 'customerName', 'requestedDays', 'reason', 'currentDueDate', 'createdAt'])
+        && request.resource.data.reviewedBy == request.auth.uid
+        && 'reviewedAt' in request.resource.data;
+      allow delete: if false;
+    }
+
+    match /collection_reminders/{reminderId} {
+      allow get: if isAuthorizedStaff() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
+      allow list: if isAuthorizedStaff() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow create: if isAuthorizedStaff()
+        && isValidCollectionReminder(request.resource.data)
+        && request.resource.data.sentBy == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /gym_credit_config/{configId} {
+      allow get: if isAuthorizedStaff() || (isAuthenticated() && configId == 'default');
+      allow list: if isAuthorizedStaff();
+      allow create, update: if isOwner() && isValidGymCreditConfig(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /alba_finance_ledger/{entryId} {
+      allow get, list: if isOwner();
+      allow create: if isOwner()
+        && isValidLedgerEntry(request.resource.data)
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if isOwner()
+        && isValidLedgerEntry(request.resource.data)
+        && areImmutableFieldsUnchanged(['createdBy', 'createdAt']);
+      allow delete: if false;
+    }
+
+    match /alba_finance_settings/{settingId} {
+      allow get, list: if isOwner();
+      allow create, update: if isOwner() && isValidDistributionConfig(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow get, list: if isOwner();
+      allow create: if isAuthorizedStaff()
+        && isValidAuditLog(request.resource.data)
+        && request.resource.data.actorUid == request.auth.uid
+        && hasVerifiedEmail(request.resource.data.actorEmail);
+      allow update, delete: if false;
+    }
+  }
+}
