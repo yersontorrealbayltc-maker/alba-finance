@@ -1,0 +1,333 @@
+import express from 'express';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createAlbaCreditRouter } from '../server/albaCreditApi.js';
+
+// In-memory transactional Firestore test double for HTTP integration testing
+function createInMemoryFirestore() {
+  const store = new Map<string, Map<string, Record<string, unknown>>>();
+
+  function getCol(name: string) {
+    if (!store.has(name)) store.set(name, new Map());
+    return store.get(name)!;
+  }
+
+  function makeDocRef(colName: string, docId: string) {
+    return {
+      id: docId,
+      colName,
+      async get() {
+        const data = getCol(colName).get(docId);
+        return {
+          id: docId,
+          exists: Boolean(data),
+          data: () => (data ? structuredClone(data) : undefined),
+        };
+      },
+      async set(data: Record<string, unknown>) {
+        getCol(colName).set(docId, structuredClone(data));
+      },
+      async update(patch: Record<string, unknown>) {
+        const cur = getCol(colName).get(docId) || {};
+        getCol(colName).set(docId, { ...cur, ...structuredClone(patch) });
+      },
+    };
+  }
+
+  function makeQuery(
+    colName: string,
+    filters: { field: string; val: unknown }[] = [],
+    orderField?: string,
+    orderDir?: string,
+    lim?: number
+  ) {
+    return {
+      where(field: string, _op: string, val: unknown) {
+        return makeQuery(colName, [...filters, { field, val }], orderField, orderDir, lim);
+      },
+      orderBy(field: string, dir = 'asc') {
+        return makeQuery(colName, filters, field, dir, lim);
+      },
+      limit(n: number) {
+        return makeQuery(colName, filters, orderField, orderDir, n);
+      },
+      async get() {
+        let items = Array.from(getCol(colName).entries()).map(([id, data]) => ({
+          id,
+          data: () => structuredClone(data),
+          raw: data,
+        }));
+        for (const f of filters) {
+          items = items.filter((item) => item.raw[f.field] === f.val);
+        }
+        if (orderField) {
+          items.sort((a, b) => {
+            const av = String(a.raw[orderField] || '');
+            const bv = String(b.raw[orderField] || '');
+            return orderDir === 'desc' ? bv.localeCompare(av) : av.localeCompare(bv);
+          });
+        }
+        if (lim !== undefined) items = items.slice(0, lim);
+        return {
+          empty: items.length === 0,
+          docs: items,
+          forEach: (cb: (doc: { id: string; data: () => Record<string, unknown> }) => void) =>
+            items.forEach(cb),
+        };
+      },
+    };
+  }
+
+  const adminDb = {
+    collection(name: string) {
+      return {
+        doc(id?: string) {
+          const docId = id || `${name}_${Math.random().toString(36).slice(2, 10)}`;
+          return makeDocRef(name, docId);
+        },
+        async add(data: Record<string, unknown>) {
+          const docId = `${name}_${Math.random().toString(36).slice(2, 10)}`;
+          getCol(name).set(docId, structuredClone(data));
+          return { id: docId };
+        },
+        where(field: string, op: string, val: unknown) {
+          return makeQuery(name, [{ field, val }]);
+        },
+        orderBy(field: string, dir?: string) {
+          return makeQuery(name, [], field, dir);
+        },
+        async get() {
+          return makeQuery(name).get();
+        },
+      };
+    },
+    async runTransaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+      const tx = {
+        get: (target: { get: () => Promise<unknown> }) => target.get(),
+        set: (ref: { set: (d: Record<string, unknown>) => Promise<void> }, data: Record<string, unknown>) =>
+          ref.set(data),
+        update: (ref: { update: (d: Record<string, unknown>) => Promise<void> }, patch: Record<string, unknown>) =>
+          ref.update(patch),
+      };
+      return fn(tx);
+    },
+    _store: store,
+  };
+
+  return adminDb;
+}
+
+describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
+  const adminDb = createInMemoryFirestore();
+  let server: ReturnType<express.Express['listen']>;
+  let baseUrl = '';
+
+  const TOKENS: Record<string, { uid: string; email: string; email_verified: boolean }> = {
+    'owner-token': { uid: 'owner-1', email: 'yersontorrealbayltc@gmail.com', email_verified: true },
+    'client-token': { uid: 'client-1', email: 'cliente@example.com', email_verified: true },
+  };
+
+  beforeAll(async () => {
+    // Seed active bank account and client profile with Plata limit ($25)
+    await adminDb.collection('bank_accounts').doc('bank-1').set({
+      bankName: 'BDV',
+      accountHolder: 'Alba Fitness',
+      taxOrPersonalId: 'J-50123456-7',
+      accountNumberOrPhone: '04121234567',
+      accountType: 'pago_movil',
+      currency: 'VES',
+      instructions: 'Pago Móvil',
+      active: true,
+      updatedBy: 'owner-1',
+      updatedAt: '2026-12-31T00:00:00.000Z',
+    });
+    await adminDb.collection('credit_profiles').doc('client-1').set({
+      customerId: 'client-1',
+      customerName: 'Cliente Prueba',
+      customerEmail: 'cliente@example.com',
+      tierId: 'plata',
+      points: 20,
+      creditLimitCents: 3000,
+      usedCreditCents: 0,
+      availableCreditCents: 3000,
+      status: 'activo',
+      punctualPayments: 2,
+      latePayments: 0,
+      completedCredits: 0,
+      lastReviewedAt: '2026-12-31T00:00:00.000Z',
+    });
+
+    const app = express();
+    app.use(
+      '/api/alba-credit',
+      createAlbaCreditRouter({
+        getAdminServices: () => ({
+          adminAuth: {
+            async verifyIdToken(token: string) {
+              const decoded = TOKENS[token];
+              if (!decoded) throw new Error('Invalid token');
+              return decoded;
+            },
+          },
+          adminDb,
+        }),
+      })
+    );
+
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        if (addr && typeof addr === 'object') {
+          baseUrl = `http://127.0.0.1:${addr.port}/api/alba-credit`;
+        }
+        resolve();
+      });
+    });
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it('rechaza peticiones sin token con 401 y bloquea a clientes en POST /bcv/sync con 403', async () => {
+    const r401 = await fetch(`${baseUrl}/bcv/latest`);
+    expect(r401.status).toBe(401);
+
+    const r403 = await fetch(`${baseUrl}/bcv/sync`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ manualRate: 52.5 }),
+    });
+    expect(r403.status).toBe(403);
+  });
+
+  it('owner registra BCV oficial, consulta en feriado VE y ejecuta flujo completo contrato -> reporte -> lock duplicado -> confirmación + ledger cuadrado', async () => {
+    // 1. Owner registers official BCV rate for 2026-12-31
+    const bcvRes = await fetch(`${baseUrl}/bcv/sync`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ manualRate: 52.5, effectiveDate: '2026-12-31' }),
+    });
+    expect(bcvRes.status).toBe(200);
+
+    // 2. Holiday fallback check (2027-01-01 is Venezuela holiday)
+    const holidayQuote = await fetch(`${baseUrl}/bcv/latest?usdCents=690&date=2027-01-01`, {
+      headers: { Authorization: 'Bearer client-token' },
+    }).then((r) => r.json());
+    expect(holidayQuote.available).toBe(true);
+    expect(holidayQuote.usedWeekendHolidayFallback).toBe(true);
+    expect(holidayQuote.vesCents).toBe(36225); // 6.90 * 52.50 = 362.25 VES
+
+    // 3. Owner originates 3-installment contract ($18 + 15% = $20.70 -> 3x $6.90)
+    const contractRes = await fetch(`${baseUrl}/contracts`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerId: 'client-1',
+        serviceModality: 'mensualidad',
+        servicePeriodKey: 'MES-2027-01',
+        cashPriceCents: 1800,
+        installmentCount: 3,
+        dueDates: ['2027-01-10', '2027-01-20', '2027-01-30'],
+        acceptedByCustomerAt: '2026-12-31T12:00:00.000Z',
+        idempotencyKey: 'http-idem-1',
+      }),
+    });
+    expect(contractRes.status).toBe(201);
+    const created = await contractRes.json();
+    expect(created.contract.totalFinancedCents).toBe(2070);
+    expect(created.installments).toHaveLength(3);
+
+    // 4. Attempting a 4th installment in 2027-01 fails with 400
+    const fourthRes = await fetch(`${baseUrl}/contracts`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerId: 'client-1',
+        serviceModality: 'sesion',
+        servicePeriodKey: 'SES-2027-01-31',
+        cashPriceCents: 150,
+        installmentCount: 1,
+        dueDates: ['2027-01-31'],
+        acceptedByCustomerAt: '2026-12-31T12:05:00.000Z',
+        idempotencyKey: 'http-idem-2',
+      }),
+    });
+    expect(fourthRes.status).toBe(400);
+
+    // 5. Client reports payment for installment 1
+    const inst1Id = created.installments[0].id;
+    const repRes = await fetch(`${baseUrl}/payments/report`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installmentId: inst1Id,
+        bankAccountId: 'bank-1',
+        originBank: 'Banesco',
+        referenceNumber: 'REF-887766',
+        reportedAmountVesCents: 36225,
+        paymentDate: '2026-12-31',
+        receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+        idempotencyKey: 'pay-idem-1',
+      }),
+    });
+    expect(repRes.status).toBe(201);
+    const report = await repRes.json();
+
+    // 6. Duplicate reference with DIFFERENT idempotencyKey is blocked by atomic lock!
+    const dupRefRes = await fetch(`${baseUrl}/payments/report`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installmentId: created.installments[1].id,
+        bankAccountId: 'bank-1',
+        originBank: 'Banesco',
+        referenceNumber: 'REF-887766',
+        reportedAmountVesCents: 36225,
+        paymentDate: '2026-12-31',
+        receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+        idempotencyKey: 'pay-idem-DIFFERENT',
+      }),
+    });
+    expect(dupRefRes.status).toBe(400);
+
+    // 7. Client CANNOT confirm own payment (403)
+    const clientConfirm = await fetch(`${baseUrl}/payments/${report.id}/confirm`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(clientConfirm.status).toBe(403);
+
+    // 8. Owner confirms payment -> 200, and second confirm -> 400
+    const ownerConfirm = await fetch(`${baseUrl}/payments/${report.id}/confirm`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(ownerConfirm.status).toBe(200);
+
+    const doubleConfirm = await fetch(`${baseUrl}/payments/${report.id}/confirm`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(doubleConfirm.status).toBe(400);
+
+    // 9. Verify balanced double-entry ledger: pending nets to 0, cash = 690, AR = 2070 - 690 = 1380
+    const ledgerDocs = Array.from(adminDb._store.get('finance_double_ledger')?.values() || []);
+    let pendingNet = 0;
+    let cash = 0;
+    let arNet = 0;
+    for (const e of ledgerDocs) {
+      const amt = Number(e.amountUsdCents);
+      if (e.debitAccount === 'PAGO_REPORTADO_PENDIENTE') pendingNet += amt;
+      if (e.creditAccount === 'PAGO_REPORTADO_PENDIENTE') pendingNet -= amt;
+      if (e.debitAccount === 'EFECTIVO_RECIBIDO_CONFIRMADO') cash += amt;
+      if (e.debitAccount === 'CUENTA_POR_COBRAR') arNet += amt;
+      if (e.creditAccount === 'CUENTA_POR_COBRAR') arNet -= amt;
+    }
+    expect(pendingNet).toBe(0);
+    expect(cash).toBe(690);
+    expect(arNet).toBe(1380);
+  });
+});

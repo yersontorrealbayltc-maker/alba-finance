@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createAlbaCreditRouter } from './server/albaCreditApi.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,8 +12,16 @@ const distDir = path.join(__dirname, 'dist');
 app.disable('x-powered-by');
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'alba-finance' });
+  res.json({
+    status: 'ok',
+    service: 'alba-finance',
+    albaCreditEnabled: process.env.ALBA_CREDIT_ENABLED !== 'false',
+  });
 });
+
+if (process.env.ALBA_CREDIT_ENABLED !== 'false') {
+  app.use('/api/alba-credit', createAlbaCreditRouter());
+}
 
 app.use(express.static(distDir, { maxAge: '1h', index: false }));
 

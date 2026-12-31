@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { Dumbbell, LogOut, ShieldCheck, Store, UserCheck, Wallet } from 'lucide-react';
+import { CreditCard, Dumbbell, LogOut, ShieldCheck, Store, UserCheck, Wallet } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export const Navbar: React.FC = () => {
@@ -30,17 +30,30 @@ export const Navbar: React.FC = () => {
         {firebaseUser && (
           <nav className="flex items-center gap-1.5 sm:gap-2">
             {effectiveRole === 'client' && (
-              <Link
-                to="/mi-cuenta"
-                className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
-                  isActive('/mi-cuenta')
-                    ? 'bg-orange-500 text-slate-950'
-                    : 'text-slate-300 hover:bg-slate-800/80'
-                }`}
-              >
-                <Wallet className="h-4 w-4" />
-                <span>Mi cuenta</span>
-              </Link>
+              <>
+                <Link
+                  to="/mi-cuenta"
+                  className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+                    isActive('/mi-cuenta')
+                      ? 'bg-orange-500 text-slate-950'
+                      : 'text-slate-300 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Wallet className="h-4 w-4" />
+                  <span>Mi cuenta</span>
+                </Link>
+                <Link
+                  to="/mi-credito"
+                  className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+                    isActive('/mi-credito')
+                      ? 'bg-orange-500 text-slate-950'
+                      : 'text-slate-300 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <CreditCard className="h-4 w-4" />
+                  <span>Mi crédito</span>
+                </Link>
+              </>
             )}
 
             {(effectiveRole === 'staff' || effectiveRole === 'owner') && (

@@ -1,0 +1,737 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+  SIMULATION_DEFAULT_RULE_VERSION,
+  type BankAccountConfig,
+  type BcvRateRecord,
+  type CreditInstallment,
+  type CreditProfile,
+  type InflationObservation,
+  type PaymentReport,
+} from '../shared/albaCredit/types';
+import {
+  computeFeeCents,
+  convertUsdCentsToVesCents,
+  splitInstallmentsExact,
+} from '../shared/albaCredit/money';
+import { createInitialCreditProfile } from '../shared/albaCredit/levelsEngine';
+import {
+  applyConfirmedInstallmentPayment,
+  originateCredit,
+  previewCreditPlan,
+} from '../shared/albaCredit/installmentEngine';
+import { quoteVesFromOfficialBcv } from '../shared/albaCredit/bcvEngine';
+import { evaluateInflationMonitor } from '../shared/albaCredit/inflationMonitor';
+import {
+  confirmPaymentReport,
+  createPaymentReport,
+  summarizeDoubleLedger,
+} from '../shared/albaCredit/paymentVerificationEngine';
+import { evaluateInstallmentReminder } from '../shared/albaCredit/collectionsEngine';
+
+function makePlataProfile(limitCents = 2500): CreditProfile {
+  return {
+    ...createInitialCreditProfile({
+      customerId: 'client-1',
+      customerName: 'Carlos Test',
+      customerEmail: 'carlos@example.com',
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+    }),
+    tierId: 'plata',
+    creditLimitCents: limitCents,
+    availableCreditCents: limitCents,
+  };
+}
+
+const SAMPLE_BANK: BankAccountConfig = {
+  id: 'bank-1',
+  bankName: 'Banco de Venezuela',
+  accountHolder: 'Alba Fitness C.A.',
+  taxOrPersonalId: 'J-50123456-7',
+  accountNumberOrPhone: '0412-1234567',
+  accountType: 'pago_movil',
+  currency: 'VES',
+  instructions: 'Enviar captura legible',
+  active: true,
+  updatedBy: 'owner-1',
+  updatedAt: '2026-12-31T10:00:00.000Z',
+};
+
+const SAMPLE_BCV: BcvRateRecord = {
+  id: 'bcv-1',
+  source: 'Banco Central de Venezuela',
+  sourceUrl: 'https://www.bcv.org.ve/',
+  rate: 52.5,
+  currencyPair: 'USD/VES',
+  effectiveDate: '2026-12-31',
+  publishedAt: '2026-12-31T08:00:00.000Z',
+  fetchedAt: '2026-12-31T09:00:00.000Z',
+  verificationStatus: 'VERIFICADO',
+  payloadHash: 'sha256-sample',
+};
+
+describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
+  it('1. Cálculo USD 18 + 15% = USD 20.70 (aritmética entera en centavos)', () => {
+    const feeCents = computeFeeCents(1800, 1500);
+    expect(feeCents).toBe(270);
+    expect(1800 + feeCents).toBe(2070);
+  });
+
+  it('2. Tres cuotas suman exactamente USD 20.70 ($6.90 cada una)', () => {
+    const plan = previewCreditPlan({
+      cashPriceCents: 1800,
+      tierId: 'plata',
+      installmentCount: 3,
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      dueDates: ['2027-01-10', '2027-02-10', '2027-03-10'],
+    });
+    expect(plan.totalFinancedCents).toBe(2070);
+    expect(plan.installments.map((i) => i.amountUsdCents)).toEqual([690, 690, 690]);
+    expect(plan.installments.reduce((s, i) => s + i.amountUsdCents, 0)).toBe(2070);
+  });
+
+  it('3. Redondeo y residuo de centavos correctos (último centavo asignado a cuota final)', () => {
+    // 1000 cents / 3 = 333, 333, 334 -> sum === 1000
+    const parts = splitInstallmentsExact(1000, 3);
+    expect(parts).toEqual([333, 333, 334]);
+    expect(parts.reduce((a, b) => a + b, 0)).toBe(1000);
+  });
+
+  it('4. Cuarta cuota con vencimiento en el mismo mes calendario se bloquea (sumando todos los créditos)', () => {
+    const profile = makePlataProfile(5000);
+    const first = originateCredit({
+      contractId: 'CR-1',
+      profile,
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'mensualidad',
+      servicePeriodKey: 'MES-2027-01',
+      cashPriceCents: 1800,
+      installmentCount: 3,
+      dueDates: ['2027-01-05', '2027-01-15', '2027-01-25'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    // Attempting a 2nd credit with a 4th installment in 2027-01 MUST throw
+    expect(() =>
+      originateCredit({
+        contractId: 'CR-2',
+        profile: first.updatedProfile,
+        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+        serviceModality: 'semana',
+        servicePeriodKey: 'SEM-2027-W02',
+        cashPriceCents: 500,
+        installmentCount: 1,
+        dueDates: ['2027-01-28'],
+        existingActiveInstallments: first.installments,
+        existingContracts: [first.contract],
+        gymCurrentExposureCents: first.contract.totalFinancedCents,
+        acceptedByCustomerAt: '2027-01-02T10:00:00.000Z',
+        createdBy: 'owner-1',
+      })
+    ).toThrow(/Límite mensual excedido/);
+  });
+
+  it('5. Cliente sin cupo suficiente se bloquea', () => {
+    const lowProfile = makePlataProfile(500); // $5 limit
+    expect(() =>
+      originateCredit({
+        contractId: 'CR-LOW',
+        profile: lowProfile,
+        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+        serviceModality: 'mensualidad',
+        servicePeriodKey: 'MES-2027-01',
+        cashPriceCents: 1800,
+        installmentCount: 3,
+        dueDates: ['2027-01-10', '2027-02-10', '2027-03-10'],
+        existingActiveInstallments: [],
+        existingContracts: [],
+        gymCurrentExposureCents: 0,
+        acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+        createdBy: 'owner-1',
+      })
+    ).toThrow(/Cupo insuficiente/);
+  });
+
+  it('6. Cliente con deuda vencida no obtiene nuevo crédito', () => {
+    const profile = makePlataProfile(5000);
+    const overdueInst: CreditInstallment = {
+      id: 'CR-OLD_I1',
+      contractId: 'CR-OLD',
+      customerId: 'client-1',
+      installmentNumber: 1,
+      totalInstallments: 1,
+      dueDate: '2026-12-01',
+      dueMonth: '2026-12',
+      amountUsdCents: 500,
+      paidUsdCents: 0,
+      remainingUsdCents: 500,
+      status: 'vencida',
+    };
+    expect(() =>
+      originateCredit({
+        contractId: 'CR-NEW',
+        profile,
+        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+        serviceModality: 'sesion',
+        servicePeriodKey: 'SES-2027-01-02',
+        cashPriceCents: 150,
+        installmentCount: 1,
+        dueDates: ['2027-01-10'],
+        existingActiveInstallments: [overdueInst],
+        existingContracts: [],
+        gymCurrentExposureCents: 0,
+        acceptedByCustomerAt: '2027-01-02T10:00:00.000Z',
+        createdBy: 'owner-1',
+      })
+    ).toThrow(/cuota vencida/);
+  });
+
+  it('7. Pago anticipado actualiza saldo correctamente y marca pago anticipado', () => {
+    const orig = originateCredit({
+      contractId: 'CR-EARLY',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'mensualidad',
+      servicePeriodKey: 'MES-2027-01',
+      cashPriceCents: 1800,
+      installmentCount: 3,
+      dueDates: ['2027-01-15', '2027-02-15', '2027-03-15'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    const res = applyConfirmedInstallmentPayment({
+      contract: orig.contract,
+      installment: orig.installments[0],
+      confirmedUsdCents: 690,
+      confirmedRateBcv: 52.5,
+      confirmedRateDate: '2027-01-05',
+      confirmedAmountVesCents: convertUsdCentsToVesCents(690, 52.5),
+      paidAtIso: '2027-01-05T12:00:00.000Z', // 10 days early
+    });
+    expect(res.isEarly).toBe(true);
+    expect(res.wasOnTime).toBe(true);
+    expect(res.updatedInstallment.status).toBe('pagada');
+    expect(res.updatedInstallment.remainingUsdCents).toBe(0);
+    expect(res.updatedContract.remainingUsdCents).toBe(1380);
+  });
+
+  it('8. Pago parcial mantiene saldo pendiente exacto', () => {
+    const orig = originateCredit({
+      contractId: 'CR-PART',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'mensualidad',
+      servicePeriodKey: 'MES-2027-01',
+      cashPriceCents: 1800,
+      installmentCount: 3,
+      dueDates: ['2027-01-15', '2027-02-15', '2027-03-15'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    const res = applyConfirmedInstallmentPayment({
+      contract: orig.contract,
+      installment: orig.installments[0],
+      confirmedUsdCents: 300, // $3.00 partial out of $6.90
+      confirmedRateBcv: 52.5,
+      confirmedRateDate: '2027-01-10',
+      confirmedAmountVesCents: convertUsdCentsToVesCents(300, 52.5),
+      paidAtIso: '2027-01-10T12:00:00.000Z',
+    });
+    expect(res.isPartial).toBe(true);
+    expect(res.updatedInstallment.remainingUsdCents).toBe(390);
+    expect(res.updatedContract.remainingUsdCents).toBe(1770);
+  });
+
+  it('9. Tasa BCV faltante/no verificable no produce un monto inventado', () => {
+    const quote = quoteVesFromOfficialBcv({
+      usdCents: 690,
+      latestOfficialRate: null,
+      todayIso: '2027-01-05',
+      allowWeekendHolidayFallback: true,
+    });
+    expect(quote.available).toBe(false);
+    expect(quote.vesCents).toBeNull();
+    expect(quote.verificationStatus).toBe('INDISPONIBLE');
+  });
+
+  it('10. Fin de semana/feriado utiliza únicamente última tasa oficial vigente si la política lo permite', () => {
+    // 2027-01-02 is Saturday; Friday rate is 2027-01-01
+    const fridayBcv: BcvRateRecord = { ...SAMPLE_BCV, effectiveDate: '2027-01-01' };
+    const allowed = quoteVesFromOfficialBcv({
+      usdCents: 690,
+      latestOfficialRate: fridayBcv,
+      todayIso: '2027-01-02',
+      allowWeekendHolidayFallback: true,
+    });
+    expect(allowed.available).toBe(true);
+    expect(allowed.usedWeekendHolidayFallback).toBe(true);
+    expect(allowed.effectiveDate).toBe('2027-01-01');
+
+    const disallowed = quoteVesFromOfficialBcv({
+      usdCents: 690,
+      latestOfficialRate: fridayBcv,
+      todayIso: '2027-01-02',
+      allowWeekendHolidayFallback: false,
+    });
+    expect(disallowed.available).toBe(false);
+  });
+
+  it('11. Pago conserva fotografía de tasa histórica', () => {
+    const orig = originateCredit({
+      contractId: 'CR-HIST',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'semana',
+      servicePeriodKey: 'SEM-2027-W01',
+      cashPriceCents: 500,
+      installmentCount: 1,
+      dueDates: ['2027-01-10'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    const paid = applyConfirmedInstallmentPayment({
+      contract: orig.contract,
+      installment: orig.installments[0],
+      confirmedUsdCents: orig.installments[0].amountUsdCents,
+      confirmedRateBcv: 51.25,
+      confirmedRateDate: '2027-01-04',
+      confirmedAmountVesCents: convertUsdCentsToVesCents(orig.installments[0].amountUsdCents, 51.25),
+      paidAtIso: '2027-01-04T15:00:00.000Z',
+    });
+    expect(paid.updatedInstallment.confirmedRateBcv).toBe(51.25);
+    expect(paid.updatedInstallment.confirmedRateDate).toBe('2027-01-04');
+  });
+
+  it('12. IPC no publicado aparece como pendiente', () => {
+    const mon = evaluateInflationMonitor({
+      periodStart: '2026-11-01',
+      periodEnd: '2026-12-31',
+      bcvStartRate: 45,
+      bcvEndRate: 52.5,
+      ipcStart: null,
+      ipcEnd: null,
+    });
+    expect(mon.qualityStatus).toBe('PENDIENTE');
+    expect(mon.inflacionIPCPercent).toBeNull();
+    expect(mon.brechaPercent).toBeNull();
+  });
+
+  it('13. Brecha BCV/IPC se calcula correctamente con periodos comparables', () => {
+    const ipcStart: InflationObservation = {
+      id: 'ipc-1',
+      period: '2026-11',
+      ipcIndex: 100,
+      source: 'BCV',
+      methodology: 'INPC',
+      publishedAt: '2026-12-01T00:00:00.000Z',
+      fetchedAt: '2026-12-01T00:00:00.000Z',
+      qualityStatus: 'VERIFICADO',
+    };
+    const ipcEnd: InflationObservation = {
+      ...ipcStart,
+      id: 'ipc-2',
+      period: '2026-12',
+      ipcIndex: 112,
+    };
+    // BCV: 50 -> 55 (+10%), IPC: 100 -> 112 (+12%) => brecha = -2%
+    const mon = evaluateInflationMonitor({
+      periodStart: '2026-11-01',
+      periodEnd: '2026-12-31',
+      bcvStartRate: 50,
+      bcvEndRate: 55,
+      ipcStart,
+      ipcEnd,
+    });
+    expect(mon.variacionBCVPercent).toBe(10);
+    expect(mon.inflacionIPCPercent).toBe(12);
+    expect(mon.brechaPercent).toBe(-2);
+    expect(mon.qualityStatus).toBe('VERIFICADO');
+  });
+
+  it('14. Inflation Monitor es solo lectura y jamás modifica deudas existentes', () => {
+    const orig = originateCredit({
+      contractId: 'CR-MON',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'mensualidad',
+      servicePeriodKey: 'MES-2027-01',
+      cashPriceCents: 1800,
+      installmentCount: 3,
+      dueDates: ['2027-01-15', '2027-02-15', '2027-03-15'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+    const beforeSnapshot = JSON.stringify(orig.contract);
+    evaluateInflationMonitor({
+      periodStart: '2026-11-01',
+      periodEnd: '2026-12-31',
+      bcvStartRate: 40,
+      bcvEndRate: 60,
+      ipcStart: null,
+      ipcEnd: null,
+    });
+    expect(JSON.stringify(orig.contract)).toBe(beforeSnapshot);
+  });
+
+  it('15. Referencia bancaria duplicada no puede reportarse ni confirmarse dos veces', () => {
+    const orig = originateCredit({
+      contractId: 'CR-DUP',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'mensualidad',
+      servicePeriodKey: 'MES-2027-01',
+      cashPriceCents: 1800,
+      installmentCount: 3,
+      dueDates: ['2027-01-15', '2027-02-15', '2027-03-15'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    const first = createPaymentReport({
+      reportId: 'REP-1',
+      customerId: 'client-1',
+      customerName: 'Carlos Test',
+      contract: orig.contract,
+      installment: orig.installments[0],
+      activeBankAccounts: [SAMPLE_BANK],
+      selectedBankAccountId: SAMPLE_BANK.id,
+      originBank: 'Banesco',
+      referenceNumber: '99887766',
+      reportedAmountVesCents: convertUsdCentsToVesCents(690, 52.5),
+      expectedAmountVesCents: convertUsdCentsToVesCents(690, 52.5),
+      expectedAmountUsdCents: 690,
+      appliedBcvRate: 52.5,
+      appliedBcvEffectiveDate: '2026-12-31',
+      paymentDate: '2026-12-31',
+      receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+      existingReports: [],
+      idempotencyKey: 'idem-1',
+    });
+
+    expect(() =>
+      createPaymentReport({
+        reportId: 'REP-2',
+        customerId: 'client-1',
+        customerName: 'Carlos Test',
+        contract: orig.contract,
+        installment: orig.installments[1],
+        activeBankAccounts: [SAMPLE_BANK],
+        selectedBankAccountId: SAMPLE_BANK.id,
+        originBank: 'Banesco',
+        referenceNumber: '99887766',
+        reportedAmountVesCents: convertUsdCentsToVesCents(690, 52.5),
+        expectedAmountVesCents: convertUsdCentsToVesCents(690, 52.5),
+        expectedAmountUsdCents: 690,
+        appliedBcvRate: 52.5,
+        appliedBcvEffectiveDate: '2026-12-31',
+        paymentDate: '2026-12-31',
+        receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+        existingReports: [first.report],
+        idempotencyKey: 'idem-2',
+      })
+    ).toThrow(/ya fue reportada/);
+  });
+
+  it('16. Cliente nunca puede confirmar su propio pago', () => {
+    const orig = originateCredit({
+      contractId: 'CR-SELF',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'semana',
+      servicePeriodKey: 'SEM-2027-W01',
+      cashPriceCents: 500,
+      installmentCount: 1,
+      dueDates: ['2027-01-10'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    const rep = createPaymentReport({
+      reportId: 'REP-SELF',
+      customerId: 'client-1',
+      customerName: 'Carlos Test',
+      contract: orig.contract,
+      installment: orig.installments[0],
+      activeBankAccounts: [SAMPLE_BANK],
+      selectedBankAccountId: SAMPLE_BANK.id,
+      originBank: 'Mercantil',
+      referenceNumber: '11223344',
+      reportedAmountVesCents: 30000,
+      expectedAmountVesCents: 30000,
+      expectedAmountUsdCents: orig.installments[0].amountUsdCents,
+      appliedBcvRate: 52.5,
+      appliedBcvEffectiveDate: '2026-12-31',
+      paymentDate: '2026-12-31',
+      receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+      existingReports: [],
+      idempotencyKey: 'idem-self',
+    });
+
+    expect(() =>
+      confirmPaymentReport({
+        report: rep.report,
+        contract: orig.contract,
+        installment: orig.installments[0],
+        profile: orig.updatedProfile,
+        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+        actorUid: 'client-1',
+        actorRole: 'client',
+        existingConfirmedReports: [],
+      })
+    ).toThrow(/cliente nunca puede confirmar/);
+  });
+
+  it('17-19. Reglas de seguridad Firestore aíslan clientes, bloquean finanzas a staff/entrenadores y tasas a no-owner', () => {
+    const rulesText = fs.readFileSync(path.join(process.cwd(), 'firestore.rules'), 'utf8');
+    // 17. Client cannot read other clients' credit contracts/installments/payment_reports
+    expect(rulesText).toContain('match /credit_contracts/{contractId}');
+    expect(rulesText).toContain('resource.data.customerId == request.auth.uid');
+    // 18. Trainer/staff cannot read Alba Finance ledger or double ledger (owner ONLY)
+    expect(rulesText).toContain('match /alba_finance_ledger/{entryId}');
+    expect(rulesText).toContain('match /finance_double_ledger/{entryId}');
+    expect(rulesText).toMatch(/match \/finance_double_ledger\/\{entryId\}\s*\{\s*allow get, list: if isOwner\(\);/);
+    // 19. Unauthorized admin/staff cannot modify credit_rule_versions or bcv_rates directly
+    expect(rulesText).toMatch(/match \/bcv_rates\/\{rateId\}\s*\{\s*allow get, list: if isAuthorizedStaff\(\);\s*allow write: if false;/);
+    expect(rulesText).toMatch(/match \/credit_rule_versions\/\{versionId\}[\s\S]*?allow create: if isOwner\(\)/);
+  });
+
+  it('20. Confirmación simultánea / repetida no duplica el pago', () => {
+    const orig = originateCredit({
+      contractId: 'CR-CONC',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'semana',
+      servicePeriodKey: 'SEM-2027-W01',
+      cashPriceCents: 500,
+      installmentCount: 1,
+      dueDates: ['2027-01-10'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    const rep = createPaymentReport({
+      reportId: 'REP-CONC',
+      customerId: 'client-1',
+      customerName: 'Carlos Test',
+      contract: orig.contract,
+      installment: orig.installments[0],
+      activeBankAccounts: [SAMPLE_BANK],
+      selectedBankAccountId: SAMPLE_BANK.id,
+      originBank: 'Banesco',
+      referenceNumber: '55443322',
+      reportedAmountVesCents: 30000,
+      expectedAmountVesCents: 30000,
+      expectedAmountUsdCents: orig.installments[0].amountUsdCents,
+      appliedBcvRate: 52.5,
+      appliedBcvEffectiveDate: '2026-12-31',
+      paymentDate: '2026-12-31',
+      receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+      existingReports: [],
+      idempotencyKey: 'idem-conc',
+    });
+
+    const firstConfirm = confirmPaymentReport({
+      report: rep.report,
+      contract: orig.contract,
+      installment: orig.installments[0],
+      profile: orig.updatedProfile,
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      actorUid: 'owner-1',
+      actorRole: 'owner',
+      existingConfirmedReports: [],
+    });
+
+    expect(() =>
+      confirmPaymentReport({
+        report: firstConfirm.updatedReport,
+        contract: firstConfirm.updatedContract,
+        installment: firstConfirm.updatedInstallment,
+        profile: firstConfirm.updatedProfile,
+        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+        actorUid: 'owner-1',
+        actorRole: 'owner',
+        existingConfirmedReports: [firstConfirm.updatedReport],
+      })
+    ).toThrow(/ya fue confirmado/);
+  });
+
+  it('21. Reporte pendiente NO incrementa efectivo recibido ni ingresos cobrados', () => {
+    const orig = originateCredit({
+      contractId: 'CR-PEND',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'semana',
+      servicePeriodKey: 'SEM-2027-W01',
+      cashPriceCents: 500,
+      installmentCount: 1,
+      dueDates: ['2027-01-10'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    const rep = createPaymentReport({
+      reportId: 'REP-PEND',
+      customerId: 'client-1',
+      customerName: 'Carlos Test',
+      contract: orig.contract,
+      installment: orig.installments[0],
+      activeBankAccounts: [SAMPLE_BANK],
+      selectedBankAccountId: SAMPLE_BANK.id,
+      originBank: 'BDV',
+      referenceNumber: '77665544',
+      reportedAmountVesCents: 30000,
+      expectedAmountVesCents: 30000,
+      expectedAmountUsdCents: orig.installments[0].amountUsdCents,
+      appliedBcvRate: 52.5,
+      appliedBcvEffectiveDate: '2026-12-31',
+      paymentDate: '2026-12-31',
+      receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+      existingReports: [],
+      idempotencyKey: 'idem-pend',
+    });
+
+    const summary = summarizeDoubleLedger([rep.ledgerEntry]);
+    expect(summary.confirmedCashUsdCents).toBe(0);
+    expect(summary.pendingReportedUsdCents).toBe(orig.installments[0].amountUsdCents);
+  });
+
+  it('22. Recordatorio NO se envía si la cuota ya fue pagada', () => {
+    const paidInst: CreditInstallment = {
+      id: 'CR-1_I1',
+      contractId: 'CR-1',
+      customerId: 'client-1',
+      installmentNumber: 1,
+      totalInstallments: 1,
+      dueDate: '2027-01-10',
+      dueMonth: '2027-01',
+      amountUsdCents: 690,
+      paidUsdCents: 690,
+      remainingUsdCents: 0,
+      status: 'pagada',
+    };
+    const ev = evaluateInstallmentReminder({
+      installment: paidInst,
+      todayIso: '2027-01-10',
+      confirmedReportsForInstallment: [],
+    });
+    expect(ev.shouldSend).toBe(false);
+  });
+
+  it('23. Datos bancarios no configurados bloquean el flujo de reporte de pago', () => {
+    const orig = originateCredit({
+      contractId: 'CR-NOBANK',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'semana',
+      servicePeriodKey: 'SEM-2027-W01',
+      cashPriceCents: 500,
+      installmentCount: 1,
+      dueDates: ['2027-01-10'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    expect(() =>
+      createPaymentReport({
+        reportId: 'REP-NOBANK',
+        customerId: 'client-1',
+        customerName: 'Carlos Test',
+        contract: orig.contract,
+        installment: orig.installments[0],
+        activeBankAccounts: [],
+        selectedBankAccountId: 'bank-1',
+        originBank: 'BDV',
+        referenceNumber: '123456',
+        reportedAmountVesCents: 30000,
+        expectedAmountVesCents: 30000,
+        expectedAmountUsdCents: orig.installments[0].amountUsdCents,
+        appliedBcvRate: 52.5,
+        appliedBcvEffectiveDate: '2026-12-31',
+        paymentDate: '2026-12-31',
+        receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+        existingReports: [],
+        idempotencyKey: 'idem-nobank',
+      })
+    ).toThrow(/datos bancarios receptores no están configurados/);
+  });
+
+  it('24. Cambiar reglas futuras NO altera contratos históricos ya congelados', () => {
+    const orig = originateCredit({
+      contractId: 'CR-FREEZE',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'mensualidad',
+      servicePeriodKey: 'MES-2027-01',
+      cashPriceCents: 1800,
+      installmentCount: 3,
+      dueDates: ['2027-01-15', '2027-02-15', '2027-03-15'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    const newRules = {
+      ...SIMULATION_DEFAULT_RULE_VERSION,
+      versionId: 'sim-v2.0.0',
+      tiers: {
+        ...SIMULATION_DEFAULT_RULE_VERSION.tiers,
+        plata: {
+          ...SIMULATION_DEFAULT_RULE_VERSION.tiers.plata,
+          financingFeeBps: 2500, // Changed from 15% to 25%
+        },
+      },
+    };
+
+    // Historical contract retains frozen v1.0.0 snapshot (15% / $20.70)
+    expect(orig.contract.ruleVersionId).toBe('sim-v1.0.0');
+    expect(orig.contract.financingFeeBpsApplied).toBe(1500);
+    expect(orig.contract.totalFinancedCents).toBe(2070);
+
+    // New contract uses v2.0.0 (25% / $22.50)
+    const futurePlan = previewCreditPlan({
+      cashPriceCents: 1800,
+      tierId: 'plata',
+      installmentCount: 3,
+      ruleVersion: newRules,
+      dueDates: ['2027-04-15', '2027-05-15', '2027-06-15'],
+    });
+    expect(futurePlan.totalFinancedCents).toBe(2250);
+  });
+});
