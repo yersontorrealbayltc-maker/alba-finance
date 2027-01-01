@@ -38,6 +38,7 @@ import {
   getLevelLabel,
   getModalityLabel,
 } from '../utils/financeEngine';
+import { ShiftClosingPanel } from '../components/staff/ShiftClosingPanel';
 
 export const StaffCashierPage: React.FC = () => {
   const { firebaseUser, loading, effectiveRole } = useAuth();
@@ -651,6 +652,9 @@ export const StaffCashierPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Cierre de turno operativo */}
+      <ShiftClosingPanel />
     </main>
   );
 };

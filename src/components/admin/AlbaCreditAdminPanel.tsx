@@ -32,6 +32,7 @@ import { formatUsdCents, formatVesCents } from '../../../shared/albaCredit/money
 import { previewCreditPlan } from '../../../shared/albaCredit/installmentEngine';
 import { evaluateInflationMonitor } from '../../../shared/albaCredit/inflationMonitor';
 import { summarizeDoubleLedger } from '../../../shared/albaCredit/paymentVerificationEngine';
+import { Client360AndRequestsSection } from './Client360AndRequestsSection';
 
 export const AlbaCreditAdminPanel: React.FC = () => {
   const { firebaseUser } = useAuth();
@@ -362,6 +363,9 @@ export const AlbaCreditAdminPanel: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {/* Solicitudes pendientes + Ficha 360° de clientes */}
+      <Client360AndRequestsSection clients={clients} contracts={contracts} reports={reports} />
 
       {/* Bank Payment Verification Queue */}
       <section className="rounded-3xl border border-slate-800 bg-slate-900/60 p-5">

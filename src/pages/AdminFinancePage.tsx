@@ -78,6 +78,8 @@ import {
   todayIsoDate,
 } from '../utils/financeEngine';
 import { AlbaCreditAdminPanel } from '../components/admin/AlbaCreditAdminPanel';
+import { FinancialAssistantCard } from '../components/admin/FinancialAssistantCard';
+import type { CreditInstallment } from '../../shared/albaCredit/types';
 
 type AdminTab = 'resumen' | 'cash' | 'credit' | 'cuotas_bcv' | 'collections' | 'reports' | 'team';
 
@@ -94,6 +96,7 @@ export const AdminFinancePage: React.FC = () => {
   const [ledger, setLedger] = useState<FinanceLedgerEntry[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [creditInstallments, setCreditInstallments] = useState<CreditInstallment[]>([]);
 
   const [creditConfig, setCreditConfig] = useState<GymCreditConfig>(DEFAULT_CREDIT_CONFIG);
   const [distConfig, setDistConfig] = useState<FinanceDistributionConfig>(DEFAULT_DISTRIBUTION_CONFIG);
@@ -218,6 +221,16 @@ export const AdminFinancePage: React.FC = () => {
           const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) }));
           list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
           setAuditLogs(list);
+        },
+        () => {}
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'credit_installments'),
+        (snap) => {
+          setCreditInstallments(snap.docs.map((d) => d.data() as CreditInstallment));
         },
         () => {}
       )
@@ -1586,6 +1599,30 @@ export const AdminFinancePage: React.FC = () => {
                 ))}
             </div>
           </section>
+
+          <FinancialAssistantCard
+            realCashCents={Math.round(metrics.realAvailableCash * 100)}
+            monthIncomeCents={Math.round(metrics.monthIncome * 100)}
+            monthExpensesCents={Math.round(metrics.monthExpenses * 100)}
+            fiadoReceivableCents={Math.round(metrics.totalReceivable * 100)}
+            recoveredThisMonthCents={Math.round(metrics.recoveredThisMonth * 100)}
+            overdueClients={accounts
+              .map((a) => ({ acc: a, del: evaluateDelinquency(a, creditConfig) }))
+              .filter((x) => x.del.overdueDays > 0 && x.acc.currentDebt > 0)
+              .map((x) => ({
+                name: x.acc.customerName,
+                debtCents: Math.round(x.acc.currentDebt * 100),
+                overdueDays: x.del.overdueDays,
+              }))}
+            installments={creditInstallments}
+            ledger={ledger}
+            accounts={accounts}
+            users={users}
+            topExpenseCategories={expensesByCategory.map((e) => ({
+              category: e.name,
+              cents: Math.round(e.value * 100),
+            }))}
+          />
         </div>
       )}
 

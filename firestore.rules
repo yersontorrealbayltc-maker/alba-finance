@@ -746,5 +746,84 @@ service cloud.firestore {
       allow create: if isOwner() && isValidInflationObs(request.resource.data);
       allow update, delete: if false;
     }
+
+    function isValidCreditRequest(data) {
+      return data.keys().hasAll([
+          'customerId', 'customerName', 'serviceModality', 'servicePeriodKey',
+          'installmentCount', 'dueDates', 'estimatedTotalUsdCents', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'customerId', 'customerName', 'serviceModality', 'servicePeriodKey',
+          'installmentCount', 'dueDates', 'estimatedTotalUsdCents', 'status',
+          'rejectionReason', 'reviewedBy', 'reviewedAt', 'createdAt'
+        ])
+        && isNonEmptyString(data.customerId, 128)
+        && isNonEmptyString(data.customerName, 120)
+        && data.serviceModality in ['sesion', 'semana', 'mensualidad']
+        && isNonEmptyString(data.servicePeriodKey, 64)
+        && data.installmentCount is number && data.installmentCount >= 1 && data.installmentCount <= 3
+        && data.dueDates is list && data.dueDates.size() >= 1 && data.dueDates.size() <= 3
+        && data.estimatedTotalUsdCents is number && data.estimatedTotalUsdCents > 0 && data.estimatedTotalUsdCents <= 100000
+        && data.status in ['pendiente', 'aprobada', 'rechazada']
+        && (!('rejectionReason' in data) || isNullableString(data.rejectionReason, 300))
+        && isOptionalString(data, 'reviewedBy', 128)
+        && isOptionalString(data, 'reviewedAt', 64)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidShiftClosing(data) {
+      return data.keys().hasAll([
+          'actorUid', 'actorEmail', 'date', 'cashUsd', 'transferUsd',
+          'pagoMovilUsd', 'otherUsd', 'expectedUsd', 'receivedUsd',
+          'differenceUsd', 'notes', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'actorUid', 'actorEmail', 'date', 'cashUsd', 'transferUsd',
+          'pagoMovilUsd', 'otherUsd', 'expectedUsd', 'receivedUsd',
+          'differenceUsd', 'notes', 'createdAt'
+        ])
+        && isNonEmptyString(data.actorUid, 128)
+        && isValidEmail(data.actorEmail)
+        && isNonEmptyString(data.date, 32)
+        && data.cashUsd is number && data.cashUsd >= 0 && data.cashUsd <= 100000
+        && data.transferUsd is number && data.transferUsd >= 0 && data.transferUsd <= 100000
+        && data.pagoMovilUsd is number && data.pagoMovilUsd >= 0 && data.pagoMovilUsd <= 100000
+        && data.otherUsd is number && data.otherUsd >= 0 && data.otherUsd <= 100000
+        && data.expectedUsd is number && data.expectedUsd >= 0 && data.expectedUsd <= 100000
+        && data.receivedUsd is number && data.receivedUsd >= 0 && data.receivedUsd <= 100000
+        && data.differenceUsd is number && data.differenceUsd >= -100000 && data.differenceUsd <= 100000
+        && data.notes is string && data.notes.size() <= 300
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    match /credit_requests/{requestId} {
+      allow get: if isAuthorizedStaff() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
+      allow list: if isAuthorizedStaff() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidCreditRequest(request.resource.data)
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status == 'pendiente'
+        && !('reviewedBy' in request.resource.data)
+        && !('reviewedAt' in request.resource.data);
+      allow update: if isAuthorizedStaff()
+        && isValidCreditRequest(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'customerId', 'customerName', 'serviceModality', 'servicePeriodKey',
+          'installmentCount', 'dueDates', 'estimatedTotalUsdCents', 'createdAt'
+        ])
+        && request.resource.data.reviewedBy == request.auth.uid
+        && isNonEmptyString(request.resource.data.reviewedAt, 64);
+      allow delete: if false;
+    }
+
+    match /shift_closings/{closingId} {
+      allow get: if isOwner() || (isStaff() && resource != null && resource.data.actorUid == request.auth.uid);
+      allow list: if isOwner() || (isStaff() && resource.data.actorUid == request.auth.uid);
+      allow create: if isAuthorizedStaff()
+        && isValidShiftClosing(request.resource.data)
+        && request.resource.data.actorUid == request.auth.uid
+        && hasVerifiedEmail(request.resource.data.actorEmail);
+      allow update, delete: if false;
+    }
   }
 }
