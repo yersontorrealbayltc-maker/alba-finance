@@ -236,11 +236,12 @@ export const ClientPayWizard: React.FC<Props> = ({
   const enterReferenceStep = () => {
     if (isBinance) {
       setOriginBank('Binance Pay');
-      if (!reportedAmount.trim()) {
-        setReportedAmount((totalUsdCents / 100).toFixed(2));
+      setReportedAmount((totalUsdCents / 100).toFixed(2));
+    } else {
+      if (originBank === 'Binance Pay') setOriginBank('');
+      if (totalVesCents !== null) {
+        setReportedAmount((totalVesCents / 100).toFixed(2));
       }
-    } else if (!reportedAmount.trim() && totalVesCents !== null) {
-      setReportedAmount((totalVesCents / 100).toFixed(2));
     }
     setSubmitError(null);
     setStep(3);
@@ -542,7 +543,7 @@ export const ClientPayWizard: React.FC<Props> = ({
     : [];
 
   return (
-    <div className="space-y-4 pb-28 md:pb-6">
+    <div className="space-y-4 pb-40 md:pb-6">
       {/* Binance-style Top Bar: Back Arrow (left) · Step Indicator · Help "?" (right) */}
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-2">
@@ -899,9 +900,9 @@ export const ClientPayWizard: React.FC<Props> = ({
         </div>
       )}
 
-      {/* SCREEN 4: REFERENCIA (slides in 250ms) */}
+      {/* SCREEN 4: REFERENCIA (slides in 260ms) */}
       {step === 3 && activeBank && (
-        <div className="animate-alba-tab space-y-4">
+        <div className="animate-alba-drawer space-y-4">
           <Card className="space-y-4 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4">
             {/* Reference / Order ID + Paste Button */}
             <div>
@@ -1015,8 +1016,8 @@ export const ClientPayWizard: React.FC<Props> = ({
         </div>
       )}
 
-      {/* FIXED 56PX PRIMARY CTA ABOVE BOTTOM NAV (never covers content thanks to pb-28) */}
-      <div className="fixed bottom-[76px] left-0 right-0 z-30 border-t border-[#1e293b]/80 bg-[#090b10]/95 px-4 py-3 backdrop-blur-md md:static md:border-t-0 md:bg-transparent md:px-0 md:py-0">
+      {/* FIXED 56PX PRIMARY CTA ABOVE BOTTOM NAV (never covers content thanks to pb-40) */}
+      <div className="fixed bottom-[calc(80px+env(safe-area-inset-bottom))] left-0 right-0 z-30 border-t border-[#1e293b]/80 bg-[#090b10]/95 px-4 py-3 backdrop-blur-md md:static md:border-t-0 md:bg-transparent md:px-0 md:py-0">
         <div className="mx-auto max-w-4xl">
           {step === 0 && (
             <Button

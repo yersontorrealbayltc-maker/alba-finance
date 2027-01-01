@@ -970,4 +970,68 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     expect(late.points).toBe(0);
     expect(late.pointsHistory?.[late.pointsHistory.length - 1]?.delta).toBe(-10);
   });
+
+  it('29. Métodos de pago: comprobante opcional, Binance Pay y validación de order en firestore.rules', () => {
+    const binanceMethod: BankAccountConfig = {
+      id: 'bank-binance-1',
+      label: 'Binance Pay Alba Fitness',
+      bankCode: '',
+      bankName: 'Binance Pay',
+      accountHolder: 'Alba Fitness C.A.',
+      taxOrPersonalId: 'N/A',
+      accountNumberOrPhone: 'pagos@albafitness.com',
+      accountType: 'binance',
+      currency: 'USD',
+      instructions: 'Envía solo USDT por Binance Pay',
+      order: 2,
+      active: true,
+      updatedBy: 'owner-1',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+    };
+
+    const orig = originateCredit({
+      contractId: 'CR-BINANCE',
+      profile: makePlataProfile(3000),
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'semana',
+      servicePeriodKey: 'SEM-2027-W02',
+      cashPriceCents: 500,
+      installmentCount: 1,
+      dueDates: ['2027-01-12'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 0,
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+
+    const rep = createPaymentReport({
+      reportId: 'REP-BINANCE-1',
+      customerId: 'client-1',
+      customerName: 'Carlos Test',
+      contract: orig.contract,
+      installment: orig.installments[0],
+      activeBankAccounts: [binanceMethod],
+      selectedBankAccountId: binanceMethod.id,
+      originBank: 'Binance Pay',
+      referenceNumber: 'ORD-2839401928',
+      reportedAmountVesCents: convertUsdCentsToVesCents(orig.installments[0].remainingUsdCents, 52.5),
+      expectedAmountVesCents: convertUsdCentsToVesCents(orig.installments[0].remainingUsdCents, 52.5),
+      expectedAmountUsdCents: orig.installments[0].remainingUsdCents,
+      appliedBcvRate: 52.5,
+      appliedBcvEffectiveDate: '2027-01-01',
+      paymentDate: '2027-01-01',
+      receiptImageDataUrl: '', // Comprobante opcional
+      existingReports: [],
+      idempotencyKey: 'idem-binance-1',
+    });
+
+    expect(rep.report.status).toBe('PENDING');
+    expect(rep.report.receiptImageDataUrl).toBe('');
+    expect(rep.report.originBank).toBe('Binance Pay');
+
+    const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    expect(rulesText).toContain("'order'");
+    expect(rulesText).toContain("data.get('order', 0) is number");
+  });
 });
