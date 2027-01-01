@@ -266,7 +266,8 @@ export function createAlbaCreditRouter(options = {}) {
           return;
         }
         rate = Math.round(parsed * 10000) / 10000;
-        source = 'BCV Oficial (registro verificado por administrador)';
+        source = 'Registro manual por administración (requiere contraste oficial BCV)';
+        verificationStatus = 'REGISTRO_MANUAL';
         rawEvidence = JSON.stringify({ rate, effDate, now });
       } else {
         try {
@@ -282,6 +283,13 @@ export function createAlbaCreditRouter(options = {}) {
           rate = Number(usdMatch[1].replace(',', '.'));
           if (!Number.isFinite(rate) || rate <= 0) throw new Error('Valor numérico BCV inválido.');
           rate = Math.round(rate * 10000) / 10000;
+
+          const dateMatch = html.match(/date-display-single[^>]*content="(\d{4}-\d{2}-\d{2})/i);
+          if (dateMatch && dateMatch[1]) {
+            effDate = dateMatch[1];
+          } else {
+            verificationStatus = 'DESACTUALIZADO';
+          }
         } catch (fetchErr) {
           const hash = crypto.createHash('sha256').update(String(fetchErr)).digest('hex');
           const failRecord = {
@@ -334,24 +342,36 @@ export function createAlbaCreditRouter(options = {}) {
     }
   });
 
-  // 3. Authoritative credit origination (atomic transaction + max 3 installments/month)
+  // 3. Authoritative credit origination (owner/staff only, approved KYC, authoritative tariff, atomic exposure counter)
   router.post('/contracts', async (req, res) => {
+    if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
+      res.status(403).json({ error: 'Solo personal autorizado puede aprobar y originar contratos Alba Credit.' });
+      return;
+    }
     try {
       const { adminDb } = resolveServices();
       const {
         customerId,
         serviceModality,
         servicePeriodKey,
-        cashPriceCents,
         installmentCount,
         dueDates,
         acceptedByCustomerAt,
         idempotencyKey,
       } = req.body || {};
 
-      const targetCustomerId = req.albaAuth.role === 'client' ? req.albaAuth.uid : String(customerId || '');
+      const AUTHORIZED_TARIFFS_CENTS = {
+        sesion: 150,
+        semana: 500,
+        mensualidad: 1800,
+      };
+      const targetCustomerId = String(customerId || '').trim();
       if (!targetCustomerId || !servicePeriodKey || !Array.isArray(dueDates) || !idempotencyKey) {
         res.status(400).json({ error: 'Datos incompletos para originar crédito.' });
+        return;
+      }
+      if (!Object.prototype.hasOwnProperty.call(AUTHORIZED_TARIFFS_CENTS, serviceModality)) {
+        res.status(400).json({ error: 'Modalidad de servicio no autorizada (use sesion, semana o mensualidad).' });
         return;
       }
 
@@ -362,11 +382,7 @@ export function createAlbaCreditRouter(options = {}) {
       }
 
       const count = Number(installmentCount);
-      const principalCents = Number(cashPriceCents);
-      if (!Number.isInteger(principalCents) || principalCents <= 0) {
-        res.status(400).json({ error: 'cashPriceCents debe ser un entero positivo en centavos.' });
-        return;
-      }
+      const principalCents = AUTHORIZED_TARIFFS_CENTS[serviceModality];
       if (!Number.isInteger(count) || count < 1 || count > 3 || dueDates.length !== count) {
         res.status(400).json({ error: 'Máximo 3 cuotas con fechas explícitas YYYY-MM-DD.' });
         return;
@@ -383,19 +399,25 @@ export function createAlbaCreditRouter(options = {}) {
         }
 
         const profileRef = adminDb.collection('credit_profiles').doc(targetCustomerId);
-        const [profileSnap, activeInstSnap, contractsSnap, allProfilesSnap] = await Promise.all([
+        const userRef = adminDb.collection('users').doc(targetCustomerId);
+        const exposureRef = adminDb.collection('gym_exposure').doc('summary');
+        const [userSnap, profileSnap, activeInstSnap, contractsSnap, exposureSnap] = await Promise.all([
+          tx.get(userRef),
           tx.get(profileRef),
           tx.get(adminDb.collection('credit_installments').where('customerId', '==', targetCustomerId)),
           tx.get(adminDb.collection('credit_contracts').where('customerId', '==', targetCustomerId)),
-          tx.get(adminDb.collection('credit_profiles')),
+          tx.get(exposureRef),
         ]);
 
+        if (!userSnap.exists || userSnap.data()?.verificationStatus !== 'aprobado') {
+          throw new Error('El cliente debe tener su verificación de identidad (KYC) aprobada antes de originar crédito.');
+        }
+
+        const u = userSnap.data();
         let profile;
         if (profileSnap.exists) {
           profile = profileSnap.data();
         } else {
-          const userSnap = await tx.get(adminDb.collection('users').doc(targetCustomerId));
-          const u = userSnap.exists ? userSnap.data() : {};
           const baseLimit = rules.tiers.bronce.creditLimitCents;
           profile = {
             customerId: targetCustomerId,
@@ -438,13 +460,15 @@ export function createAlbaCreditRouter(options = {}) {
           throw new Error('Cupo individual insuficiente para este financiamiento.');
         }
 
-        let gymExposure = 0;
-        allProfilesSnap.forEach((d) => {
-          gymExposure += Number(d.data().usedCreditCents || 0);
-        });
+        // Atomic single-document exposure counter ensures real write-conflict protection on concurrent originations
+        const gymExposure = exposureSnap.exists ? Number(exposureSnap.data().totalUsedCreditCents || 0) : 0;
         if (gymExposure + totalFinancedCents > rules.globalExposureLimitCents) {
           throw new Error('Límite global de exposición crediticia del gimnasio alcanzado.');
         }
+        tx.set(exposureRef, {
+          totalUsedCreditCents: gymExposure + totalFinancedCents,
+          updatedAt: now,
+        });
 
         const monthCounts = {};
         for (const inst of activeInstallments) {
@@ -730,13 +754,15 @@ export function createAlbaCreditRouter(options = {}) {
         const instRef = adminDb.collection('credit_installments').doc(report.installmentId);
         const contractRef = adminDb.collection('credit_contracts').doc(report.contractId);
         const profileRef = adminDb.collection('credit_profiles').doc(report.customerId);
+        const exposureRef = adminDb.collection('gym_exposure').doc('summary');
         const lockRef = adminDb.collection('payment_reference_locks').doc(
           report.referenceFingerprint || refFingerprint(report.originBank, report.referenceNumber)
         );
-        const [instSnap, contractSnap, profileSnap] = await Promise.all([
+        const [instSnap, contractSnap, profileSnap, exposureSnap] = await Promise.all([
           tx.get(instRef),
           tx.get(contractRef),
           tx.get(profileRef),
+          tx.get(exposureRef),
         ]);
 
         const inst = instSnap.data();
@@ -749,6 +775,12 @@ export function createAlbaCreditRouter(options = {}) {
         if (usdToApply <= 0 || usdToApply > inst.remainingUsdCents) {
           throw new Error('Monto confirmado inválido respecto al saldo de la cuota.');
         }
+
+        const currentExposure = exposureSnap.exists ? Number(exposureSnap.data().totalUsedCreditCents || 0) : 0;
+        tx.set(exposureRef, {
+          totalUsedCreditCents: Math.max(0, currentExposure - usdToApply),
+          updatedAt: now,
+        });
 
         const nextInstRem = inst.remainingUsdCents - usdToApply;
         const isPartial = nextInstRem > 0;

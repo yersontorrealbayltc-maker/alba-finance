@@ -12,7 +12,12 @@ export type PaymentReportStatus =
   | 'REJECTED'
   | 'PARTIAL';
 
-export type BcvVerificationStatus = 'VERIFICADO' | 'DESACTUALIZADO' | 'INDISPONIBLE' | 'DISCREPANCIA';
+export type BcvVerificationStatus =
+  | 'VERIFICADO'
+  | 'REGISTRO_MANUAL'
+  | 'DESACTUALIZADO'
+  | 'INDISPONIBLE'
+  | 'DISCREPANCIA';
 
 export type DataQualityStatus = 'VERIFICADO' | 'DESACTUALIZADO' | 'SIN_FUENTE' | 'PENDIENTE';
 

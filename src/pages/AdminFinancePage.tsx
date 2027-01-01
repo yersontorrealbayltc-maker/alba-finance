@@ -77,8 +77,9 @@ import {
   roundMoney,
   todayIsoDate,
 } from '../utils/financeEngine';
+import { AlbaCreditAdminPanel } from '../components/admin/AlbaCreditAdminPanel';
 
-type AdminTab = 'resumen' | 'cash' | 'credit' | 'collections' | 'reports' | 'team';
+type AdminTab = 'resumen' | 'cash' | 'credit' | 'cuotas_bcv' | 'collections' | 'reports' | 'team';
 
 const PIE_COLORS = ['#f97316', '#10b981', '#38bdf8', '#eab308', '#a855f7', '#ec4899', '#64748b'];
 
@@ -596,6 +597,7 @@ export const AdminFinancePage: React.FC = () => {
     { id: 'resumen', label: 'Resumen', icon: Wallet },
     { id: 'cash', label: 'Alba Cash', icon: DollarSign, badge: unlinkedStaffPayments.length || undefined },
     { id: 'credit', label: 'Alba Credit', icon: CreditCard, badge: pendingExtensions.length || undefined },
+    { id: 'cuotas_bcv', label: 'Cuotas, BCV y Bancos', icon: RefreshCw },
     { id: 'collections', label: 'Cobranza', icon: Bell },
     { id: 'reports', label: 'Calendario y Reportes', icon: BarChart3 },
     { id: 'team', label: 'Equipo y Auditoría', icon: Users },
@@ -1396,6 +1398,9 @@ export const AdminFinancePage: React.FC = () => {
           </form>
         </div>
       )}
+
+      {/* TAB 3B: CUOTAS, BCV, INFLATION MONITOR Y BANCOS */}
+      {activeTab === 'cuotas_bcv' && <AlbaCreditAdminPanel />}
 
       {/* TAB 4: COBRANZA INTELIGENTE */}
       {activeTab === 'collections' && (

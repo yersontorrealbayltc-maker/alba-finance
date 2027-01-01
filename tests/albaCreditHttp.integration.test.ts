@@ -140,6 +140,18 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
       updatedBy: 'owner-1',
       updatedAt: '2026-12-31T00:00:00.000Z',
     });
+    await adminDb.collection('users').doc('client-1').set({
+      uid: 'client-1',
+      email: 'cliente@example.com',
+      fullName: 'Cliente Prueba',
+      phone: '04121234567',
+      idNumber: 'V-20000000',
+      role: 'client',
+      verificationStatus: 'aprobado',
+      termsAccepted: true,
+      createdAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:00.000Z',
+    });
     await adminDb.collection('credit_profiles').doc('client-1').set({
       customerId: 'client-1',
       customerName: 'Cliente Prueba',
@@ -188,26 +200,42 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('rechaza peticiones sin token con 401 y bloquea a clientes en POST /bcv/sync con 403', async () => {
+  it('rechaza peticiones sin token (401) y bloquea a clientes en POST /bcv/sync y POST /contracts (403)', async () => {
     const r401 = await fetch(`${baseUrl}/bcv/latest`);
     expect(r401.status).toBe(401);
 
-    const r403 = await fetch(`${baseUrl}/bcv/sync`, {
+    const r403Bcv = await fetch(`${baseUrl}/bcv/sync`, {
       method: 'POST',
       headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({ manualRate: 52.5 }),
     });
-    expect(r403.status).toBe(403);
+    expect(r403Bcv.status).toBe(403);
+
+    const r403Contract = await fetch(`${baseUrl}/contracts`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerId: 'client-1',
+        serviceModality: 'mensualidad',
+        servicePeriodKey: 'MES-2027-01',
+        installmentCount: 3,
+        dueDates: ['2027-01-10', '2027-01-20', '2027-01-30'],
+        idempotencyKey: 'client-self-attempt',
+      }),
+    });
+    expect(r403Contract.status).toBe(403);
   });
 
-  it('owner registra BCV oficial, consulta en feriado VE y ejecuta flujo completo contrato -> reporte -> lock duplicado -> confirmación + ledger cuadrado', async () => {
-    // 1. Owner registers official BCV rate for 2026-12-31
+  it('owner registra BCV manual (REGISTRO_MANUAL), consulta en feriado VE y ejecuta flujo completo contrato -> reporte -> lock duplicado -> confirmación + ledger cuadrado', async () => {
+    // 1. Owner registers manual BCV rate for 2026-12-31 (labeled REGISTRO_MANUAL, never falsely VERIFICADO)
     const bcvRes = await fetch(`${baseUrl}/bcv/sync`, {
       method: 'POST',
       headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({ manualRate: 52.5, effectiveDate: '2026-12-31' }),
     });
     expect(bcvRes.status).toBe(200);
+    const bcvBody = await bcvRes.json();
+    expect(bcvBody.verificationStatus).toBe('REGISTRO_MANUAL');
 
     // 2. Holiday fallback check (2027-01-01 is Venezuela holiday)
     const holidayQuote = await fetch(`${baseUrl}/bcv/latest?usdCents=690&date=2027-01-01`, {
