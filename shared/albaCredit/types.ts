@@ -51,8 +51,10 @@ export interface CreditRuleVersion {
   // Rule 1B-A & 1B-D configurable gift bonus & points parameters
   bonusMaxCoveragePercent?: number; // Default 50%
   monthlyBonusBudgetPercent?: number; // Default 10% of previous month's real income
-  platinumRegenDays?: number; // Default 90 days after reaching $0
-  platinumRegenCents?: number; // Default 600 ($6)
+  initialMonthlyBonusBudgetCents?: number; // Editable initial monthly budget if no previous income history
+  platinumRegenDays?: number; // Default 180 days (6 months) after reaching $0
+  platinumRegenCents?: number; // Default 900 ($9)
+  platinumRegenMinPaidCents?: number; // Default 10800 (6 mensualidades = $108 paid on time in real money)
   pointsPerDollarPaid?: number; // Default 1 pt per $1 real cash paid on time
   bonusPointsPlanCompleted?: number; // Default +5 pts
   penaltyPointsLate?: number; // Default -10 pts
@@ -81,6 +83,8 @@ export interface CreditProfile {
   bonusBalanceCents?: number;
   bonusReservedCents?: number;
   bonusDepletedAt?: string | null;
+  paidSinceDepletedCents?: number; // Real money paid on time since bonus reached $0 (for Platino $108 requirement)
+  grantedTiers?: CreditTierId[]; // Prevents repeating a tier's gift bonus if user drops and climbs again
   lastLateAt?: string | null;
   pointsHistory?: PointsHistoryEntry[];
   status: CreditProfileStatus;
@@ -256,8 +260,10 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
   penaltyPointsLatePayment: 10,
   bonusMaxCoveragePercent: 50,
   monthlyBonusBudgetPercent: 10,
-  platinumRegenDays: 90,
-  platinumRegenCents: 600,
+  initialMonthlyBonusBudgetCents: 3600, // $36.00 editable default when no previous month history exists
+  platinumRegenDays: 180, // 6 months
+  platinumRegenCents: 900, // $9.00
+  platinumRegenMinPaidCents: 10800, // 6 mensualidades = $108.00 paid on time in real money
   pointsPerDollarPaid: 1,
   bonusPointsPlanCompleted: 5,
   penaltyPointsLate: 10,

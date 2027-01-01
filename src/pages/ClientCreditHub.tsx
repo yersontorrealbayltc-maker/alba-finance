@@ -37,7 +37,11 @@ import {
 } from '../../shared/albaCredit/types';
 import { convertUsdCentsToVesCents, formatUsdCents, formatVesCents } from '../../shared/albaCredit/money';
 import { assignInstallmentMonthAndDays, previewCreditPlan } from '../../shared/albaCredit/installmentEngine';
-import { computeMaxUsableBonusCents, getEffectiveBonusBalanceCents } from '../../shared/albaCredit/levelsEngine';
+import {
+  computeMaxUsableBonusCents,
+  getEffectiveBonusBalanceCents,
+  getPlatinumRefillProgress,
+} from '../../shared/albaCredit/levelsEngine';
 import { Badge, Button, Card, DateRange, EmptyState, HelpTerm, Input, Skeleton, Stepper, Tabs } from '../components/ui/Primitives';
 import { BottomNav, BottomSheet, CoachMark, Modal } from '../components/ui/Overlays';
 import { useToast } from '../components/ui/ToastProvider';
@@ -618,11 +622,37 @@ export const ClientCreditHub: React.FC = () => {
                 </p>
                 <p className="text-3xl font-extrabold text-white tabular-nums">{formatUsdCents(availableBonusCents)}</p>
                 <p className="text-xs text-[#94a3b8] tabular-nums">
-                  Debes <strong className="text-white">{formatUsdCents(totalDebtCents)}</strong> · Bono del nivel {activeTierRule.label}: {formatUsdCents(tierBonusCents)}
+                  Debes <strong className="text-white">{formatUsdCents(totalDebtCents)}</strong> · Nivel {activeTierRule.label}
                 </p>
-                <p className="text-[11px] text-slate-400">
-                  Úsalo opcionalmente para descontar hasta el {ruleVersion.bonusMaxCoveragePercent ?? 50}% de tu compra o pago.
-                </p>
+                {availableBonusCents > 0 ? (
+                  <p className="text-[11px] text-emerald-300/90">
+                    Úsalo como descuento (hasta el {ruleVersion.bonusMaxCoveragePercent ?? 50}% de cada compra o pago).
+                  </p>
+                ) : currentTierId === 'platino' ? (
+                  (() => {
+                    const refill = creditProfile
+                      ? getPlatinumRefillProgress({
+                          profile: creditProfile,
+                          ruleVersion,
+                          hasOverdueInstallments: hasOverdue,
+                        })
+                      : null;
+                    return (
+                      <p className="text-[11px] text-amber-300">
+                        {refill
+                          ? `Próximo reintegro Platino (${formatUsdCents(refill.refillCents)}): ${refill.daysElapsed}/${refill.daysRequired} días · ${formatUsdCents(refill.paidCents)} / ${formatUsdCents(refill.paidRequiredCents)} pagados a tiempo${refill.eligibleDateIso ? ` (desde ${formatShortDate(refill.eligibleDateIso)})` : ''}.`
+                          : 'Reintegro Platino ($9.00) al cumplir 6 meses y 6 mensualidades ($108) pagadas a tiempo sin atrasos.'}
+                      </p>
+                    );
+                  })()
+                ) : nextTierRule ? (
+                  <p className="text-[11px] text-amber-300">
+                    Sube a <strong>{nextTierRule.label}</strong> para ganar{' '}
+                    <strong>{formatUsdCents(nextTierRule.creditLimitCents)}</strong>.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-400">Úsalo como descuento en tus próximos pagos.</p>
+                )}
               </div>
               <div className="h-24 w-24 shrink-0">
                 <ResponsiveContainer width="100%" height="100%">

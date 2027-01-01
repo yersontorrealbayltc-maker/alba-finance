@@ -275,24 +275,70 @@ export const Client360AndRequestsSection: React.FC<Props> = ({ clients, contract
               </button>
             </div>
 
-            <div className="grid grid-cols-4 gap-2 text-xs tabular-nums">
+            <div className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-4">
               <div className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3">
                 <p className="text-slate-400">Nivel</p>
                 <p className="mt-0.5 font-extrabold uppercase text-orange-300">{selectedProfile?.tierId || 'bronce'}</p>
               </div>
               <div className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3">
                 <p className="text-slate-400">Puntos</p>
-                <p className="mt-0.5 font-extrabold text-white">{selectedProfile?.points ?? 0}</p>
+                <p className="mt-0.5 font-extrabold text-white">{selectedProfile?.points ?? 0} pts</p>
               </div>
               <div className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3">
-                <p className="text-slate-400">Cupo usado</p>
+                <p className="text-slate-400">🎁 Bono disponible</p>
+                <p className="mt-0.5 font-extrabold text-emerald-400">
+                  {formatUsdCents(
+                    Math.max(
+                      0,
+                      (selectedProfile?.bonusBalanceCents ?? selectedProfile?.creditLimitCents ?? 600) -
+                        (selectedProfile?.bonusReservedCents ?? 0)
+                    )
+                  )}
+                </p>
+              </div>
+              <div className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3">
+                <p className="text-slate-400">Deuda actual</p>
                 <p className="mt-0.5 font-extrabold text-amber-300">{formatUsdCents(selectedProfile?.usedCreditCents || 0)}</p>
               </div>
-              <div className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3">
-                <p className="text-slate-400">Disponible</p>
-                <p className="mt-0.5 font-extrabold text-emerald-400">{formatUsdCents(selectedProfile?.availableCreditCents || 0)}</p>
-              </div>
             </div>
+
+            {selectedProfile && (
+              <div className="rounded-2xl border border-emerald-500/25 bg-emerald-500/5 p-3.5 text-xs space-y-1.5">
+                <p className="font-bold text-emerald-300">Próximo bono y requisitos</p>
+                {selectedProfile.tierId === 'platino' ? (
+                  <p className="text-slate-300">
+                    {selectedProfile.bonusDepletedAt
+                      ? `Reintegro Platino ($9.00): 6 meses desde ${formatShortDate(selectedProfile.bonusDepletedAt)} · Pagado a tiempo desde $0: ${formatUsdCents(selectedProfile.paidSinceDepletedCents || 0)} / $108.00 (6 mensualidades) sin cuotas vencidas.`
+                      : 'Nivel Platino con bono activo. El conteo de 6 meses + $108 inicia al agotar el saldo a $0.'}
+                  </p>
+                ) : (
+                  <p className="text-slate-300">
+                    Siguiente nivel:{' '}
+                    <strong className="text-white">
+                      {selectedProfile.tierId === 'bronce'
+                        ? `Plata ($9.00) al llegar a 30 pts (faltan ${Math.max(0, 30 - (selectedProfile.points || 0))} pts)`
+                        : selectedProfile.tierId === 'plata'
+                          ? `Oro ($18.00) al llegar a 100 pts (faltan ${Math.max(0, 100 - (selectedProfile.points || 0))} pts)`
+                          : `Platino ($27.00) al llegar a 220 pts (faltan ${Math.max(0, 220 - (selectedProfile.points || 0))} pts)`}
+                    </strong>
+                    .
+                  </p>
+                )}
+                {Array.isArray(selectedProfile.pointsHistory) && selectedProfile.pointsHistory.length > 0 && (
+                  <div className="pt-1.5 space-y-1 border-t border-slate-800">
+                    <p className="text-[11px] font-semibold text-slate-400">Historial reciente de puntos</p>
+                    {selectedProfile.pointsHistory.slice(-4).reverse().map((h, i) => (
+                      <div key={`${h.createdAt}_${i}`} className="flex justify-between text-[11px] tabular-nums">
+                        <span className="text-slate-300">{h.reason}</span>
+                        <span className={h.delta >= 0 ? 'font-bold text-emerald-400' : 'font-bold text-rose-400'}>
+                          {h.delta >= 0 ? `+${h.delta}` : h.delta} pts
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-2 text-xs">
               <p className="font-bold text-white">Contratos ({selectedContracts.length}) y Cuotas ({selectedInstallments.length})</p>

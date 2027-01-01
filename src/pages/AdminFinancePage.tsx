@@ -109,6 +109,11 @@ export const AdminFinancePage: React.FC = () => {
   const [hasBankAccount, setHasBankAccount] = useState(false);
   const [hasBcvRate, setHasBcvRate] = useState(false);
   const [pendingCreditReqCount, setPendingCreditReqCount] = useState(0);
+  const [bonusBudget, setBonusBudget] = useState<{
+    monthlyBudgetCents: number;
+    usedThisMonthCents: number;
+    remainingBudgetCents: number;
+  } | null>(null);
 
   // Caja & Finanzas form state
   const [cajaTab, setCajaTab] = useState<'caja' | 'movimientos' | 'gastos' | 'proyeccion'>('caja');
@@ -124,6 +129,16 @@ export const AdminFinancePage: React.FC = () => {
     if (!firebaseUser) return;
     const key = `alba_tutorial_seen_owner_${firebaseUser.uid}`;
     if (!localStorage.getItem(key)) setCoachOpen(true);
+    import('../services/albaCreditClient')
+      .then(({ albaCreditApi }) => albaCreditApi.getBonusBudgetStatus())
+      .then((b) =>
+        setBonusBudget({
+          monthlyBudgetCents: b.monthlyBudgetCents,
+          usedThisMonthCents: b.usedThisMonthCents,
+          remainingBudgetCents: b.remainingBudgetCents,
+        })
+      )
+      .catch(() => {});
   }, [firebaseUser]);
 
   const finishCoach = () => {
@@ -471,6 +486,23 @@ export const AdminFinancePage: React.FC = () => {
                 onClick={() => setActiveMod('pagos')}
               />
             </div>
+
+            {/* Bonos del mes: usado / presupuesto */}
+            <Card className="flex flex-wrap items-center justify-between gap-4 border-emerald-500/25 bg-emerald-500/5">
+              <div className="space-y-1">
+                <p className="text-xs font-bold text-emerald-300">🎁 Bonos del mes: usado / presupuesto</p>
+                <p className="text-lg font-extrabold text-white tabular-nums">
+                  {formatMoney((bonusBudget?.usedThisMonthCents ?? 0) / 100)} /{' '}
+                  {formatMoney((bonusBudget?.monthlyBudgetCents ?? Math.round((creditConfig.avgMonthlyIncome || 180) * 10)) / 100)}
+                </p>
+                <p className="text-[11px] text-[#94a3b8] tabular-nums">
+                  Disponible este mes: {formatMoney((bonusBudget?.remainingBudgetCents ?? 0) / 100)} · Tope 10% del ingreso real del mes anterior
+                </p>
+              </div>
+              <Button size="sm" variant="secondary" onClick={() => setActiveMod('configuracion')}>
+                Configurar bonos
+              </Button>
+            </Card>
 
             {/* Requiere tu atención + Primeros pasos */}
             <div className="grid gap-5 lg:grid-cols-2">

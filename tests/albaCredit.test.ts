@@ -827,28 +827,64 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     expect(plan.financingFeeCents).toBe(180);
     expect(plan.totalFinancedCents).toBe(1380);
 
-    // Platino 90-day $6 regeneration after balance reached $0
-    const platinoDepleted: CreditProfile = {
+    // Platino $9 refill ONLY when ALL 3 conditions hold: >=180 days (6 months), >=$108 (10800c) real cash paid on time, no overdue
+    const platinoDepletedEarly: CreditProfile = {
       ...makePlataProfile(2700),
       tierId: 'platino',
       bonusBalanceCents: 0,
       bonusReservedCents: 0,
-      bonusDepletedAt: '2026-10-01T00:00:00.000Z',
+      bonusDepletedAt: '2026-06-01T00:00:00.000Z',
+      paidSinceDepletedCents: 5400, // Only $54 paid (< $108 required)
     };
+    // 200 days elapsed, but only $54 paid -> NOT eligible
     expect(
       getEffectiveBonusBalanceCents({
-        profile: platinoDepleted,
+        profile: platinoDepletedEarly,
         ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
-        nowIso: '2026-11-15T12:00:00.000Z',
+        nowIso: '2026-12-20T12:00:00.000Z',
       }).availableBonusCents
     ).toBe(0);
+
+    // $108 paid, but only 90 days elapsed -> NOT eligible
+    expect(
+      getEffectiveBonusBalanceCents({
+        profile: { ...platinoDepletedEarly, paidSinceDepletedCents: 10800 },
+        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+        nowIso: '2026-09-01T12:00:00.000Z',
+      }).availableBonusCents
+    ).toBe(0);
+
+    // 180+ days AND $108 paid AND no overdue -> eligible for $9 (900c)
     const regen = getEffectiveBonusBalanceCents({
-      profile: platinoDepleted,
+      profile: { ...platinoDepletedEarly, paidSinceDepletedCents: 10800 },
       ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
-      nowIso: '2027-01-05T12:00:00.000Z',
+      nowIso: '2026-12-20T12:00:00.000Z',
     });
-    expect(regen.availableBonusCents).toBe(600);
+    expect(regen.availableBonusCents).toBe(900);
     expect(regen.regenerated).toBe(true);
+
+    // grantedTiers[] prevents repeating a tier's bonus if user already received Plata
+    const repeatGuard = applyConfirmedPaymentToProfile({
+      profile: {
+        ...createInitialCreditProfile({
+          customerId: 'client-repeat',
+          customerName: 'Repeat Guard',
+          customerEmail: 'repeat@example.com',
+          ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+        }),
+        points: 25,
+        bonusBalanceCents: 0,
+        grantedTiers: ['bronce', 'plata'],
+      },
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      paidUsdCents: 1000,
+      wasOnTime: true,
+      wasEarly: false,
+      contractCompleted: false,
+      nowIso: '2027-01-10T12:00:00.000Z',
+    });
+    expect(repeatGuard.tierId).toBe('plata');
+    expect(repeatGuard.bonusBalanceCents).toBe(0); // Did NOT repeat Plata $9 bonus!
   });
 
   it('27. Regla 1B-C: Asignación inteligente de mes (>=10 días mes actual, <10 días mes siguiente, o salto si >3 cuotas)', () => {

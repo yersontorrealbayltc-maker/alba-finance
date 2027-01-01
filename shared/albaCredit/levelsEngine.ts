@@ -23,6 +23,8 @@ export function createInitialCreditProfile(params: {
     bonusBalanceCents: baseBonus,
     bonusReservedCents: 0,
     bonusDepletedAt: null,
+    paidSinceDepletedCents: 0,
+    grantedTiers: ['bronce'],
     lastLateAt: null,
     pointsHistory: [],
     status: 'activo',
@@ -44,8 +46,82 @@ export function getEffectiveFinancingFeeBps(
 }
 
 /**
- * Rule 1B-A: Computes effective available Gift Bonus balance (cents),
- * including Platino 90-day $6 regeneration once depleted to $0 without overdue installments.
+ * Computes Platino refill progress ($9 when ALL 3 conditions hold):
+ * a) >= 180 days (6 months) since bonusDepletedAt ($0);
+ * b) paidSinceDepletedCents >= 10800 ($108 = 6 mensualidades) paid on time in real money;
+ * c) no overdue installments.
+ */
+export function getPlatinumRefillProgress(params: {
+  profile: CreditProfile;
+  ruleVersion: CreditRuleVersion;
+  hasOverdueInstallments?: boolean;
+  nowIso?: string;
+}): {
+  daysElapsed: number;
+  daysRequired: number;
+  daysRemaining: number;
+  paidCents: number;
+  paidRequiredCents: number;
+  refillCents: number;
+  eligibleDateIso: string | null;
+  eligible: boolean;
+} {
+  const { profile, ruleVersion, hasOverdueInstallments = false } = params;
+  const nowMs = new Date(params.nowIso || new Date().toISOString()).getTime();
+  const daysRequired = ruleVersion.platinumRegenDays ?? 180;
+  const paidRequiredCents = ruleVersion.platinumRegenMinPaidCents ?? 10800;
+  const refillCents = ruleVersion.platinumRegenCents ?? 900;
+  const paidCents = Math.max(0, Number(profile.paidSinceDepletedCents || 0));
+
+  if (!profile.bonusDepletedAt) {
+    return {
+      daysElapsed: 0,
+      daysRequired,
+      daysRemaining: daysRequired,
+      paidCents,
+      paidRequiredCents,
+      refillCents,
+      eligibleDateIso: null,
+      eligible: false,
+    };
+  }
+
+  const depletedMs = new Date(profile.bonusDepletedAt).getTime();
+  const daysElapsed = Number.isFinite(depletedMs) ? Math.max(0, Math.floor((nowMs - depletedMs) / 86400000)) : 0;
+  const daysRemaining = Math.max(0, daysRequired - daysElapsed);
+  const eligibleDateIso = Number.isFinite(depletedMs)
+    ? new Date(depletedMs + daysRequired * 86400000).toISOString().slice(0, 10)
+    : null;
+
+  const rawBalance =
+    typeof profile.bonusBalanceCents === 'number'
+      ? profile.bonusBalanceCents
+      : profile.creditLimitCents ?? ruleVersion.tiers[profile.tierId]?.creditLimitCents ?? 600;
+  const reserved = Math.max(0, Number(profile.bonusReservedCents || 0));
+
+  const eligible =
+    profile.tierId === 'platino' &&
+    rawBalance === 0 &&
+    reserved === 0 &&
+    !hasOverdueInstallments &&
+    daysElapsed >= daysRequired &&
+    paidCents >= paidRequiredCents;
+
+  return {
+    daysElapsed,
+    daysRequired,
+    daysRemaining,
+    paidCents,
+    paidRequiredCents,
+    refillCents,
+    eligibleDateIso,
+    eligible,
+  };
+}
+
+/**
+ * Computes effective available Gift Bonus balance (cents),
+ * including Platino $9 refill when ALL 3 conditions (6 months, $108 real cash on time, no overdue) are met.
  */
 export function getEffectiveBonusBalanceCents(params: {
   profile: CreditProfile;
@@ -53,35 +129,23 @@ export function getEffectiveBonusBalanceCents(params: {
   hasOverdueInstallments?: boolean;
   nowIso?: string;
 }): { availableBonusCents: number; regenerated: boolean } {
-  const { profile, ruleVersion, hasOverdueInstallments = false } = params;
-  const nowMs = new Date(params.nowIso || new Date().toISOString()).getTime();
+  const { profile, ruleVersion, hasOverdueInstallments = false, nowIso } = params;
   const rawBalance =
     typeof profile.bonusBalanceCents === 'number'
       ? profile.bonusBalanceCents
       : profile.creditLimitCents ?? ruleVersion.tiers[profile.tierId]?.creditLimitCents ?? 600;
   const reserved = Math.max(0, Number(profile.bonusReservedCents || 0));
 
-  // Platino regeneration: 90 days after reaching $0, without overdue installments -> +$6 (600c)
-  if (
-    profile.tierId === 'platino' &&
-    rawBalance === 0 &&
-    reserved === 0 &&
-    !hasOverdueInstallments &&
-    profile.bonusDepletedAt
-  ) {
-    const depletedMs = new Date(profile.bonusDepletedAt).getTime();
-    const regenDays = ruleVersion.platinumRegenDays ?? 90;
-    const regenCents = ruleVersion.platinumRegenCents ?? 600;
-    if (Number.isFinite(depletedMs) && (nowMs - depletedMs) / 86400000 >= regenDays) {
-      return { availableBonusCents: regenCents, regenerated: true };
-    }
+  const refill = getPlatinumRefillProgress({ profile, ruleVersion, hasOverdueInstallments, nowIso });
+  if (refill.eligible) {
+    return { availableBonusCents: refill.refillCents, regenerated: true };
   }
 
   return { availableBonusCents: Math.max(0, rawBalance - reserved), regenerated: false };
 }
 
 /**
- * Rule 1B-A Protections 1 & 2:
+ * Protections 1 & 2:
  * - Protection 1: Bonus covers at most 50% (configurable) of each purchase or payment.
  * - Protection 2: Gym monthly bonus budget (default 10% of previous month's real income).
  */
@@ -110,7 +174,7 @@ export function computeMaxUsableBonusCents(params: {
 }
 
 /**
- * Rule 1B-D: Automatic tier progression:
+ * Automatic tier progression:
  * Bronce 0 pts ($6), Plata 30 pts ($9), Oro 100 pts ($18), Platino 220 pts ($27).
  * No late payments in the last 90 days to upgrade.
  */
@@ -136,7 +200,6 @@ export function evaluateTierProgression(
     }
   }
 
-  // If user had a late payment in the last 90 days, cannot upgrade above current tier
   if (hasRecentLate && TIER_ORDER.indexOf(eligible) > TIER_ORDER.indexOf(profile.tierId)) {
     return profile.tierId;
   }
@@ -144,11 +207,13 @@ export function evaluateTierProgression(
 }
 
 /**
- * Rule 1B-D: Updates points, tier, and non-stacking gift bonus ONLY on confirmed real-money payments.
+ * Updates points, tier, grantedTiers[], paidSinceDepletedCents, and non-stacking gift bonus
+ * ONLY on confirmed real-money payments.
  * - 1 point per $1 real cash paid on time (bonus NEVER gives points).
  * - +5 points for completed plan with no late payments.
  * - -10 points for a late payment (min 0).
- * - On tier upgrade, bonus becomes Math.max(currentBonus, newTierBonus) — never stacks.
+ * - On tier upgrade, bonus becomes Math.max(currentBonus, newTierBonus) ONLY if tier is not in grantedTiers[].
+ * - Tracks paidSinceDepletedCents when bonus is $0 and triggers Platino $9 refill once 6m + $108 + no overdue met.
  */
 export function applyConfirmedPaymentToProfile(params: {
   profile: CreditProfile;
@@ -157,9 +222,10 @@ export function applyConfirmedPaymentToProfile(params: {
   wasOnTime: boolean;
   wasEarly: boolean;
   contractCompleted: boolean;
+  hasOverdueInstallments?: boolean;
   nowIso?: string;
 }): CreditProfile {
-  const { profile, ruleVersion, paidUsdCents, wasOnTime, contractCompleted } = params;
+  const { profile, ruleVersion, paidUsdCents, wasOnTime, contractCompleted, hasOverdueInstallments = false } = params;
   const now = params.nowIso || new Date().toISOString();
 
   const nextUsed = Math.max(0, profile.usedCreditCents - paidUsdCents);
@@ -186,6 +252,21 @@ export function applyConfirmedPaymentToProfile(params: {
   const nextCompleted = contractCompleted ? profile.completedCredits + 1 : profile.completedCredits;
   const nextLastLateAt = wasOnTime ? profile.lastLateAt ?? null : now;
 
+  const curBonus =
+    typeof profile.bonusBalanceCents === 'number'
+      ? profile.bonusBalanceCents
+      : profile.creditLimitCents ?? ruleVersion.tiers[profile.tierId].creditLimitCents;
+
+  const prevGranted: CreditTierId[] = Array.isArray(profile.grantedTiers)
+    ? [...profile.grantedTiers]
+    : [profile.tierId];
+
+  // Track real cash paid on time since bonus hit $0
+  let nextPaidSinceDepleted = Math.max(0, Number(profile.paidSinceDepletedCents || 0));
+  if (curBonus === 0 && profile.bonusDepletedAt && wasOnTime && paidUsdCents > 0) {
+    nextPaidSinceDepleted += paidUsdCents;
+  }
+
   const draft: CreditProfile = {
     ...profile,
     points: nextPoints,
@@ -194,19 +275,46 @@ export function applyConfirmedPaymentToProfile(params: {
     latePayments: nextLate,
     completedCredits: nextCompleted,
     lastLateAt: nextLastLateAt,
+    paidSinceDepletedCents: nextPaidSinceDepleted,
+    grantedTiers: prevGranted,
     lastReviewedAt: now,
   };
 
   const prevTier = profile.tierId;
   const nextTier = evaluateTierProgression(draft, ruleVersion, now);
-  const curBonus =
-    typeof profile.bonusBalanceCents === 'number'
-      ? profile.bonusBalanceCents
-      : profile.creditLimitCents ?? ruleVersion.tiers[prevTier].creditLimitCents;
-
-  // Rule 1B-A: Non-stacking bonus upgrade: Math.max(remainingBonus, newTierBonus)
   const upgraded = TIER_ORDER.indexOf(nextTier) > TIER_ORDER.indexOf(prevTier);
-  const nextBonus = upgraded ? Math.max(curBonus, ruleVersion.tiers[nextTier].creditLimitCents) : curBonus;
+
+  let nextBonus = curBonus;
+  let nextDepletedAt = profile.bonusDepletedAt ?? null;
+  const nextGranted = [...prevGranted];
+
+  // Non-stacking tier upgrade grant ONLY if nextTier was never granted before (grantedTiers guard)
+  if (upgraded && !nextGranted.includes(nextTier)) {
+    nextBonus = Math.max(curBonus, ruleVersion.tiers[nextTier].creditLimitCents);
+    nextGranted.push(nextTier);
+    if (nextBonus > 0) {
+      nextDepletedAt = null;
+      nextPaidSinceDepleted = 0;
+    }
+  } else if (nextTier === 'platino' && nextBonus === 0 && nextDepletedAt) {
+    const refill = getPlatinumRefillProgress({
+      profile: {
+        ...draft,
+        tierId: nextTier,
+        bonusBalanceCents: nextBonus,
+        bonusDepletedAt: nextDepletedAt,
+        paidSinceDepletedCents: nextPaidSinceDepleted,
+      },
+      ruleVersion,
+      hasOverdueInstallments,
+      nowIso: now,
+    });
+    if (refill.eligible) {
+      nextBonus = refill.refillCents;
+      nextDepletedAt = null;
+      nextPaidSinceDepleted = 0;
+    }
+  }
 
   const history = [
     ...(profile.pointsHistory || []).slice(-19),
@@ -218,7 +326,10 @@ export function applyConfirmedPaymentToProfile(params: {
     tierId: nextTier,
     creditLimitCents: ruleVersion.tiers[nextTier].creditLimitCents,
     bonusBalanceCents: nextBonus,
-    availableCreditCents: nextBonus,
+    bonusDepletedAt: nextDepletedAt,
+    paidSinceDepletedCents: nextPaidSinceDepleted,
+    grantedTiers: nextGranted,
+    availableCreditCents: Math.max(0, nextBonus - Number(profile.bonusReservedCents || 0)),
     pointsHistory: history,
   };
 }

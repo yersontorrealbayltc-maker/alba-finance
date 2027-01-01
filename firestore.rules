@@ -653,6 +653,9 @@ service cloud.firestore {
           'maxInstallmentsPerCalendarMonth', 'allowWeekendHolidayLastOfficialBcv',
           'venezuelaHolidays', 'bcvPolicyDescription', 'globalExposureLimitCents',
           'pointsPerPunctualPayment', 'bonusPointsEarlyPayment', 'penaltyPointsLatePayment',
+          'bonusMaxCoveragePercent', 'monthlyBonusBudgetPercent', 'initialMonthlyBonusBudgetCents',
+          'platinumRegenDays', 'platinumRegenCents', 'platinumRegenMinPaidCents',
+          'pointsPerDollarPaid', 'bonusPointsPlanCompleted', 'penaltyPointsLate', 'noLateDaysForUpgrade',
           'tiers', 'updatedBy', 'updatedAt'
         ])
         && isNonEmptyString(data.versionId, 64)
@@ -670,6 +673,16 @@ service cloud.firestore {
         && data.pointsPerPunctualPayment is number && data.pointsPerPunctualPayment >= 0 && data.pointsPerPunctualPayment <= 1000
         && data.bonusPointsEarlyPayment is number && data.bonusPointsEarlyPayment >= 0 && data.bonusPointsEarlyPayment <= 1000
         && data.penaltyPointsLatePayment is number && data.penaltyPointsLatePayment >= 0 && data.penaltyPointsLatePayment <= 1000
+        && (!('bonusMaxCoveragePercent' in data) || (data.bonusMaxCoveragePercent is number && data.bonusMaxCoveragePercent >= 0 && data.bonusMaxCoveragePercent <= 100))
+        && (!('monthlyBonusBudgetPercent' in data) || (data.monthlyBonusBudgetPercent is number && data.monthlyBonusBudgetPercent >= 0 && data.monthlyBonusBudgetPercent <= 100))
+        && (!('initialMonthlyBonusBudgetCents' in data) || (data.initialMonthlyBonusBudgetCents is number && data.initialMonthlyBonusBudgetCents >= 0 && data.initialMonthlyBonusBudgetCents <= 10000000))
+        && (!('platinumRegenDays' in data) || (data.platinumRegenDays is number && data.platinumRegenDays >= 1 && data.platinumRegenDays <= 3650))
+        && (!('platinumRegenCents' in data) || (data.platinumRegenCents is number && data.platinumRegenCents >= 0 && data.platinumRegenCents <= 100000))
+        && (!('platinumRegenMinPaidCents' in data) || (data.platinumRegenMinPaidCents is number && data.platinumRegenMinPaidCents >= 0 && data.platinumRegenMinPaidCents <= 10000000))
+        && (!('pointsPerDollarPaid' in data) || (data.pointsPerDollarPaid is number && data.pointsPerDollarPaid >= 0 && data.pointsPerDollarPaid <= 100))
+        && (!('bonusPointsPlanCompleted' in data) || (data.bonusPointsPlanCompleted is number && data.bonusPointsPlanCompleted >= 0 && data.bonusPointsPlanCompleted <= 1000))
+        && (!('penaltyPointsLate' in data) || (data.penaltyPointsLate is number && data.penaltyPointsLate >= 0 && data.penaltyPointsLate <= 1000))
+        && (!('noLateDaysForUpgrade' in data) || (data.noLateDaysForUpgrade is number && data.noLateDaysForUpgrade >= 0 && data.noLateDaysForUpgrade <= 3650))
         && data.tiers is map
         && data.tiers.keys().hasAll(['bronce', 'plata', 'oro', 'platino'])
         && data.tiers.keys().hasOnly(['bronce', 'plata', 'oro', 'platino'])
@@ -961,6 +974,17 @@ service cloud.firestore {
         && (!('linkedReportId' in request.resource.data) || isNullableString(request.resource.data.linkedReportId, 128))
         && request.resource.data.status in ['pendiente', 'vinculado', 'movimiento_creado'];
       allow delete: if false;
+    }
+
+    match /bonus_monthly_budgets/{monthId} {
+      allow get, list: if isOwner();
+      allow write: if false;
+    }
+
+    match /bonus_events/{eventId} {
+      allow get: if isOwner() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
+      allow list: if isOwner() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow write: if false;
     }
   }
 }

@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { addDoc, collection, doc, onSnapshot, updateDoc } from 'firebase/firestore';
+import { addDoc, collection, doc, onSnapshot, setDoc, updateDoc } from 'firebase/firestore';
 import { Archive, Check, Plus, Shield, Users } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAuth } from '../../context/AuthContext';
 import { saveCreditConfig, updateUserRole } from '../../services/firestoreService';
 import type { AuditLog, GymCreditConfig, UserProfile, UserRole } from '../../types';
+import { SIMULATION_DEFAULT_RULE_VERSION, type CreditRuleVersion } from '../../../shared/albaCredit/types';
 import { formatMoney, formatShortDate } from '../../utils/financeEngine';
 import { Badge, Button, Card, Input, MoneyInput, Tabs } from '../ui/Primitives';
 import { useToast } from '../ui/ToastProvider';
@@ -153,6 +154,8 @@ export const OwnerConfigModule: React.FC<{
 
   const [localCredit, setLocalCredit] = useState<GymCreditConfig>(creditConfig);
   const [dirtyCredit, setDirtyCredit] = useState(false);
+  const [ruleForm, setRuleForm] = useState<CreditRuleVersion>(SIMULATION_DEFAULT_RULE_VERSION);
+  const [dirtyRule, setDirtyRule] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -161,14 +164,46 @@ export const OwnerConfigModule: React.FC<{
   }, [creditConfig]);
 
   useEffect(() => {
-    return onSnapshot(
+    const unsub1 = onSnapshot(
       collection(db, 'service_catalog'),
       (snap) => {
         setServices(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ServiceItem, 'id'>) })));
       },
       () => {}
     );
+    const unsub2 = onSnapshot(
+      doc(db, 'credit_rule_versions', 'active'),
+      (snap) => {
+        if (snap.exists()) {
+          setRuleForm({ ...SIMULATION_DEFAULT_RULE_VERSION, ...(snap.data() as CreditRuleVersion) });
+          setDirtyRule(false);
+        }
+      },
+      () => {}
+    );
+    return () => {
+      unsub1();
+      unsub2();
+    };
   }, []);
+
+  const handleSaveRuleVersion = async () => {
+    if (!firebaseUser) return;
+    setSaving(true);
+    try {
+      await setDoc(doc(db, 'credit_rule_versions', 'active'), {
+        ...ruleForm,
+        updatedBy: firebaseUser.uid,
+        updatedAt: new Date().toISOString(),
+      });
+      setDirtyRule(false);
+      toast.success('Reglas de Bono y niveles guardadas');
+    } catch (err) {
+      toast.error('Error guardando Bono y niveles', err instanceof Error ? err.message : '');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleAddService = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -322,34 +357,111 @@ export const OwnerConfigModule: React.FC<{
         </Button>
       </Card>
 
-      {/* Rule 1B-A & 1B-G: Bono y niveles + Simulación del peor mes */}
-      <Card className="space-y-3 lg:col-span-2">
+      {/* Bono y niveles editables + Simulador "peor mes" */}
+      <Card className="space-y-4 lg:col-span-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-extrabold text-white">🎁 Bono de regalo, niveles y simulación del peor mes</h3>
+            <h3 className="text-sm font-extrabold text-white">🎁 Bono y niveles (editables) y simulador «peor mes»</h3>
             <p className="text-xs text-[#94a3b8]">
-              Bronce $6 (0 pts) · Plata $9 (30 pts) · Oro $18 (100 pts) · Platino $27 (220 pts, regenera $6 cada 90d tras llegar a $0).
+              Bronce 0 pts · Plata 30 pts · Oro 100 pts · Platino 220 pts. Reintegro Platino: ${((ruleForm.platinumRegenCents ?? 900) / 100).toFixed(2)} al cumplir {Math.round((ruleForm.platinumRegenDays ?? 180) / 30)} meses y ${((ruleForm.platinumRegenMinPaidCents ?? 10800) / 100).toFixed(0)} pagados a tiempo sin atrasos.
             </p>
           </div>
-          <Badge tone="success">Protección 50% por compra + 10% presupuesto mensual</Badge>
+          <Badge tone="success">
+            Máx. {ruleForm.bonusMaxCoveragePercent ?? 50}% por pago · {ruleForm.monthlyBonusBudgetPercent ?? 10}% presupuesto mensual
+          </Badge>
         </div>
-        <div className="grid gap-3 sm:grid-cols-3 text-xs tabular-nums">
-          <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5">
-            <p className="text-[#94a3b8]">Escenario peor mes (20 clientes Platino × $18)</p>
-            <p className="mt-1 text-lg font-extrabold text-white">$360.00 facturados</p>
-          </div>
-          <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5">
-            <p className="text-amber-300">Tope presupuesto mensual de bonos (10%)</p>
-            <p className="mt-1 text-lg font-extrabold text-white">$36.00 máximo en bonos</p>
-          </div>
-          <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3.5">
-            <p className="text-emerald-300">Cobro mínimo garantizado en caja</p>
-            <p className="mt-1 text-lg font-extrabold text-white">$324.00 reales (90%)</p>
-          </div>
+
+        <div className="grid gap-3 sm:grid-cols-4">
+          {(['bronce', 'plata', 'oro', 'platino'] as const).map((tid) => (
+            <Input
+              key={tid}
+              label={`Bono ${tid.toUpperCase()} (USD)`}
+              type="number"
+              step="1"
+              value={String((ruleForm.tiers[tid].creditLimitCents || 0) / 100)}
+              onChange={(e) => {
+                const cents = Math.max(0, Math.round((Number(e.target.value) || 0) * 100));
+                setRuleForm({
+                  ...ruleForm,
+                  tiers: {
+                    ...ruleForm.tiers,
+                    [tid]: { ...ruleForm.tiers[tid], creditLimitCents: cents },
+                  },
+                });
+                setDirtyRule(true);
+              }}
+            />
+          ))}
         </div>
+
+        <div className="grid gap-3 sm:grid-cols-4">
+          <Input
+            label="Tope por pago (%)"
+            type="number"
+            value={String(ruleForm.bonusMaxCoveragePercent ?? 50)}
+            onChange={(e) => {
+              setRuleForm({ ...ruleForm, bonusMaxCoveragePercent: Math.min(100, Math.max(5, Number(e.target.value) || 50)) });
+              setDirtyRule(true);
+            }}
+          />
+          <Input
+            label="Presupuesto mensual (%)"
+            type="number"
+            value={String(ruleForm.monthlyBonusBudgetPercent ?? 10)}
+            onChange={(e) => {
+              setRuleForm({ ...ruleForm, monthlyBonusBudgetPercent: Math.min(50, Math.max(1, Number(e.target.value) || 10)) });
+              setDirtyRule(true);
+            }}
+          />
+          <Input
+            label="Presupuesto inicial sin historial ($)"
+            type="number"
+            value={String((ruleForm.initialMonthlyBonusBudgetCents ?? 3600) / 100)}
+            onChange={(e) => {
+              setRuleForm({ ...ruleForm, initialMonthlyBonusBudgetCents: Math.max(0, Math.round((Number(e.target.value) || 0) * 100)) });
+              setDirtyRule(true);
+            }}
+          />
+          <Input
+            label="Reintegro Platino ($)"
+            type="number"
+            value={String((ruleForm.platinumRegenCents ?? 900) / 100)}
+            onChange={(e) => {
+              setRuleForm({ ...ruleForm, platinumRegenCents: Math.max(0, Math.round((Number(e.target.value) || 0) * 100)) });
+              setDirtyRule(true);
+            }}
+          />
+        </div>
+
+        {(() => {
+          const grossUsd = 20 * 18; // 20 Platino clients x $18 mensualidad
+          const budgetPct = ruleForm.monthlyBonusBudgetPercent ?? 10;
+          const maxBonusMonthUsd = (grossUsd * budgetPct) / 100;
+          const minCashUsd = Math.max(0, grossUsd - maxBonusMonthUsd);
+          return (
+            <div className="grid gap-3 sm:grid-cols-3 text-xs tabular-nums">
+              <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5">
+                <p className="text-[#94a3b8]">Simulador peor mes (20 Platino × $18)</p>
+                <p className="mt-1 text-lg font-extrabold text-white">${grossUsd.toFixed(2)} facturados</p>
+              </div>
+              <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5">
+                <p className="text-amber-300">Tope presupuesto mensual ({budgetPct}%)</p>
+                <p className="mt-1 text-lg font-extrabold text-white">${maxBonusMonthUsd.toFixed(2)} máximo en bonos</p>
+              </div>
+              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3.5">
+                <p className="text-emerald-300">Cobro mínimo garantizado en caja</p>
+                <p className="mt-1 text-lg font-extrabold text-white">${minCashUsd.toFixed(2)} reales ({100 - budgetPct}%)</p>
+              </div>
+            </div>
+          );
+        })()}
+
+        <Button variant="primary" loading={saving} disabled={!dirtyRule} onClick={handleSaveRuleVersion} className="w-full">
+          Guardar Bono y niveles
+        </Button>
       </Card>
 
-      {/* Rule 1B-E: Acceso directo Configuración -> Bancos */}
+      {/* Acceso directo Configuración -> Bancos */}
       <Card className="flex flex-wrap items-center justify-between gap-3 lg:col-span-2">
         <div>
           <h3 className="text-sm font-extrabold text-white">🏦 Bancos y Pago Móvil</h3>

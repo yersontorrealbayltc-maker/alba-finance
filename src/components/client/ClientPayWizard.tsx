@@ -61,7 +61,23 @@ export const ClientPayWizard: React.FC<Props> = ({
         : []
   );
   const [useBonus, setUseBonus] = useState(false);
-  const [selectedBankId, setSelectedBankId] = useState(() => bankAccounts[0]?.id || '');
+  const [payChannel, setPayChannel] = useState<'bs' | 'binance'>('bs');
+  const [lastUsedBankId, setLastUsedBankId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('alba_last_bank_account_id') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [selectedBankId, setSelectedBankId] = useState(() => {
+    try {
+      const saved = localStorage.getItem('alba_last_bank_account_id');
+      if (saved && bankAccounts.some((b) => b.id === saved)) return saved;
+    } catch {
+      // ignore
+    }
+    return bankAccounts[0]?.id || '';
+  });
   const [originBank, setOriginBank] = useState(() => (bankAccounts[0]?.accountType === 'binance' ? 'Binance Pay' : ''));
   const [paymentDate, setPaymentDate] = useState(today);
   const [reportedVes, setReportedVes] = useState('');
@@ -79,7 +95,12 @@ export const ClientPayWizard: React.FC<Props> = ({
   const totalUsdCents = Math.max(0, rawTotalUsdCents - appliedBonusCents);
   const totalVesCents =
     bcvQuote?.available && bcvQuote.rate ? convertUsdCentsToVesCents(totalUsdCents, bcvQuote.rate) : null;
-  const activeBank = bankAccounts.find((b) => b.id === selectedBankId) || bankAccounts[0] || null;
+  const filteredBanks = useMemo(
+    () => bankAccounts.filter((b) => (payChannel === 'binance' ? b.accountType === 'binance' : b.accountType !== 'binance')),
+    [bankAccounts, payChannel]
+  );
+  const activeBank =
+    filteredBanks.find((b) => b.id === selectedBankId) || filteredBanks[0] || bankAccounts[0] || null;
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -144,6 +165,7 @@ export const ClientPayWizard: React.FC<Props> = ({
           originBank: originBank.trim(),
           referenceNumber: referenceNumber.trim(),
           reportedAmountVesCents: vesCents,
+          bonusAppliedCents: appliedBonusCents,
           paymentDate,
           receiptImageDataUrl: receiptImage,
           idempotencyKey: idemKey,
@@ -155,10 +177,17 @@ export const ClientPayWizard: React.FC<Props> = ({
           originBank: originBank.trim(),
           referenceNumber: referenceNumber.trim(),
           reportedAmountVesCents: vesCents,
+          bonusAppliedCents: appliedBonusCents,
           paymentDate,
           receiptImageDataUrl: receiptImage,
           idempotencyKey: idemKey,
         });
+      }
+      try {
+        localStorage.setItem('alba_last_bank_account_id', activeBank.id);
+        setLastUsedBankId(activeBank.id);
+      } catch {
+        // ignore
       }
       setDoneResult({ ref: referenceNumber.trim(), count: selectedList.length, usdCents: totalUsdCents });
       toast.success('Pago reportado', 'Tu comprobante quedó En revisión.');
@@ -321,45 +350,97 @@ export const ClientPayWizard: React.FC<Props> = ({
               </div>
             ) : (
               <div className="space-y-3">
-                {bankAccounts.map((b) => {
-                  const active = (activeBank?.id || '') === b.id;
-                  const binance = b.accountType === 'binance';
-                  const rows: [string, string][] = binance
-                    ? [['Correo Binance Pay', b.accountNumberOrPhone], ['Beneficiario', b.accountHolder]]
-                    : [['Beneficiario', b.accountHolder], ['Cédula / RIF', b.taxOrPersonalId],
-                       [b.accountType === 'pago_movil' ? 'Teléfono' : 'Número de cuenta', b.accountNumberOrPhone],
-                       ['Banco', b.bankCode ? `${b.bankCode} - ${b.bankName}` : b.bankName]];
-                  if (totalVesCents !== null && !binance) rows.push(['Monto en Bs', (totalVesCents / 100).toFixed(2)]);
-                  if (binance) rows.push(['Monto en USD', (totalUsdCents / 100).toFixed(2)]);
-                  return (
-                    <div key={b.id} className={`rounded-2xl border p-4 ${active ? 'border-[#f97316] bg-orange-500/10' : 'border-[#1e293b] bg-[#090b10]'}`}>
-                      <button type="button" className="flex min-h-[48px] w-full items-center gap-3 text-left"
-                        onClick={() => {
-                          setSelectedBankId(b.id);
-                          setOriginBank(binance ? 'Binance Pay' : '');
-                          if (binance && totalVesCents !== null) setReportedVes((totalVesCents / 100).toFixed(2));
-                        }}>
-                        <BankLogo code={b.bankCode} binance={binance} />
-                        <span>
-                          <span className="block text-sm font-extrabold text-white">{b.label || b.bankName}</span>
-                          <span className="block text-xs text-[#94a3b8]">{binance ? 'Binance Pay' : b.accountType.replace('_', ' ')}</span>
-                        </span>
-                      </button>
-                      {active && rows.map(([k, v]) => (
-                        <div key={k} className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[#0f172a] p-3">
-                          <div className="min-w-0">
-                            <p className="text-xs text-[#94a3b8]">{k}</p>
-                            <p className="break-all text-sm font-bold text-white">{v}</p>
+                <div className="grid grid-cols-2 gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPayChannel('bs');
+                      const firstBs = bankAccounts.find((x) => x.accountType !== 'binance');
+                      if (firstBs) {
+                        setSelectedBankId(firstBs.id);
+                        setOriginBank('');
+                      }
+                    }}
+                    className={`min-h-[42px] rounded-xl text-xs font-extrabold transition ${
+                      payChannel === 'bs' ? 'bg-[#f97316] text-slate-950' : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Bolívares (Bs)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPayChannel('binance');
+                      const firstBin = bankAccounts.find((x) => x.accountType === 'binance');
+                      if (firstBin) {
+                        setSelectedBankId(firstBin.id);
+                        setOriginBank('Binance Pay');
+                        if (totalVesCents !== null) setReportedVes((totalVesCents / 100).toFixed(2));
+                      }
+                    }}
+                    className={`min-h-[42px] rounded-xl text-xs font-extrabold transition ${
+                      payChannel === 'binance' ? 'bg-[#f97316] text-slate-950' : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Binance Pay
+                  </button>
+                </div>
+
+                {filteredBanks.length === 0 ? (
+                  <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 text-center text-xs text-[#94a3b8]">
+                    No hay cuentas activas en {payChannel === 'binance' ? 'Binance Pay' : 'Bolívares'} todavía.
+                  </div>
+                ) : (
+                  filteredBanks.map((b) => {
+                    const active = (activeBank?.id || '') === b.id;
+                    const binance = b.accountType === 'binance';
+                    const isLastUsed = lastUsedBankId === b.id;
+                    const rows: [string, string][] = binance
+                      ? [['Correo Binance Pay', b.accountNumberOrPhone], ['Beneficiario', b.accountHolder]]
+                      : [['Beneficiario', b.accountHolder], ['Cédula / RIF', b.taxOrPersonalId],
+                         [b.accountType === 'pago_movil' ? 'Teléfono' : 'Número de cuenta', b.accountNumberOrPhone],
+                         ['Banco', b.bankCode ? `${b.bankCode} - ${b.bankName}` : b.bankName]];
+                    if (totalVesCents !== null && !binance) rows.push(['Monto en Bs', (totalVesCents / 100).toFixed(2)]);
+                    if (binance) rows.push(['Monto en USD', (totalUsdCents / 100).toFixed(2)]);
+                    return (
+                      <div key={b.id} className={`rounded-2xl border p-4 ${active ? 'border-[#f97316] bg-orange-500/10' : 'border-[#1e293b] bg-[#090b10]'}`}>
+                        <button type="button" className="flex min-h-[48px] w-full items-center gap-3 text-left"
+                          onClick={() => {
+                            setSelectedBankId(b.id);
+                            setOriginBank(binance ? 'Binance Pay' : '');
+                            if (binance && totalVesCents !== null) setReportedVes((totalVesCents / 100).toFixed(2));
+                            try {
+                              localStorage.setItem('alba_last_bank_account_id', b.id);
+                              setLastUsedBankId(b.id);
+                            } catch {
+                              // ignore
+                            }
+                          }}>
+                          <BankLogo code={b.bankCode} binance={binance} />
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-extrabold text-white">{b.label || b.bankName}</span>
+                              {isLastUsed && <Badge tone="info">Usado por última vez</Badge>}
+                            </span>
+                            <span className="block text-xs text-[#94a3b8]">{binance ? 'Binance Pay' : b.accountType.replace('_', ' ')}</span>
+                          </span>
+                        </button>
+                        {active && rows.map(([k, v]) => (
+                          <div key={k} className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[#0f172a] p-3">
+                            <div className="min-w-0">
+                              <p className="text-xs text-[#94a3b8]">{k}</p>
+                              <p className="break-all text-sm font-bold text-white">{v}</p>
+                            </div>
+                            <Button type="button" size="sm" variant="ghost" aria-label={`Copiar ${k}`}
+                              onClick={() => handleCopyField(`${k}_${b.id}`, v, k)}>
+                              {copiedKey === `${k}_${b.id}` ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
+                            </Button>
                           </div>
-                          <Button type="button" size="sm" variant="ghost" aria-label={`Copiar ${k}`}
-                            onClick={() => handleCopyField(`${k}_${b.id}`, v, k)}>
-                            {copiedKey === `${k}_${b.id}` ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  );
-                })}
+                        ))}
+                      </div>
+                    );
+                  })
+                )}
               </div>
             )}
           </div>

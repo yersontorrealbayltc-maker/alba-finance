@@ -557,12 +557,42 @@ export function createAlbaCreditRouter(options = {}) {
             createdAt: now,
           });
         }
+        if (bonusAppliedCents > 0) {
+          const curYm = caracasTodayIso().slice(0, 7);
+          const budgetRef = adminDb.collection('bonus_monthly_budgets').doc(curYm);
+          const budgetSnap = await tx.get(budgetRef);
+          const prevB = budgetSnap.exists
+            ? budgetSnap.data()
+            : {
+                month: curYm,
+                budgetCents: rules.initialMonthlyBonusBudgetCents ?? 3600,
+                reservedCents: 0,
+                usedCents: 0,
+              };
+          tx.set(budgetRef, {
+            ...prevB,
+            month: curYm,
+            reservedCents: Math.max(0, Number(prevB.reservedCents || 0) - bonusAppliedCents),
+            usedCents: Number(prevB.usedCents || 0) + bonusAppliedCents,
+            updatedAt: now,
+          });
+          tx.set(adminDb.collection('bonus_events').doc(), {
+            customerId: targetCustomerId,
+            type: 'USE',
+            amountCents: bonusAppliedCents,
+            contractId,
+            description: `Uso de bono en contrato ${contractId}`,
+            actorUid: req.albaAuth.uid,
+            createdAt: now,
+          });
+        }
         const nextBonusBal = Math.max(0, curBonus - bonusAppliedCents);
         const nextReserved = Math.max(0, Number(profile.bonusReservedCents || 0) - bonusAppliedCents);
         profile.bonusBalanceCents = nextBonusBal;
         profile.bonusReservedCents = nextReserved;
         if (nextBonusBal === 0 && !profile.bonusDepletedAt) {
           profile.bonusDepletedAt = now;
+          profile.paidSinceDepletedCents = 0;
         }
         const createdInstallments = [];
         for (const p of planned) {
@@ -946,6 +976,20 @@ export function createAlbaCreditRouter(options = {}) {
 
         const nextUsed = Math.max(0, profile.usedCreditCents - usdToApply);
         const prevTier = profile.tierId || 'bronce';
+        const curBonusRaw =
+          typeof profile.bonusBalanceCents === 'number'
+            ? profile.bonusBalanceCents
+            : profile.creditLimitCents ?? rules.tiers[prevTier]?.creditLimitCents ?? 600;
+        const reportBonusUsed = Math.min(curBonusRaw, Math.max(0, Number(report.bonusAppliedCents || 0)));
+        const curBonus = Math.max(0, curBonusRaw - reportBonusUsed);
+
+        const prevGranted = Array.isArray(profile.grantedTiers) ? [...profile.grantedTiers] : [prevTier];
+        let nextDepletedAt = curBonus === 0 ? profile.bonusDepletedAt || now : profile.bonusDepletedAt || null;
+        let nextPaidSinceDepleted = Math.max(0, Number(profile.paidSinceDepletedCents || 0));
+        if (curBonus === 0 && nextDepletedAt && lateCount === 0 && realCashPaidCents > 0) {
+          nextPaidSinceDepleted += realCashPaidCents;
+        }
+
         const draftProfile = {
           ...profile,
           points: Math.max(0, (profile.points || 0) + pointsDelta),
@@ -954,17 +998,68 @@ export function createAlbaCreditRouter(options = {}) {
           latePayments: (profile.latePayments || 0) + lateCount,
           lastLateAt: lateCount > 0 ? now : profile.lastLateAt || null,
           completedCredits: (profile.completedCredits || 0) + completedCreditsDelta,
+          paidSinceDepletedCents: nextPaidSinceDepleted,
+          grantedTiers: prevGranted,
           lastReviewedAt: now,
         };
         const nextTier = evaluateTierProgression(draftProfile, rules);
         const TIER_SEQ = ['bronce', 'plata', 'oro', 'platino'];
         const upgraded = TIER_SEQ.indexOf(nextTier) > TIER_SEQ.indexOf(prevTier);
-        const curBonus =
-          typeof profile.bonusBalanceCents === 'number'
-            ? profile.bonusBalanceCents
-            : profile.creditLimitCents ?? rules.tiers[prevTier]?.creditLimitCents ?? 600;
         const newTierBonus = rules.tiers[nextTier]?.creditLimitCents ?? curBonus;
-        const nextBonus = upgraded ? Math.max(curBonus, newTierBonus) : curBonus;
+
+        let nextBonus = curBonus;
+        const nextGranted = [...prevGranted];
+        let refillGranted = false;
+
+        if (upgraded && !nextGranted.includes(nextTier)) {
+          nextBonus = Math.max(curBonus, newTierBonus);
+          nextGranted.push(nextTier);
+          if (nextBonus > 0) {
+            nextDepletedAt = null;
+            nextPaidSinceDepleted = 0;
+          }
+          tx.set(adminDb.collection('bonus_events').doc(), {
+            customerId: report.customerId,
+            type: 'GRANT',
+            amountCents: nextBonus,
+            tierId: nextTier,
+            description: `Bono otorgado por subir a nivel ${nextTier.toUpperCase()}`,
+            actorUid: req.albaAuth.uid,
+            createdAt: now,
+          });
+        } else if (nextTier === 'platino' && nextBonus === 0 && nextDepletedAt && lateCount === 0) {
+          const daysRequired = rules.platinumRegenDays ?? 180;
+          const paidRequired = rules.platinumRegenMinPaidCents ?? 10800;
+          const refillCents = rules.platinumRegenCents ?? 900;
+          const daysElapsed = Math.floor((Date.now() - new Date(nextDepletedAt).getTime()) / 86400000);
+          if (daysElapsed >= daysRequired && nextPaidSinceDepleted >= paidRequired) {
+            nextBonus = refillCents;
+            nextDepletedAt = null;
+            nextPaidSinceDepleted = 0;
+            refillGranted = true;
+            tx.set(adminDb.collection('bonus_events').doc(), {
+              customerId: report.customerId,
+              type: 'PLATINUM_REFILL',
+              amountCents: refillCents,
+              tierId: 'platino',
+              description: `Reintegro Platino ($${(refillCents / 100).toFixed(2)}) tras 6 meses y $108 pagados a tiempo`,
+              actorUid: req.albaAuth.uid,
+              createdAt: now,
+            });
+          }
+        }
+
+        if (reportBonusUsed > 0) {
+          tx.set(adminDb.collection('bonus_events').doc(), {
+            customerId: report.customerId,
+            type: 'USE',
+            amountCents: reportBonusUsed,
+            paymentReportId: reportId,
+            description: `Uso de bono en pago ref. ${report.referenceNumber}`,
+            actorUid: req.albaAuth.uid,
+            createdAt: now,
+          });
+        }
 
         const nextHistory = [
           ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-19) : []),
@@ -976,7 +1071,10 @@ export function createAlbaCreditRouter(options = {}) {
           tierId: nextTier,
           creditLimitCents: newTierBonus,
           bonusBalanceCents: nextBonus,
-          availableCreditCents: nextBonus,
+          bonusDepletedAt: nextDepletedAt,
+          paidSinceDepletedCents: nextPaidSinceDepleted,
+          grantedTiers: nextGranted,
+          availableCreditCents: Math.max(0, nextBonus - Number(profile.bonusReservedCents || 0)),
           pointsHistory: nextHistory,
         });
 
@@ -985,6 +1083,15 @@ export function createAlbaCreditRouter(options = {}) {
             recipientUid: report.customerId,
             title: `¡Subiste a nivel ${nextTier.toUpperCase()}!`,
             body: `Tu bono de regalo ahora es de $${(nextBonus / 100).toFixed(2)} USD. Sigue pagando puntual para mantener tus beneficios.`,
+            category: 'subida_nivel',
+            read: false,
+            createdAt: now,
+          });
+        } else if (refillGranted) {
+          tx.set(adminDb.collection('notifications').doc(), {
+            recipientUid: report.customerId,
+            title: '¡Reintegro Platino acreditado!',
+            body: `Cumpliste 6 meses y $108 pagados a tiempo. Recibiste $${(nextBonus / 100).toFixed(2)} USD en tu bono de regalo.`,
             category: 'subida_nivel',
             read: false,
             createdAt: now,
@@ -1535,7 +1642,7 @@ export function createAlbaCreditRouter(options = {}) {
     }
   });
 
-  // 11. Rule 1B-A Protection 2: Gym monthly bonus budget status (10% of previous month's real income)
+  // 11. Rule 1B-A Protection 2: Gym monthly bonus budget status (10% of previous month's real income, stored in bonus_monthly_budgets/{YYYY-MM})
   async function computeMonthlyBonusBudget(adminDb, rules) {
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(new Date());
     const curYm = today.slice(0, 7);
@@ -1543,7 +1650,8 @@ export function createAlbaCreditRouter(options = {}) {
     const prevDate = new Date(Date.UTC(y, m - 2, 1));
     const prevYm = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, '0')}`;
 
-    const [cfgSnap, ledgerSnap, fiadoPaySnap, contractsSnap] = await Promise.all([
+    const [budgetDocSnap, cfgSnap, ledgerSnap, fiadoPaySnap, contractsSnap] = await Promise.all([
+      adminDb.collection('bonus_monthly_budgets').doc(curYm).get(),
       adminDb.collection('gym_credit_config').doc('default').get(),
       adminDb.collection('alba_finance_ledger').get(),
       adminDb.collection('fiado_payments').get(),
@@ -1563,29 +1671,42 @@ export function createAlbaCreditRouter(options = {}) {
         prevMonthIncomeCents += Math.round(Number(p.amount || 0) * 100);
       }
     });
-    if (prevMonthIncomeCents <= 0) {
-      const avgIncomeUsd = cfgSnap.exists ? Number(cfgSnap.data().avgMonthlyIncome || 180) : 180;
-      prevMonthIncomeCents = Math.round(avgIncomeUsd * 100);
-    }
 
     const budgetPct = Number(rules?.monthlyBonusBudgetPercent ?? 10);
-    const monthlyBudgetCents = Math.floor((prevMonthIncomeCents * budgetPct) / 100);
+    let monthlyBudgetCents = 0;
+    if (prevMonthIncomeCents > 0) {
+      monthlyBudgetCents = Math.floor((prevMonthIncomeCents * budgetPct) / 100);
+    } else if (typeof rules?.initialMonthlyBonusBudgetCents === 'number' && rules.initialMonthlyBonusBudgetCents > 0) {
+      monthlyBudgetCents = Math.round(rules.initialMonthlyBonusBudgetCents);
+    } else {
+      const avgIncomeUsd = cfgSnap.exists ? Number(cfgSnap.data().avgMonthlyIncome || 180) : 180;
+      monthlyBudgetCents = Math.floor((Math.round(avgIncomeUsd * 100) * budgetPct) / 100);
+    }
 
     let usedThisMonthCents = 0;
-    contractsSnap.docs.forEach((d) => {
-      const c = d.data();
-      if (String(c.createdAt || '').startsWith(curYm)) {
-        usedThisMonthCents += Math.max(0, Number(c.bonusAppliedCents || 0));
-      }
-    });
+    let reservedThisMonthCents = 0;
+    if (budgetDocSnap.exists) {
+      const b = budgetDocSnap.data();
+      usedThisMonthCents = Math.max(0, Number(b.usedCents || 0));
+      reservedThisMonthCents = Math.max(0, Number(b.reservedCents || 0));
+    } else {
+      contractsSnap.docs.forEach((d) => {
+        const c = d.data();
+        if (String(c.createdAt || '').startsWith(curYm)) {
+          usedThisMonthCents += Math.max(0, Number(c.bonusAppliedCents || 0));
+        }
+      });
+    }
 
-    const remainingBudgetCents = Math.max(0, monthlyBudgetCents - usedThisMonthCents);
+    const committedCents = usedThisMonthCents + reservedThisMonthCents;
+    const remainingBudgetCents = Math.max(0, monthlyBudgetCents - committedCents);
     return {
       month: curYm,
       prevMonthIncomeCents,
       budgetPercent: budgetPct,
       monthlyBudgetCents,
       usedThisMonthCents,
+      reservedThisMonthCents,
       remainingBudgetCents,
       budgetExhausted: remainingBudgetCents <= 0,
     };
@@ -1602,7 +1723,7 @@ export function createAlbaCreditRouter(options = {}) {
     }
   });
 
-  // 12. Rule 1B-A: Client submits credit request -> backend atomically reserves bonusReservedCents
+  // 12. Rule 1B-A: Client submits credit request -> backend atomically reserves bonusReservedCents on profile + bonus_monthly_budgets/{YYYY-MM}
   router.post('/credit-requests', async (req, res) => {
     try {
       const { adminDb } = resolveServices();
@@ -1630,7 +1751,8 @@ export function createAlbaCreditRouter(options = {}) {
       }
 
       const rules = await getActiveRuleVersion(adminDb);
-      const budget = await computeMonthlyBonusBudget(adminDb, rules);
+      const budgetBase = await computeMonthlyBonusBudget(adminDb, rules);
+      const curYm = budgetBase.month;
       const now = new Date().toISOString();
 
       const out = await adminDb.runTransaction(async (tx) => {
@@ -1641,7 +1763,9 @@ export function createAlbaCreditRouter(options = {}) {
         }
 
         const profileRef = adminDb.collection('credit_profiles').doc(customerId);
-        const profileSnap = await tx.get(profileRef);
+        const budgetRef = adminDb.collection('bonus_monthly_budgets').doc(curYm);
+        const [profileSnap, budgetSnap] = await Promise.all([tx.get(profileRef), tx.get(budgetRef)]);
+
         const baseBonus = rules.tiers.bronce.creditLimitCents;
         const profile = profileSnap.exists
           ? profileSnap.data()
@@ -1656,6 +1780,8 @@ export function createAlbaCreditRouter(options = {}) {
               availableCreditCents: baseBonus,
               bonusBalanceCents: baseBonus,
               bonusReservedCents: 0,
+              paidSinceDepletedCents: 0,
+              grantedTiers: ['bronce'],
               status: 'activo',
               punctualPayments: 0,
               latePayments: 0,
@@ -1663,13 +1789,24 @@ export function createAlbaCreditRouter(options = {}) {
               lastReviewedAt: now,
             };
 
+        const bDoc = budgetSnap.exists
+          ? budgetSnap.data()
+          : {
+              month: curYm,
+              budgetCents: budgetBase.monthlyBudgetCents,
+              reservedCents: 0,
+              usedCents: budgetBase.usedThisMonthCents,
+            };
+        const liveBudgetCents = Math.max(Number(bDoc.budgetCents || 0), budgetBase.monthlyBudgetCents);
+        const liveRemaining = Math.max(0, liveBudgetCents - Number(bDoc.usedCents || 0) - Number(bDoc.reservedCents || 0));
+
         const rawBonus =
           typeof profile.bonusBalanceCents === 'number' ? profile.bonusBalanceCents : profile.creditLimitCents ?? baseBonus;
         const curReserved = Math.max(0, Number(profile.bonusReservedCents || 0));
         const availBonus = Math.max(0, rawBonus - curReserved);
         const requestedBonus = Math.max(0, Math.round(Number(bonusReservedCents || 0)));
-        const maxBy50 = Math.floor((Math.max(0, Number(estimatedTotalUsdCents || 0)) * (rules.maxBonusCoveragePercent ?? 50)) / 100);
-        const effectiveReserve = Math.min(requestedBonus, availBonus, maxBy50, budget.remainingBudgetCents);
+        const maxBy50 = Math.floor((Math.max(0, Number(estimatedTotalUsdCents || 0)) * (rules.bonusMaxCoveragePercent ?? 50)) / 100);
+        const effectiveReserve = Math.min(requestedBonus, availBonus, maxBy50, liveRemaining);
 
         const reqRef = adminDb.collection('credit_requests').doc();
         const requestDoc = {
@@ -1694,9 +1831,25 @@ export function createAlbaCreditRouter(options = {}) {
             availableCreditCents: Math.max(0, rawBonus - (curReserved + effectiveReserve)),
             lastReviewedAt: now,
           });
+          tx.set(budgetRef, {
+            month: curYm,
+            budgetCents: liveBudgetCents,
+            usedCents: Number(bDoc.usedCents || 0),
+            reservedCents: Number(bDoc.reservedCents || 0) + effectiveReserve,
+            updatedAt: now,
+          });
+          tx.set(adminDb.collection('bonus_events').doc(), {
+            customerId,
+            type: 'RESERVE',
+            amountCents: effectiveReserve,
+            requestId: reqRef.id,
+            description: `Reserva de bono al solicitar crédito (${serviceModality})`,
+            actorUid: customerId,
+            createdAt: now,
+          });
         }
 
-        return { id: reqRef.id, ...requestDoc, budgetExhausted: requestedBonus > 0 && budget.budgetExhausted };
+        return { id: reqRef.id, ...requestDoc, budgetExhausted: requestedBonus > 0 && liveRemaining <= 0 };
       });
 
       res.status(201).json(out);
@@ -1705,7 +1858,7 @@ export function createAlbaCreditRouter(options = {}) {
     }
   });
 
-  // 13. Rule 1B-A: Owner/Staff rejects credit request -> atomically releases bonusReservedCents
+  // 13. Rule 1B-A: Owner/Staff rejects credit request -> atomically releases bonusReservedCents on profile + bonus_monthly_budgets
   router.post('/credit-requests/:requestId/reject', async (req, res) => {
     if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
       res.status(403).json({ error: 'Permiso denegado.' });
@@ -1731,7 +1884,9 @@ export function createAlbaCreditRouter(options = {}) {
         const reserved = Math.max(0, Number(data.bonusReservedCents || 0));
         if (reserved > 0) {
           const profileRef = adminDb.collection('credit_profiles').doc(data.customerId);
-          const profileSnap = await tx.get(profileRef);
+          const reqMonth = String(data.createdAt || now).slice(0, 7);
+          const budgetRef = adminDb.collection('bonus_monthly_budgets').doc(reqMonth);
+          const [profileSnap, budgetSnap] = await Promise.all([tx.get(profileRef), tx.get(budgetRef)]);
           if (profileSnap.exists) {
             const p = profileSnap.data();
             const nextReserved = Math.max(0, Number(p.bonusReservedCents || 0) - reserved);
@@ -1742,6 +1897,22 @@ export function createAlbaCreditRouter(options = {}) {
               lastReviewedAt: now,
             });
           }
+          if (budgetSnap.exists) {
+            const b = budgetSnap.data();
+            tx.update(budgetRef, {
+              reservedCents: Math.max(0, Number(b.reservedCents || 0) - reserved),
+              updatedAt: now,
+            });
+          }
+          tx.set(adminDb.collection('bonus_events').doc(), {
+            customerId: data.customerId,
+            type: 'RELEASE',
+            amountCents: reserved,
+            requestId,
+            description: `Devolución de bono reservado por solicitud rechazada (${String(reason).trim()})`,
+            actorUid: req.albaAuth.uid,
+            createdAt: now,
+          });
         }
 
         tx.update(reqRef, {
@@ -1767,7 +1938,7 @@ export function createAlbaCreditRouter(options = {}) {
     }
   });
 
-  // 14. Rule 1B-D: Cash sale ("venta de contado") awards 1 pt per $1 real cash paid & auto-recalculates level
+  // 14. Rule 1B-D: Cash sale ("venta de contado") awards 1 pt per $1 real cash paid, tracks paidSinceDepletedCents & auto-recalculates level
   router.post('/sales/cash', async (req, res) => {
     if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
       res.status(403).json({ error: 'Solo personal autorizado puede registrar ventas de contado.' });
@@ -1806,6 +1977,8 @@ export function createAlbaCreditRouter(options = {}) {
               availableCreditCents: baseBonus,
               bonusBalanceCents: baseBonus,
               bonusReservedCents: 0,
+              paidSinceDepletedCents: 0,
+              grantedTiers: ['bronce'],
               status: 'activo',
               punctualPayments: 0,
               latePayments: 0,
@@ -1816,21 +1989,68 @@ export function createAlbaCreditRouter(options = {}) {
 
         const ptsEarned = Math.floor(cents / 100) * (rules.pointsPerDollarPaid ?? 1);
         const prevTier = profile.tierId || 'bronce';
+        const curBonus =
+          typeof profile.bonusBalanceCents === 'number'
+            ? profile.bonusBalanceCents
+            : profile.creditLimitCents ?? rules.tiers[prevTier]?.creditLimitCents ?? baseBonus;
+        const prevGranted = Array.isArray(profile.grantedTiers) ? [...profile.grantedTiers] : [prevTier];
+        let nextDepletedAt = profile.bonusDepletedAt || null;
+        let nextPaidSinceDepleted = Math.max(0, Number(profile.paidSinceDepletedCents || 0));
+        if (curBonus === 0 && nextDepletedAt && cents > 0) {
+          nextPaidSinceDepleted += cents;
+        }
+
         const draftProfile = {
           ...profile,
           points: Math.max(0, Number(profile.points || 0) + ptsEarned),
           punctualPayments: Number(profile.punctualPayments || 0) + 1,
+          paidSinceDepletedCents: nextPaidSinceDepleted,
+          grantedTiers: prevGranted,
           lastReviewedAt: now,
         };
         const nextTier = evaluateTierProgression(draftProfile, rules);
         const TIER_SEQ = ['bronce', 'plata', 'oro', 'platino'];
         const upgraded = TIER_SEQ.indexOf(nextTier) > TIER_SEQ.indexOf(prevTier);
-        const curBonus =
-          typeof profile.bonusBalanceCents === 'number'
-            ? profile.bonusBalanceCents
-            : profile.creditLimitCents ?? rules.tiers[prevTier]?.creditLimitCents ?? baseBonus;
         const newTierBonus = rules.tiers[nextTier]?.creditLimitCents ?? curBonus;
-        const nextBonus = upgraded ? Math.max(curBonus, newTierBonus) : curBonus;
+
+        let nextBonus = curBonus;
+        const nextGranted = [...prevGranted];
+        if (upgraded && !nextGranted.includes(nextTier)) {
+          nextBonus = Math.max(curBonus, newTierBonus);
+          nextGranted.push(nextTier);
+          if (nextBonus > 0) {
+            nextDepletedAt = null;
+            nextPaidSinceDepleted = 0;
+          }
+          tx.set(adminDb.collection('bonus_events').doc(), {
+            customerId,
+            type: 'GRANT',
+            amountCents: nextBonus,
+            tierId: nextTier,
+            description: `Bono otorgado por subir a nivel ${nextTier.toUpperCase()} (venta contado)`,
+            actorUid: req.albaAuth.uid,
+            createdAt: now,
+          });
+        } else if (nextTier === 'platino' && nextBonus === 0 && nextDepletedAt) {
+          const daysRequired = rules.platinumRegenDays ?? 180;
+          const paidRequired = rules.platinumRegenMinPaidCents ?? 10800;
+          const refillCents = rules.platinumRegenCents ?? 900;
+          const daysElapsed = Math.floor((Date.now() - new Date(nextDepletedAt).getTime()) / 86400000);
+          if (daysElapsed >= daysRequired && nextPaidSinceDepleted >= paidRequired) {
+            nextBonus = refillCents;
+            nextDepletedAt = null;
+            nextPaidSinceDepleted = 0;
+            tx.set(adminDb.collection('bonus_events').doc(), {
+              customerId,
+              type: 'PLATINUM_REFILL',
+              amountCents: refillCents,
+              tierId: 'platino',
+              description: `Reintegro Platino ($${(refillCents / 100).toFixed(2)}) tras 6 meses y $108 pagados a tiempo`,
+              actorUid: req.albaAuth.uid,
+              createdAt: now,
+            });
+          }
+        }
 
         const nextHistory = [
           ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-19) : []),
@@ -1857,6 +2077,9 @@ export function createAlbaCreditRouter(options = {}) {
           tierId: nextTier,
           creditLimitCents: newTierBonus,
           bonusBalanceCents: nextBonus,
+          bonusDepletedAt: nextDepletedAt,
+          paidSinceDepletedCents: nextPaidSinceDepleted,
+          grantedTiers: nextGranted,
           availableCreditCents: Math.max(0, nextBonus - Number(profile.bonusReservedCents || 0)),
           pointsHistory: nextHistory,
         });

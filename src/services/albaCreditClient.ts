@@ -109,6 +109,7 @@ export const albaCreditApi = {
     originBank: string;
     referenceNumber: string;
     reportedAmountVesCents: number;
+    bonusAppliedCents?: number;
     paymentDate: string;
     receiptImageDataUrl: string;
     idempotencyKey: string;

@@ -10,6 +10,7 @@ import { formatUsdCents, formatVesCents } from '../../../shared/albaCredit/money
 import { formatShortDate } from '../../utils/financeEngine';
 import { Badge, Button, Card, EmptyState, Input, Tabs } from '../ui/Primitives';
 import { Modal } from '../ui/Overlays';
+import { BankLogo } from '../ui/BankLogo';
 import { useToast } from '../ui/ToastProvider';
 
 interface BankStatementLine {
@@ -469,7 +470,15 @@ export const OwnerReconciliationModule: React.FC = () => {
             {bankAccounts.map((b) => (
               <Card key={b.id} className="text-xs space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <strong className="text-sm text-white">{b.bankName}</strong>
+                  <div className="flex items-center gap-2.5">
+                    <BankLogo code={b.bankCode} binance={b.accountType === 'binance'} />
+                    <div>
+                      <strong className="block text-sm text-white">{b.label || b.bankName}</strong>
+                      <span className="text-[11px] text-[#94a3b8]">
+                        {b.accountType === 'binance' ? 'Binance Pay (USD)' : `${b.bankCode ? `${b.bankCode} · ` : ''}${b.bankName}`}
+                      </span>
+                    </div>
+                  </div>
                   <div className="flex items-center gap-1.5">
                     <Badge tone={b.active ? 'success' : 'neutral'}>{b.active ? 'Activa' : 'Inactiva'}</Badge>
                     <Button
