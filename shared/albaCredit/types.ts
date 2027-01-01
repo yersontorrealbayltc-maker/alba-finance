@@ -26,7 +26,7 @@ export type ServiceModality = 'sesion' | 'semana' | 'mensualidad';
 export interface CreditTierRule {
   tierId: CreditTierId;
   label: string;
-  creditLimitCents: number; // Integer USD cents
+  creditLimitCents: number; // Integer USD cents (Gift Bonus amount per tier: $6/$9/$18/$27)
   financingFeeBps: number; // Basis points: 1500 = 15.00%
   minPointsRequired: number;
   minCompletedCredits: number;
@@ -48,9 +48,24 @@ export interface CreditRuleVersion {
   pointsPerPunctualPayment: number;
   bonusPointsEarlyPayment: number;
   penaltyPointsLatePayment: number;
+  // Rule 1B-A & 1B-D configurable gift bonus & points parameters
+  bonusMaxCoveragePercent?: number; // Default 50%
+  monthlyBonusBudgetPercent?: number; // Default 10% of previous month's real income
+  platinumRegenDays?: number; // Default 90 days after reaching $0
+  platinumRegenCents?: number; // Default 600 ($6)
+  pointsPerDollarPaid?: number; // Default 1 pt per $1 real cash paid on time
+  bonusPointsPlanCompleted?: number; // Default +5 pts
+  penaltyPointsLate?: number; // Default -10 pts
+  noLateDaysForUpgrade?: number; // Default 90 days
   tiers: Record<CreditTierId, CreditTierRule>;
   updatedBy: string;
   updatedAt: string;
+}
+
+export interface PointsHistoryEntry {
+  delta: number;
+  reason: string;
+  createdAt: string;
 }
 
 export interface CreditProfile {
@@ -62,6 +77,12 @@ export interface CreditProfile {
   creditLimitCents: number;
   usedCreditCents: number;
   availableCreditCents: number;
+  // Rule 1B-A: Gift Bonus state (optional discount, NEVER credit limit)
+  bonusBalanceCents?: number;
+  bonusReservedCents?: number;
+  bonusDepletedAt?: string | null;
+  lastLateAt?: string | null;
+  pointsHistory?: PointsHistoryEntry[];
   status: CreditProfileStatus;
   punctualPayments: number;
   latePayments: number;
@@ -95,6 +116,7 @@ export interface CreditContract {
   serviceModality: ServiceModality;
   servicePeriodKey: string; // Unique per customer + service period
   cashPriceCents: number;
+  bonusAppliedCents?: number; // Rule 1B-A promotional discount (never cash)
   tierId: CreditTierId;
   ruleVersionId: string;
   financingFeeBpsApplied: number;
@@ -158,12 +180,14 @@ export interface PaymentReport {
   customerName: string;
   contractId: string;
   installmentId: string;
+  installmentIds?: string[];
   bankAccountId: string;
   originBank: string;
   referenceNumber: string;
   reportedAmountVesCents: number;
   expectedAmountVesCents: number;
   expectedAmountUsdCents: number;
+  bonusAppliedCents?: number; // Rule 1B-A optional bonus discount applied on payment
   appliedBcvRate: number;
   appliedBcvEffectiveDate: string;
   paymentDate: string; // YYYY-MM-DD
@@ -185,6 +209,7 @@ export type DoubleLedgerAccount =
   | 'PAGO_REPORTADO_PENDIENTE'
   | 'CONTRA_PAGO_REPORTADO'
   | 'EFECTIVO_RECIBIDO_CONFIRMADO'
+  | 'DESCUENTO_PROMOCIONAL_BONO'
   | 'REVERSION_AJUSTE_AUTORIZADO';
 
 export interface DoubleLedgerEntry {
@@ -211,10 +236,10 @@ export interface DoubleLedgerEntry {
 }
 
 export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
-  versionId: 'sim-v1.0.0',
+  versionId: 'sim-v2.0.0',
   effectiveFrom: '2026-01-01T00:00:00.000Z',
   environmentMode: 'simulacion',
-  financingFeesLegalApproved: false, // Must remain false until legal approval in Venezuela
+  financingFeesLegalApproved: false,
   legalApprovalNote:
     'Tasas ilustrativas solo para pruebas/simulación. No habilitar cargos reales en producción sin validación jurídica en Venezuela.',
   albaCreditEnabled: true,
@@ -222,17 +247,25 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
   maxInstallmentsPerCalendarMonth: 3,
   allowWeekendHolidayLastOfficialBcv: true,
   bcvPolicyDescription:
-    'Deuda expresada en USD como referencia y pagadera en VES a la tasa oficial BCV vigente del día de pago (o última tasa oficial vigente en fines de semana/feriados).',
-  globalExposureLimitCents: 18000, // $180.00 default simulation cap
-  pointsPerPunctualPayment: 10,
-  bonusPointsEarlyPayment: 5,
-  penaltyPointsLatePayment: 15,
+    'Deuda expresada en USD como referencia y pagadera en VES a la tasa oficial BCV vigente del día de pago.',
+  globalExposureLimitCents: 18000, // $180.00 alert threshold for owner
+  pointsPerPunctualPayment: 1,
+  bonusPointsEarlyPayment: 0,
+  penaltyPointsLatePayment: 10,
+  bonusMaxCoveragePercent: 50,
+  monthlyBonusBudgetPercent: 10,
+  platinumRegenDays: 90,
+  platinumRegenCents: 600,
+  pointsPerDollarPaid: 1,
+  bonusPointsPlanCompleted: 5,
+  penaltyPointsLate: 10,
+  noLateDaysForUpgrade: 90,
   tiers: {
     bronce: {
       tierId: 'bronce',
       label: 'Bronce',
-      creditLimitCents: 600, // $6.00
-      financingFeeBps: 1800, // 18% illustrative
+      creditLimitCents: 600, // $6.00 Gift Bonus
+      financingFeeBps: 1800,
       minPointsRequired: 0,
       minCompletedCredits: 0,
       maxAllowedLatePayments: 0,
@@ -240,32 +273,32 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
     plata: {
       tierId: 'plata',
       label: 'Plata',
-      creditLimitCents: 900, // $9.00
-      financingFeeBps: 1500, // 15% illustrative
+      creditLimitCents: 900, // $9.00 Gift Bonus
+      financingFeeBps: 1500,
       minPointsRequired: 30,
-      minCompletedCredits: 1,
+      minCompletedCredits: 0,
       maxAllowedLatePayments: 0,
     },
     oro: {
       tierId: 'oro',
       label: 'Oro',
-      creditLimitCents: 1800, // $18.00
-      financingFeeBps: 1200, // 12% illustrative
-      minPointsRequired: 70,
-      minCompletedCredits: 2,
+      creditLimitCents: 1800, // $18.00 Gift Bonus
+      financingFeeBps: 1200,
+      minPointsRequired: 100,
+      minCompletedCredits: 0,
       maxAllowedLatePayments: 0,
     },
     platino: {
       tierId: 'platino',
       label: 'Platino',
-      creditLimitCents: 2700, // $27.00
-      financingFeeBps: 1000, // 10% illustrative
-      minPointsRequired: 120,
-      minCompletedCredits: 4,
+      creditLimitCents: 2700, // $27.00 Gift Bonus (+ $6 regen every 90d after $0)
+      financingFeeBps: 1000,
+      minPointsRequired: 220,
+      minCompletedCredits: 0,
       maxAllowedLatePayments: 0,
     },
   },
-  updatedBy: 'system-simulation',
+  updatedBy: 'system',
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
 

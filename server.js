@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAlbaCreditRouter } from './server/albaCreditApi.js';
+import { createAlbaCreditRouter, startBcvAutoScheduler } from './server/albaCreditApi.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,6 +21,7 @@ app.get('/api/health', (_req, res) => {
 
 if (process.env.ALBA_CREDIT_ENABLED !== 'false') {
   app.use('/api/alba-credit', createAlbaCreditRouter());
+  startBcvAutoScheduler();
 }
 
 app.use(express.static(distDir, { maxAge: '1h', index: false }));

@@ -21,6 +21,7 @@ interface CreditRequestDoc {
   installmentCount: number;
   dueDates: string[];
   estimatedTotalUsdCents: number;
+  bonusReservedCents?: number;
   status: 'pendiente' | 'aprobada' | 'rechazada';
   createdAt: string;
 }
@@ -31,9 +32,10 @@ interface Props {
   users: UserProfile[];
   accounts: FiadoAccount[];
   extensions: ExtensionRequest[];
+  globalExposureExceeded?: boolean;
 }
 
-export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensions }) => {
+export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensions, globalExposureExceeded = false }) => {
   const { firebaseUser } = useAuth();
   const toast = useToast();
   const [chip, setChip] = useState<ApprovalChip>('todo');
@@ -71,6 +73,7 @@ export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensi
         serviceModality: req.serviceModality,
         servicePeriodKey: req.servicePeriodKey,
         cashPriceCents: SERVICE_CASH_PRICES_CENTS[req.serviceModality],
+        bonusAppliedCents: req.bonusReservedCents || 0,
         installmentCount: req.installmentCount,
         dueDates: req.dueDates,
         acceptedByCustomerAt: req.createdAt,
@@ -104,7 +107,7 @@ export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensi
         reviewedBy: firebaseUser.uid,
         reviewedAt: new Date().toISOString(),
       });
-      toast.info('Solicitud rechazada');
+      toast.info('Solicitud rechazada (el bono reservado queda intacto para el cliente)');
     } catch (err) {
       toast.error('No se pudo rechazar', err instanceof Error ? err.message : '');
     } finally {
@@ -114,6 +117,12 @@ export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensi
 
   return (
     <div className="space-y-4">
+      {globalExposureExceeded && (
+        <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <strong>Alerta de tope global:</strong> la deuda total activa supera el tope sugerido del gimnasio. Puedes aprobar bajo tu criterio o pedir abono previo.
+        </div>
+      )}
+
       <div className="flex flex-wrap gap-1.5">
         {(
           [
@@ -145,38 +154,48 @@ export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensi
       ) : (
         <div className="space-y-3">
           {(chip === 'todo' || chip === 'credito') &&
-            creditRequests.map((req) => (
-              <Card key={req.id} className="space-y-3">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <Badge tone="warning">Solicitud de crédito</Badge>
-                    <h3 className="mt-1.5 text-sm font-extrabold text-white">
-                      {req.customerName} · {req.serviceModality.toUpperCase()} ({req.installmentCount} cuotas)
-                    </h3>
-                    <p className="text-xs text-[#94a3b8]">
-                      Antes: sin contrato para {req.servicePeriodKey} → Después: +{formatUsdCents(req.estimatedTotalUsdCents)} ({req.dueDates.map(formatShortDate).join(', ')})
-                    </p>
+            creditRequests.map((req) => {
+              const curDebt = accountByUid[req.customerId]?.currentDebt || 0;
+              return (
+                <Card key={req.id} className="space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge tone="warning">Solicitud de crédito</Badge>
+                        {req.bonusReservedCents ? (
+                          <Badge tone="success">🎁 Bono reservado: {formatUsdCents(req.bonusReservedCents)}</Badge>
+                        ) : null}
+                      </div>
+                      <h3 className="mt-1.5 text-sm font-extrabold text-white">
+                        {req.customerName} · {req.serviceModality.toUpperCase()} ({req.installmentCount} cuotas)
+                      </h3>
+                      <p className="text-xs text-[#94a3b8]">
+                        Deuda actual: <strong className="text-white">${curDebt.toFixed(2)}</strong> · Total financiado:{' '}
+                        <strong className="text-orange-300">{formatUsdCents(req.estimatedTotalUsdCents)}</strong> · Fechas:{' '}
+                        {req.dueDates.map(formatShortDate).join(', ')}
+                      </p>
+                    </div>
                   </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={reasons[req.id] || ''}
-                    onChange={(e) => setReasons((p) => ({ ...p, [req.id]: e.target.value }))}
-                    placeholder="Motivo si rechazas..."
-                    className="min-h-[40px] flex-1 rounded-xl border border-[#334155] bg-[#090b10] px-3 text-xs text-white"
-                  />
-                  <Button size="sm" variant="danger" loading={busyId === req.id} onClick={() => rejectCredit(req)}>
-                    <XCircle className="h-4 w-4" />
-                    <span>Rechazar</span>
-                  </Button>
-                  <Button size="sm" variant="primary" loading={busyId === req.id} onClick={() => approveCredit(req)}>
-                    <CheckCircle2 className="h-4 w-4" />
-                    <span>Aprobar</span>
-                  </Button>
-                </div>
-              </Card>
-            ))}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={reasons[req.id] || ''}
+                      onChange={(e) => setReasons((p) => ({ ...p, [req.id]: e.target.value }))}
+                      placeholder="Motivo si rechazas..."
+                      className="min-h-[40px] flex-1 rounded-xl border border-[#334155] bg-[#090b10] px-3 text-xs text-white"
+                    />
+                    <Button size="sm" variant="danger" loading={busyId === req.id} onClick={() => rejectCredit(req)}>
+                      <XCircle className="h-4 w-4" />
+                      <span>Rechazar</span>
+                    </Button>
+                    <Button size="sm" variant="primary" loading={busyId === req.id} onClick={() => approveCredit(req)}>
+                      <CheckCircle2 className="h-4 w-4" />
+                      <span>Aprobar</span>
+                    </Button>
+                  </div>
+                </Card>
+              );
+            })}
 
           {(chip === 'todo' || chip === 'kyc') &&
             pendingKyc.map((u) => (

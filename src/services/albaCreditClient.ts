@@ -31,6 +31,8 @@ export const albaCreditApi = {
       verificationStatus: string;
       rate: number | null;
       effectiveDate: string | null;
+      nextRate?: number | null;
+      nextEffectiveDate?: string | null;
       fetchedAt?: string | null;
       source?: string | null;
       usedWeekendHolidayFallback?: boolean;
@@ -51,6 +53,7 @@ export const albaCreditApi = {
     serviceModality: 'sesion' | 'semana' | 'mensualidad';
     servicePeriodKey: string;
     cashPriceCents: number;
+    bonusAppliedCents?: number;
     installmentCount: number;
     dueDates: string[];
     acceptedByCustomerAt: string;
@@ -68,6 +71,7 @@ export const albaCreditApi = {
     originBank: string;
     referenceNumber: string;
     reportedAmountVesCents: number;
+    bonusAppliedCents?: number;
     paymentDate: string;
     receiptImageDataUrl: string;
     idempotencyKey: string;

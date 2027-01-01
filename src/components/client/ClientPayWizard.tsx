@@ -19,6 +19,8 @@ interface Props {
     effectiveDate: string | null;
     verificationStatus: string;
   } | null;
+  availableBonusCents?: number;
+  maxBonusCoveragePct?: number;
   legacyFiadoDebtUsd: number;
   onSuccess: () => void;
 }
@@ -30,6 +32,8 @@ export const ClientPayWizard: React.FC<Props> = ({
   initialSelectedIds,
   bankAccounts,
   bcvQuote,
+  availableBonusCents = 0,
+  maxBonusCoveragePct = 50,
   legacyFiadoDebtUsd,
   onSuccess,
 }) => {
@@ -55,6 +59,7 @@ export const ClientPayWizard: React.FC<Props> = ({
         ? [sortedInstallments[0].id]
         : []
   );
+  const [useBonus, setUseBonus] = useState(false);
   const [selectedBankId, setSelectedBankId] = useState(() => bankAccounts[0]?.id || '');
   const [originBank, setOriginBank] = useState('');
   const [paymentDate, setPaymentDate] = useState(today);
@@ -67,7 +72,10 @@ export const ClientPayWizard: React.FC<Props> = ({
   const [doneResult, setDoneResult] = useState<{ ref: string; count: number; usdCents: number } | null>(null);
 
   const selectedList = sortedInstallments.filter((i) => selectedIds.includes(i.id));
-  const totalUsdCents = selectedList.reduce((s, i) => s + i.remainingUsdCents, 0);
+  const rawTotalUsdCents = selectedList.reduce((s, i) => s + i.remainingUsdCents, 0);
+  const maxBonusCents = Math.min(availableBonusCents, Math.floor((rawTotalUsdCents * maxBonusCoveragePct) / 100));
+  const appliedBonusCents = useBonus ? maxBonusCents : 0;
+  const totalUsdCents = Math.max(0, rawTotalUsdCents - appliedBonusCents);
   const totalVesCents =
     bcvQuote?.available && bcvQuote.rate ? convertUsdCentsToVesCents(totalUsdCents, bcvQuote.rate) : null;
   const activeBank = bankAccounts.find((b) => b.id === selectedBankId) || bankAccounts[0] || null;
@@ -250,9 +258,29 @@ export const ClientPayWizard: React.FC<Props> = ({
               </div>
             )}
 
+            {rawTotalUsdCents > 0 && maxBonusCents > 0 && (
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 text-xs">
+                <div>
+                  <p className="font-bold text-emerald-200">🎁 Usar mi bono de regalo (opcional)</p>
+                  <p className="text-[11px] text-emerald-200/80">
+                    Descuenta hasta {formatUsdCents(maxBonusCents)} (máx. {maxBonusCoveragePct}% del pago)
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={useBonus}
+                  onChange={(e) => setUseBonus(e.target.checked)}
+                  className="h-5 w-5 accent-emerald-500"
+                />
+              </label>
+            )}
+
             {totalUsdCents > 0 && (
-              <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 tabular-nums">
-                <p className="text-xs text-[#94a3b8]">Total seleccionado ({selectedList.length} cuota/s)</p>
+              <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 tabular-nums transition-all duration-300">
+                <p className="text-xs text-[#94a3b8]">
+                  Total a pagar ({selectedList.length} cuota/s)
+                  {appliedBonusCents > 0 ? ` · Bono aplicado -${formatUsdCents(appliedBonusCents)}` : ''}
+                </p>
                 <p className="mt-0.5 text-2xl font-extrabold text-white">{formatUsdCents(totalUsdCents)}</p>
                 <p className="text-xs font-semibold text-orange-300">
                   {totalVesCents !== null && bcvQuote?.rate
@@ -278,7 +306,18 @@ export const ClientPayWizard: React.FC<Props> = ({
               Datos bancarios de Alba Fitness
             </h2>
             {bankAccounts.length === 0 ? (
-              <p className="text-sm text-amber-300">El administrador aún no ha configurado cuentas receptoras.</p>
+              <div className="space-y-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 text-xs text-amber-200">
+                <p className="font-bold">El gym aún no publicó cuentas bancarias activas.</p>
+                <p>Escríbenos por WhatsApp para recibir los datos actualizados de pago.</p>
+                <a
+                  href="https://wa.me/584120000000?text=Hola%20Alba%20Fitness%2C%20necesito%20los%20datos%20bancarios%20para%20pagar%20mi%20cuota"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[42px] items-center justify-center rounded-xl bg-emerald-500 px-4 text-xs font-bold text-slate-950"
+                >
+                  Escribir por WhatsApp
+                </a>
+              </div>
             ) : (
               <div className="space-y-3">
                 {bankAccounts.map((b) => {

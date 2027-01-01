@@ -590,7 +590,12 @@ export const AdminFinancePage: React.FC = () => {
         {/* MODULE 4: APROBACIONES */}
         {activeMod === 'aprobaciones' && (
           <div className="animate-alba-tab">
-            <OwnerApprovalsModule users={users} accounts={accounts} extensions={extensions} />
+            <OwnerApprovalsModule
+              users={users}
+              accounts={accounts}
+              extensions={extensions}
+              globalExposureExceeded={metrics.totalReceivable > metrics.globalCap}
+            />
           </div>
         )}
 

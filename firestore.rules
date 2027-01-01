@@ -756,7 +756,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'customerId', 'customerName', 'serviceModality', 'servicePeriodKey',
-          'installmentCount', 'dueDates', 'estimatedTotalUsdCents', 'status',
+          'installmentCount', 'dueDates', 'estimatedTotalUsdCents', 'bonusReservedCents', 'status',
           'rejectionReason', 'reviewedBy', 'reviewedAt', 'createdAt'
         ])
         && isNonEmptyString(data.customerId, 128)
@@ -770,6 +770,7 @@ service cloud.firestore {
         && (data.dueDates.size() < 2 || isNonEmptyString(data.dueDates[1], 32))
         && (data.dueDates.size() < 3 || isNonEmptyString(data.dueDates[2], 32))
         && data.estimatedTotalUsdCents is number && data.estimatedTotalUsdCents > 0 && data.estimatedTotalUsdCents <= 100000
+        && (!('bonusReservedCents' in data) || (data.bonusReservedCents is number && data.bonusReservedCents >= 0 && data.bonusReservedCents <= 100000))
         && data.status in ['pendiente', 'aprobada', 'rechazada']
         && (!('rejectionReason' in data) || isNullableString(data.rejectionReason, 300))
         && isOptionalString(data, 'reviewedBy', 128)
@@ -831,7 +832,7 @@ service cloud.firestore {
         && request.resource.data.status in ['aprobada', 'rechazada']
         && areImmutableFieldsUnchanged([
           'customerId', 'customerName', 'serviceModality', 'servicePeriodKey',
-          'installmentCount', 'dueDates', 'estimatedTotalUsdCents', 'createdAt'
+          'installmentCount', 'dueDates', 'estimatedTotalUsdCents', 'bonusReservedCents', 'createdAt'
         ])
         && 'reviewedBy' in request.resource.data
         && 'reviewedAt' in request.resource.data

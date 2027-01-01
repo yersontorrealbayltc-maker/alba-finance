@@ -15,9 +15,15 @@ import {
   convertUsdCentsToVesCents,
   splitInstallmentsExact,
 } from '../shared/albaCredit/money';
-import { createInitialCreditProfile } from '../shared/albaCredit/levelsEngine';
+import {
+  applyConfirmedPaymentToProfile,
+  computeMaxUsableBonusCents,
+  createInitialCreditProfile,
+  getEffectiveBonusBalanceCents,
+} from '../shared/albaCredit/levelsEngine';
 import {
   applyConfirmedInstallmentPayment,
+  assignInstallmentMonthAndDays,
   originateCredit,
   previewCreditPlan,
 } from '../shared/albaCredit/installmentEngine';
@@ -136,25 +142,25 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     ).toThrow(/Límite mensual excedido/);
   });
 
-  it('5. Cliente sin cupo suficiente se bloquea', () => {
-    const lowProfile = makePlataProfile(500); // $5 limit
-    expect(() =>
-      originateCredit({
-        contractId: 'CR-LOW',
-        profile: lowProfile,
-        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
-        serviceModality: 'mensualidad',
-        servicePeriodKey: 'MES-2027-01',
-        cashPriceCents: 1800,
-        installmentCount: 3,
-        dueDates: ['2027-01-10', '2027-02-10', '2027-03-10'],
-        existingActiveInstallments: [],
-        existingContracts: [],
-        gymCurrentExposureCents: 0,
-        acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
-        createdBy: 'owner-1',
-      })
-    ).toThrow(/Cupo insuficiente/);
+  it('5. Regla 1B-B: el bono del nivel NO bloquea solicitar crédito y el tope global emite alerta sin bloquear al cliente', () => {
+    const lowProfile = makePlataProfile(0); // $0 bonus / limit -> still allowed to request/originate credit
+    const res = originateCredit({
+      contractId: 'CR-LOW',
+      profile: lowProfile,
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      serviceModality: 'mensualidad',
+      servicePeriodKey: 'MES-2027-01',
+      cashPriceCents: 1800,
+      installmentCount: 3,
+      dueDates: ['2027-01-10', '2027-02-10', '2027-03-10'],
+      existingActiveInstallments: [],
+      existingContracts: [],
+      gymCurrentExposureCents: 50000, // Exceeds global threshold -> alert only, no throw
+      acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
+      createdBy: 'owner-1',
+    });
+    expect(res.contract.totalFinancedCents).toBe(2070);
+    expect(res.globalExposureAlert).toBe(true);
   });
 
   it('6. Cliente con deuda vencida no obtiene nuevo crédito', () => {
@@ -709,7 +715,7 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
 
     const newRules = {
       ...SIMULATION_DEFAULT_RULE_VERSION,
-      versionId: 'sim-v2.0.0',
+      versionId: 'sim-v3.0.0',
       tiers: {
         ...SIMULATION_DEFAULT_RULE_VERSION.tiers,
         plata: {
@@ -719,12 +725,12 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
       },
     };
 
-    // Historical contract retains frozen v1.0.0 snapshot (15% / $20.70)
-    expect(orig.contract.ruleVersionId).toBe('sim-v1.0.0');
+    // Historical contract retains frozen snapshot (15% / $20.70)
+    expect(orig.contract.ruleVersionId).toBe(SIMULATION_DEFAULT_RULE_VERSION.versionId);
     expect(orig.contract.financingFeeBpsApplied).toBe(1500);
     expect(orig.contract.totalFinancedCents).toBe(2070);
 
-    // New contract uses v2.0.0 (25% / $22.50)
+    // New contract uses v3.0.0 (25% / $22.50)
     const futurePlan = previewCreditPlan({
       cashPriceCents: 1800,
       tierId: 'plata',
@@ -788,5 +794,144 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     });
     expect(ans.answer).toContain('$18.80');
     expect(ans.disclaimer).toContain('solo lectura');
+  });
+
+  it('26. Regla 1B-A: Bono de regalo limitado al 50%, descontado antes del recargo y regeneración Platino cada 90 días', () => {
+    // Max 50% of $18.00 = $9.00 even if client has $27.00 Platino bonus
+    expect(
+      computeMaxUsableBonusCents({
+        amountCents: 1800,
+        availableBonusCents: 2700,
+      }).maxUsableCents
+    ).toBe(900);
+
+    // Monthly gym budget cap protection
+    const capped = computeMaxUsableBonusCents({
+      amountCents: 1800,
+      availableBonusCents: 2700,
+      monthlyBudgetRemainingCents: 400,
+    });
+    expect(capped.maxUsableCents).toBe(400);
+    expect(capped.budgetExhausted).toBe(true);
+
+    // Bonus deducted before fee: $18 - $6 bonus = $12 principal -> +15% ($1.80) = $13.80
+    const plan = previewCreditPlan({
+      cashPriceCents: 1800,
+      bonusAppliedCents: 600,
+      tierId: 'plata',
+      installmentCount: 2,
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      dueDates: ['2027-01-10', '2027-01-25'],
+    });
+    expect(plan.netPrincipalCents).toBe(1200);
+    expect(plan.financingFeeCents).toBe(180);
+    expect(plan.totalFinancedCents).toBe(1380);
+
+    // Platino 90-day $6 regeneration after balance reached $0
+    const platinoDepleted: CreditProfile = {
+      ...makePlataProfile(2700),
+      tierId: 'platino',
+      bonusBalanceCents: 0,
+      bonusReservedCents: 0,
+      bonusDepletedAt: '2026-10-01T00:00:00.000Z',
+    };
+    expect(
+      getEffectiveBonusBalanceCents({
+        profile: platinoDepleted,
+        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+        nowIso: '2026-11-15T12:00:00.000Z',
+      }).availableBonusCents
+    ).toBe(0);
+    const regen = getEffectiveBonusBalanceCents({
+      profile: platinoDepleted,
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      nowIso: '2027-01-05T12:00:00.000Z',
+    });
+    expect(regen.availableBonusCents).toBe(600);
+    expect(regen.regenerated).toBe(true);
+  });
+
+  it('27. Regla 1B-C: Asignación inteligente de mes (>=10 días mes actual, <10 días mes siguiente, o salto si >3 cuotas)', () => {
+    // 2027-01-05 -> 26 days left in Jan (>=10) -> stays in 2027-01
+    const earlyMonth = assignInstallmentMonthAndDays({
+      todayIso: '2027-01-05',
+      installmentCount: 2,
+      existingActiveInstallments: [],
+    });
+    expect(earlyMonth.assignedMonth).toBe('2027-01');
+    expect(earlyMonth.shiftedForCapacity).toBe(false);
+    expect(earlyMonth.suggestedDates).toHaveLength(2);
+    expect(earlyMonth.suggestedDates[0] < earlyMonth.suggestedDates[1]).toBe(true);
+
+    // 2027-01-25 -> 6 days left in Jan (<10) -> shifts to 2027-02
+    const lateMonth = assignInstallmentMonthAndDays({
+      todayIso: '2027-01-25',
+      installmentCount: 2,
+      existingActiveInstallments: [],
+    });
+    expect(lateMonth.assignedMonth).toBe('2027-02');
+
+    // 2027-01-05 with 2 existing installments in 2027-01 + 2 new (>3) -> shifts whole plan to 2027-02
+    const existingTwo: CreditInstallment[] = [1, 2].map((n) => ({
+      id: `EX_${n}`,
+      contractId: 'EX',
+      customerId: 'client-1',
+      installmentNumber: n,
+      totalInstallments: 2,
+      dueDate: `2027-01-${10 + n}`,
+      dueMonth: '2027-01',
+      amountUsdCents: 500,
+      paidUsdCents: 0,
+      remainingUsdCents: 500,
+      status: 'pendiente',
+    }));
+    const crowdedMonth = assignInstallmentMonthAndDays({
+      todayIso: '2027-01-05',
+      installmentCount: 2,
+      existingActiveInstallments: existingTwo,
+    });
+    expect(crowdedMonth.assignedMonth).toBe('2027-02');
+    expect(crowdedMonth.shiftedForCapacity).toBe(true);
+  });
+
+  it('28. Regla 1B-D: Puntos (1 pt/$1 real, +5 plan completado, -10 atraso mín 0) y bono no acumulable al subir nivel', () => {
+    const start: CreditProfile = {
+      ...createInitialCreditProfile({
+        customerId: 'client-pts',
+        customerName: 'Ana Puntos',
+        customerEmail: 'ana@example.com',
+        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      }),
+      points: 20,
+      bonusBalanceCents: 400, // Spent $2 of initial $6 Bronce bonus
+    };
+
+    // Pays $10 real cash on time + completes contract -> +10 + 5 = +15 pts => 35 pts -> upgrades to Plata ($9 bonus, NOT $4+$9=$13!)
+    const upgraded = applyConfirmedPaymentToProfile({
+      profile: start,
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      paidUsdCents: 1000,
+      wasOnTime: true,
+      wasEarly: false,
+      contractCompleted: true,
+      nowIso: '2027-01-10T12:00:00.000Z',
+    });
+    expect(upgraded.points).toBe(35);
+    expect(upgraded.tierId).toBe('plata');
+    expect(upgraded.bonusBalanceCents).toBe(900); // Non-stacking Math.max(400, 900)
+    expect(upgraded.pointsHistory?.[upgraded.pointsHistory.length - 1]?.delta).toBe(15);
+
+    // Late payment deducts 10 points (never below 0)
+    const late = applyConfirmedPaymentToProfile({
+      profile: { ...upgraded, points: 6 },
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      paidUsdCents: 500,
+      wasOnTime: false,
+      wasEarly: false,
+      contractCompleted: false,
+      nowIso: '2027-01-20T12:00:00.000Z',
+    });
+    expect(late.points).toBe(0);
+    expect(late.pointsHistory?.[late.pointsHistory.length - 1]?.delta).toBe(-10);
   });
 });

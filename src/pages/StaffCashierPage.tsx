@@ -44,6 +44,9 @@ import { useToast } from '../components/ui/ToastProvider';
 import { useOnlineStatus } from '../components/OfflineBanner';
 import { ShiftClosingPanel } from '../components/staff/ShiftClosingPanel';
 import { StaffBankVerificationPanel } from '../components/staff/StaffBankVerificationPanel';
+import { SIMULATION_DEFAULT_RULE_VERSION, type CreditProfile } from '../../shared/albaCredit/types';
+import { computeMaxUsableBonusCents, getEffectiveBonusBalanceCents } from '../../shared/albaCredit/levelsEngine';
+import { assignInstallmentMonthAndDays } from '../../shared/albaCredit/installmentEngine';
 
 type StaffTab = 'inicio' | 'clientes' | 'registrar' | 'cobros' | 'turno';
 type ClientChip = 'todos' | 'al_dia' | 'por_vencer' | 'vencidos' | 'kyc';
@@ -93,6 +96,7 @@ export const StaffCashierPage: React.FC = () => {
 
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [accounts, setAccounts] = useState<FiadoAccount[]>([]);
+  const [creditProfiles, setCreditProfiles] = useState<CreditProfile[]>([]);
   const [config, setConfig] = useState<GymCreditConfig>(DEFAULT_CREDIT_CONFIG);
   const [services, setServices] = useState<ServiceItem[]>(DEFAULT_SERVICES);
   const [openShift, setOpenShift] = useState<CashShiftDoc | null>(null);
@@ -112,6 +116,7 @@ export const StaffCashierPage: React.FC = () => {
   const [regServiceId, setRegServiceId] = useState(DEFAULT_SERVICES[0].id);
   const [regMethod, setRegMethod] = useState<PaymentMethod>('efectivo');
   const [regInstallments, setRegInstallments] = useState(1);
+  const [regUseBonus, setRegUseBonus] = useState(false);
   const [regAbonoAmount, setRegAbonoAmount] = useState('');
   const [regBusy, setRegBusy] = useState(false);
   const [lastReceipt, setLastReceipt] = useState<{ customerName: string; phone: string; summary: string; amount: number } | null>(null);
@@ -152,6 +157,11 @@ export const StaffCashierPage: React.FC = () => {
       }, () => {})
     );
     unsubs.push(
+      onSnapshot(collection(db, 'credit_profiles'), (snap) => {
+        setCreditProfiles(snap.docs.map((d) => d.data() as CreditProfile));
+      }, () => {})
+    );
+    unsubs.push(
       onSnapshot(doc(db, 'gym_credit_config', 'default'), (snap) => {
         if (snap.exists()) setConfig({ ...DEFAULT_CREDIT_CONFIG, ...(snap.data() as GymCreditConfig) });
       }, () => {})
@@ -186,6 +196,12 @@ export const StaffCashierPage: React.FC = () => {
     accounts.forEach((a) => { map[a.customerId] = a; });
     return map;
   }, [accounts]);
+
+  const creditProfileByUid = useMemo(() => {
+    const map: Record<string, CreditProfile> = {};
+    creditProfiles.forEach((p) => { map[p.customerId] = p; });
+    return map;
+  }, [creditProfiles]);
 
   const today = todayIsoDate();
 
@@ -233,6 +249,18 @@ export const StaffCashierPage: React.FC = () => {
   const activeService = services.find((s) => s.id === regServiceId) || services[0];
   const regCustomer = users.find((u) => u.uid === regCustomerUid) || null;
   const regAccount = regCustomerUid ? accountByUid[regCustomerUid] : null;
+  const regCreditProfile = regCustomerUid ? creditProfileByUid[regCustomerUid] : null;
+  const regBonusAvailableCents = regCreditProfile
+    ? getEffectiveBonusBalanceCents({
+        profile: regCreditProfile,
+        ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      }).availableBonusCents
+    : 0;
+  const regMaxBonusForServiceCents = computeMaxUsableBonusCents({
+    amountCents: Math.round(activeService.priceUsd * 100),
+    availableBonusCents: regBonusAvailableCents,
+  }).maxUsableCents;
+  const regBonusAppliedCents = regUseBonus ? regMaxBonusForServiceCents : 0;
 
   const handleOpenShift = async () => {
     if (!online) {
@@ -285,7 +313,12 @@ export const StaffCashierPage: React.FC = () => {
         setLastReceipt({ customerName: regCustomer.fullName, phone: regCustomer.phone, summary: `Venta de contado: ${activeService.name}`, amount: activeService.priceUsd });
         toast.success('Venta de contado registrada');
       } else if (regMode === 'credito') {
-        const dueDates = Array.from({ length: regInstallments }, (_, i) => addDaysIso(today, (i + 1) * 15));
+        const assignment = assignInstallmentMonthAndDays({
+          todayIso: today,
+          installmentCount: regInstallments,
+          existingActiveInstallments: [],
+        });
+        const dueDates = assignment.suggestedDates;
         try {
           await albaCreditApi.originateContract({
             customerId: regCustomer.uid,
@@ -294,6 +327,7 @@ export const StaffCashierPage: React.FC = () => {
             cashPriceCents: Math.round(activeService.priceUsd * 100),
             installmentCount: regInstallments,
             dueDates,
+            bonusAppliedCents: regBonusAppliedCents,
             acceptedByCustomerAt: new Date().toISOString(),
             idempotencyKey: `POS_CR_${regCustomer.uid}_${Date.now()}`,
           });
@@ -308,8 +342,15 @@ export const StaffCashierPage: React.FC = () => {
             actorEmail: firebaseUser.email || '',
           });
         }
-        setTodayOps((prev) => [{ id: String(Date.now()), label: `Crédito · ${regCustomer.fullName} (${activeService.name})`, amount: activeService.priceUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
-        setLastReceipt({ customerName: regCustomer.fullName, phone: regCustomer.phone, summary: `Crédito ${activeService.name} (${regInstallments} cuota/s)`, amount: activeService.priceUsd });
+        const netUsd = Math.max(0, activeService.priceUsd - regBonusAppliedCents / 100);
+        setRegUseBonus(false);
+        setTodayOps((prev) => [{ id: String(Date.now()), label: `Crédito · ${regCustomer.fullName} (${activeService.name})`, amount: netUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
+        setLastReceipt({
+          customerName: regCustomer.fullName,
+          phone: regCustomer.phone,
+          summary: `Crédito ${activeService.name} (${regInstallments} cuota/s${regBonusAppliedCents > 0 ? ` · 🎁 Bono -${formatMoney(regBonusAppliedCents / 100)}` : ''})`,
+          amount: netUsd,
+        });
         toast.success('Venta a crédito registrada');
       } else {
         const amt = Number(regAbonoAmount);
@@ -610,19 +651,47 @@ export const StaffCashierPage: React.FC = () => {
                   </div>
 
                   {regMode === 'credito' && (
-                    <div className="grid grid-cols-3 gap-2">
-                      {[1, 2, 3].map((n) => (
-                        <button
-                          key={n}
-                          type="button"
-                          onClick={() => setRegInstallments(n)}
-                          className={`min-h-[44px] rounded-xl border text-xs font-bold ${
-                            regInstallments === n ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
-                          }`}
-                        >
-                          {n} cuota{n > 1 ? 's' : ''}
-                        </button>
-                      ))}
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-3 gap-2">
+                        {[1, 2, 3].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() => setRegInstallments(n)}
+                            className={`min-h-[44px] rounded-xl border text-xs font-bold ${
+                              regInstallments === n ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                            }`}
+                          >
+                            {n} cuota{n > 1 ? 's' : ''}
+                          </button>
+                        ))}
+                      </div>
+
+                      {regCustomer && (
+                        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-xs">
+                              <p className="font-extrabold text-amber-200">
+                                🎁 Bono de regalo disponible: {formatMoney(regBonusAvailableCents / 100)}
+                              </p>
+                              <p className="text-[11px] text-amber-100/80">
+                                Descuento opcional (máx. 50%: {formatMoney(regMaxBonusForServiceCents / 100)} en este plan). No limita el crédito.
+                              </p>
+                            </div>
+                            {regMaxBonusForServiceCents > 0 && (
+                              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-amber-400/40 bg-[#090b10] px-2.5 py-1.5 text-xs font-bold text-white">
+                                <input
+                                  type="checkbox"
+                                  checked={regUseBonus}
+                                  onChange={(e) => setRegUseBonus(e.target.checked)}
+                                  className="h-4 w-4 accent-[#f97316]"
+                                />
+                                <span>Usar -{formatMoney(regMaxBonusForServiceCents / 100)}</span>
+                              </label>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </>

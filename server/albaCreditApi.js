@@ -181,60 +181,77 @@ export function createAlbaCreditRouter(options = {}) {
     return snap.exists ? { ...DEFAULT_RULE_VERSION, ...snap.data() } : DEFAULT_RULE_VERSION;
   }
 
-  async function getLatestOfficialBcvRate(adminDb) {
-    const snap = await adminDb.collection('bcv_rates').orderBy('fetchedAt', 'desc').limit(1).get();
-    if (snap.empty) return null;
-    return { id: snap.docs[0].id, ...snap.docs[0].data() };
+  function caracasTodayIso() {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(new Date());
   }
 
-  // 1. Get latest official BCV rate + authoritative VES quote (supports weekends & VE holidays)
+  async function resolveOfficialBcvRates(adminDb, referenceDateIso) {
+    const today = String(referenceDateIso || caracasTodayIso()).slice(0, 10);
+    const snap = await adminDb.collection('bcv_rates').orderBy('fetchedAt', 'desc').limit(50).get();
+    if (snap.empty) return { vigente: null, proxima: null };
+
+    const valid = snap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .filter((r) => r.verificationStatus !== 'INDISPONIBLE' && Number.isFinite(Number(r.rate)) && Number(r.rate) > 0 && typeof r.effectiveDate === 'string');
+
+    const pastOrToday = valid
+      .filter((r) => r.effectiveDate <= today)
+      .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate) || String(b.fetchedAt || '').localeCompare(String(a.fetchedAt || '')));
+
+    const future = valid
+      .filter((r) => r.effectiveDate > today)
+      .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate) || String(b.fetchedAt || '').localeCompare(String(a.fetchedAt || '')));
+
+    return {
+      vigente: pastOrToday[0] || null,
+      proxima: future[0] || null,
+    };
+  }
+
+  async function getLatestOfficialBcvRate(adminDb, referenceDateIso) {
+    const { vigente } = await resolveOfficialBcvRates(adminDb, referenceDateIso);
+    return vigente;
+  }
+
+  // 1. Get vigente + proxima official BCV rate + authoritative VES quote (Rule 1B-F)
   router.get('/bcv/latest', async (req, res) => {
     try {
       const { adminDb } = resolveServices();
-      const [latest, rules] = await Promise.all([
-        getLatestOfficialBcvRate(adminDb),
+      const today = String(req.query.date || caracasTodayIso()).slice(0, 10);
+      const [{ vigente, proxima }, rules] = await Promise.all([
+        resolveOfficialBcvRates(adminDb, today),
         getActiveRuleVersion(adminDb),
       ]);
       const usdCents = req.query.usdCents !== undefined ? Number(req.query.usdCents) : null;
-      const today = String(req.query.date || todayIsoDate()).slice(0, 10);
 
-      if (!latest || latest.verificationStatus === 'INDISPONIBLE' || !Number.isFinite(latest.rate) || latest.rate <= 0) {
+      if (!vigente) {
         res.json({
           available: false,
           verificationStatus: 'INDISPONIBLE',
           rate: null,
           effectiveDate: null,
+          nextRate: proxima ? proxima.rate : null,
+          nextEffectiveDate: proxima ? proxima.effectiveDate : null,
           vesCents: null,
           warning: 'Tasa oficial BCV no disponible o no verificable.',
         });
         return;
       }
 
-      const exact = latest.effectiveDate === today;
+      const exact = vigente.effectiveDate === today;
       const nonBiz = isNonBusinessDay(today, rules.venezuelaHolidays || DEFAULT_VENEZUELA_HOLIDAYS);
-      if (!exact && (!nonBiz || !rules.allowWeekendHolidayLastOfficialBcv)) {
-        res.json({
-          available: false,
-          verificationStatus: 'DESACTUALIZADO',
-          rate: latest.rate,
-          effectiveDate: latest.effectiveDate,
-          fetchedAt: latest.fetchedAt,
-          source: latest.source,
-          vesCents: null,
-          warning: `Tasa BCV desactualizada (${latest.effectiveDate}).`,
-        });
-        return;
-      }
 
       res.json({
         available: true,
-        verificationStatus: latest.verificationStatus,
-        rate: latest.rate,
-        effectiveDate: latest.effectiveDate,
-        fetchedAt: latest.fetchedAt,
-        source: latest.source,
+        verificationStatus: vigente.verificationStatus,
+        rate: vigente.rate,
+        effectiveDate: vigente.effectiveDate,
+        fetchedAt: vigente.fetchedAt,
+        source: vigente.source,
+        nextRate: proxima ? proxima.rate : null,
+        nextEffectiveDate: proxima ? proxima.effectiveDate : null,
         usedWeekendHolidayFallback: !exact && nonBiz,
-        vesCents: Number.isInteger(usdCents) && usdCents >= 0 ? convertUsdCentsToVesCents(usdCents, latest.rate) : null,
+        vesCents: Number.isInteger(usdCents) && usdCents >= 0 ? convertUsdCentsToVesCents(usdCents, vigente.rate) : null,
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Error consultando BCV.' });
@@ -453,18 +470,24 @@ export function createAlbaCreditRouter(options = {}) {
           rules.environmentMode === 'produccion' && !rules.financingFeesLegalApproved
             ? 0
             : rules.tiers[profile.tierId]?.financingFeeBps ?? 0;
-        const feeCents = computeFeeCents(principalCents, feeBps);
-        const totalFinancedCents = principalCents + feeCents;
 
-        if (totalFinancedCents > profile.availableCreditCents) {
-          throw new Error('Cupo individual insuficiente para este financiamiento.');
-        }
+        // Rule 1B-A: Optional Gift Bonus discount (max 50% of purchase, never cash received)
+        const curBonus =
+          typeof profile.bonusBalanceCents === 'number'
+            ? profile.bonusBalanceCents
+            : profile.creditLimitCents ?? rules.tiers[profile.tierId]?.creditLimitCents ?? 600;
+        const maxBonusPct = rules.bonusMaxCoveragePercent ?? 50;
+        const maxByPurchase = Math.floor((principalCents * maxBonusPct) / 100);
+        const requestedBonus = Math.max(0, Math.round(Number(req.body?.bonusAppliedCents || 0)));
+        const bonusAppliedCents = Math.min(requestedBonus, curBonus, maxByPurchase);
 
-        // Atomic single-document exposure counter ensures real write-conflict protection on concurrent originations
+        // Rule 1B-B: Fees calculated on (price - bonusUsed); NO individual tier limit or global cap block
+        const netPrincipalCents = Math.max(1, principalCents - bonusAppliedCents);
+        const feeCents = computeFeeCents(netPrincipalCents, feeBps);
+        const totalFinancedCents = netPrincipalCents + feeCents;
+
         const gymExposure = exposureSnap.exists ? Number(exposureSnap.data().totalUsedCreditCents || 0) : 0;
-        if (gymExposure + totalFinancedCents > rules.globalExposureLimitCents) {
-          throw new Error('Límite global de exposición crediticia del gimnasio alcanzado.');
-        }
+        const globalExposureAlert = gymExposure + totalFinancedCents > rules.globalExposureLimitCents;
         tx.set(exposureRef, {
           totalUsedCreditCents: gymExposure + totalFinancedCents,
           updatedAt: now,
@@ -480,6 +503,9 @@ export function createAlbaCreditRouter(options = {}) {
         const planned = amounts.map((amt, idx) => {
           const dueDate = String(dueDates[idx] || '');
           if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) throw new Error(`Fecha inválida: ${dueDate}`);
+          if (idx > 0 && dueDate <= String(dueDates[idx - 1])) {
+            throw new Error('Las fechas de cuotas deben ser días distintos en orden ascendente.');
+          }
           const dueMonth = dueDate.slice(0, 7);
           monthCounts[dueMonth] = (monthCounts[dueMonth] || 0) + 1;
           if (monthCounts[dueMonth] > Math.min(3, rules.maxInstallmentsPerCalendarMonth)) {
@@ -495,6 +521,7 @@ export function createAlbaCreditRouter(options = {}) {
           serviceModality,
           servicePeriodKey,
           cashPriceCents: principalCents,
+          bonusAppliedCents,
           tierId: profile.tierId,
           ruleVersionId: rules.versionId,
           financingFeeBpsApplied: feeBps,
@@ -507,11 +534,34 @@ export function createAlbaCreditRouter(options = {}) {
           contractVersion: `alba-credit-${rules.versionId}`,
           acceptedByCustomerAt: acceptedByCustomerAt || now,
           status: 'activo',
+          globalExposureAlert,
           createdBy: req.albaAuth.uid,
           createdAt: now,
         };
 
         tx.set(contractRef, contract);
+        if (bonusAppliedCents > 0) {
+          tx.set(adminDb.collection('finance_double_ledger').doc(`LED_BONO_${contractId}`), {
+            id: `LED_BONO_${contractId}`,
+            eventId: `EVT_ORIG_${contractId}`,
+            eventType: 'CREDIT_ORIGINATION',
+            customerId: targetCustomerId,
+            contractId,
+            installmentId: null,
+            paymentReportId: null,
+            debitAccount: 'DESCUENTO_PROMOCIONAL_BONO',
+            creditAccount: 'SERVICIO_VENDIDO_CONTADO',
+            amountUsdCents: bonusAppliedCents,
+            description: `Descuento promocional Bono de regalo aplicado en contrato ${contractId}`,
+            actorUid: req.albaAuth.uid,
+            createdAt: now,
+          });
+        }
+        const nextBonusBal = Math.max(0, curBonus - bonusAppliedCents);
+        profile.bonusBalanceCents = nextBonusBal;
+        if (nextBonusBal === 0 && !profile.bonusDepletedAt) {
+          profile.bonusDepletedAt = now;
+        }
         const createdInstallments = [];
         for (const p of planned) {
           const instId = `${contractId}_I${p.installmentNumber}`;
@@ -872,29 +922,72 @@ export function createAlbaCreditRouter(options = {}) {
           updatedAt: now,
         });
 
-        const pointsDelta =
-          punctualCount * rules.pointsPerPunctualPayment +
-          earlyCount * rules.bonusPointsEarlyPayment -
-          lateCount * rules.penaltyPointsLatePayment;
+        const realCashPaidCents = Math.max(0, usdToApply - Number(report.bonusAppliedCents || 0));
+        const ptsPerDollar = rules.pointsPerDollarPaid ?? 1;
+        const planCompletedPts = rules.bonusPointsPlanCompleted ?? 5;
+        const latePenalty = rules.penaltyPointsLate ?? 10;
+
+        let pointsDelta = 0;
+        let pointsReason = '';
+        if (lateCount > 0) {
+          pointsDelta = -latePenalty * lateCount;
+          pointsReason = `Atraso en cuota (${pointsDelta} pts)`;
+        } else {
+          const dollarPts = Math.floor(realCashPaidCents / 100) * ptsPerDollar;
+          const completedPts = completedCreditsDelta * planCompletedPts;
+          pointsDelta = dollarPts + completedPts;
+          pointsReason =
+            completedPts > 0
+              ? `Pago puntual ($${(realCashPaidCents / 100).toFixed(2)}) + plan completado`
+              : `Pago puntual ($${(realCashPaidCents / 100).toFixed(2)})`;
+        }
+
         const nextUsed = Math.max(0, profile.usedCreditCents - usdToApply);
+        const prevTier = profile.tierId || 'bronce';
         const draftProfile = {
           ...profile,
-          points: Math.max(0, profile.points + pointsDelta),
+          points: Math.max(0, (profile.points || 0) + pointsDelta),
           usedCreditCents: nextUsed,
-          punctualPayments: profile.punctualPayments + punctualCount,
-          latePayments: profile.latePayments + lateCount,
-          completedCredits: profile.completedCredits + completedCreditsDelta,
+          punctualPayments: (profile.punctualPayments || 0) + punctualCount,
+          latePayments: (profile.latePayments || 0) + lateCount,
+          lastLateAt: lateCount > 0 ? now : profile.lastLateAt || null,
+          completedCredits: (profile.completedCredits || 0) + completedCreditsDelta,
           lastReviewedAt: now,
         };
         const nextTier = evaluateTierProgression(draftProfile, rules);
-        const nextLimit = Math.max(profile.creditLimitCents, rules.tiers[nextTier]?.creditLimitCents || profile.creditLimitCents);
+        const TIER_SEQ = ['bronce', 'plata', 'oro', 'platino'];
+        const upgraded = TIER_SEQ.indexOf(nextTier) > TIER_SEQ.indexOf(prevTier);
+        const curBonus =
+          typeof profile.bonusBalanceCents === 'number'
+            ? profile.bonusBalanceCents
+            : profile.creditLimitCents ?? rules.tiers[prevTier]?.creditLimitCents ?? 600;
+        const newTierBonus = rules.tiers[nextTier]?.creditLimitCents ?? curBonus;
+        const nextBonus = upgraded ? Math.max(curBonus, newTierBonus) : curBonus;
+
+        const nextHistory = [
+          ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-19) : []),
+          ...(pointsDelta !== 0 ? [{ delta: pointsDelta, reason: pointsReason, createdAt: now }] : []),
+        ];
 
         tx.update(profileRef, {
           ...draftProfile,
           tierId: nextTier,
-          creditLimitCents: nextLimit,
-          availableCreditCents: Math.max(0, nextLimit - nextUsed),
+          creditLimitCents: newTierBonus,
+          bonusBalanceCents: nextBonus,
+          availableCreditCents: nextBonus,
+          pointsHistory: nextHistory,
         });
+
+        if (upgraded) {
+          tx.set(adminDb.collection('notifications').doc(), {
+            recipientUid: report.customerId,
+            title: `¡Subiste a nivel ${nextTier.toUpperCase()}!`,
+            body: `Tu bono de regalo ahora es de $${(nextBonus / 100).toFixed(2)} USD. Sigue pagando puntual para mantener tus beneficios.`,
+            category: 'subida_nivel',
+            read: false,
+            createdAt: now,
+          });
+        }
 
         // 1) Reverse order/suspense pair
         tx.set(adminDb.collection('finance_double_ledger').doc(`LED_REV_${reportId}`), {
@@ -1436,4 +1529,83 @@ export function createAlbaCreditRouter(options = {}) {
   });
 
   return router;
+}
+
+/**
+ * Rule 1B-F: Automatic Caracas-time BCV polling scheduler.
+ * - On business days: runs at 06:00, 10:00, and every 10 minutes from 15:30 to 20:00 (America/Caracas)
+ *   until tomorrow's official BCV rate is captured.
+ * - Never crashes the server if bcv.org.ve is unreachable.
+ */
+export function startBcvAutoScheduler(options = {}) {
+  const intervalMs = Number(options.intervalMs || 10 * 60 * 1000); // every 10 min
+  let lastSyncedKey = '';
+
+  const tick = async () => {
+    try {
+      const now = new Date();
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'America/Caracas',
+        weekday: 'short',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(now);
+      const getPart = (t) => parts.find((p) => p.type === t)?.value || '';
+      const weekday = getPart('weekday');
+      if (weekday === 'Sat' || weekday === 'Sun') return;
+
+      const hour = Number(getPart('hour'));
+      const minute = Number(getPart('minute'));
+      const mins = hour * 60 + minute;
+      const inMorningSlot = (mins >= 360 && mins < 370) || (mins >= 600 && mins < 610); // 6:00, 10:00
+      const inAfternoonWindow = mins >= 930 && mins <= 1200; // 15:30 - 20:00
+      if (!inMorningSlot && !inAfternoonWindow) return;
+
+      const todayCaracas = `${getPart('year')}-${getPart('month')}-${getPart('day')}`;
+      const slotKey = `${todayCaracas}_${Math.floor(mins / 10)}`;
+      if (slotKey === lastSyncedKey) return;
+      lastSyncedKey = slotKey;
+
+      const { adminDb } = getFirebaseAdmin();
+      const res = await fetch('https://www.bcv.org.ve/', {
+        headers: { 'User-Agent': 'AlbaFinance-BCV-Scheduler/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return;
+      const html = await res.text();
+      const usdMatch = html.match(/id="dolar"[\s\S]*?<strong>\s*([\d.,]+)\s*<\/strong>/i);
+      if (!usdMatch) return;
+      const rate = Number(usdMatch[1].replace(/\./g, '').replace(',', '.'));
+      if (!Number.isFinite(rate) || rate <= 0) return;
+
+      const dateMatch = html.match(/content="(\d{4}-\d{2}-\d{2})T/i);
+      const effectiveDate = dateMatch ? dateMatch[1] : todayCaracas;
+      const payloadHash = crypto.createHash('sha256').update(`bcv:${rate}:${effectiveDate}`).digest('hex').slice(0, 24);
+      const docId = `BCV_${effectiveDate}_${payloadHash.slice(0, 8)}`;
+
+      await adminDb.collection('bcv_rates').doc(docId).set({
+        id: docId,
+        source: 'BCV Oficial (Automático)',
+        sourceUrl: 'https://www.bcv.org.ve/',
+        rate,
+        currencyPair: 'USD/VES',
+        effectiveDate,
+        publishedAt: now.toISOString(),
+        fetchedAt: now.toISOString(),
+        verificationStatus: 'VERIFICADO',
+        payloadHash,
+        metadata: 'Captura automática programada (hora Caracas)',
+      });
+    } catch {
+      // Non-fatal: never disturb serving requests if bcv.org.ve times out
+    }
+  };
+
+  const timer = setInterval(tick, intervalMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  return () => clearInterval(timer);
 }

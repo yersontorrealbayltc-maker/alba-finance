@@ -526,4 +526,42 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     expect(typeof remBody.sentCount).toBe('number');
     expect(remBody.skippedCount).toBeGreaterThanOrEqual(2);
   });
+
+  it('Regla 1B-F: un intento fallido (INDISPONIBLE) y una tasa futura (próxima) jamás bloquean la tasa BCV vigente de hoy', async () => {
+    // Seed a future official rate (2027-01-05) and a failed fetch with newer fetchedAt timestamps
+    await adminDb.collection('bcv_rates').doc('bcv-future').set({
+      id: 'bcv-future',
+      source: 'Banco Central de Venezuela',
+      sourceUrl: 'https://www.bcv.org.ve/',
+      rate: 54.0,
+      currencyPair: 'USD/VES',
+      effectiveDate: '2027-01-05',
+      publishedAt: '2027-01-01T21:00:00.000Z',
+      fetchedAt: '2027-01-01T21:05:00.000Z',
+      verificationStatus: 'VERIFICADO',
+      payloadHash: 'sha256-future',
+    });
+    await adminDb.collection('bcv_rates').doc('bcv-failed').set({
+      id: 'bcv-failed',
+      source: 'Banco Central de Venezuela',
+      sourceUrl: 'https://www.bcv.org.ve/',
+      rate: null,
+      currencyPair: 'USD/VES',
+      effectiveDate: null,
+      publishedAt: null,
+      fetchedAt: '2027-01-01T21:30:00.000Z',
+      verificationStatus: 'INDISPONIBLE',
+      payloadHash: 'sha256-failed',
+    });
+
+    const quote = await fetch(`${baseUrl}/bcv/latest?usdCents=690&date=2027-01-01`, {
+      headers: { Authorization: 'Bearer client-token' },
+    }).then((r) => r.json());
+
+    expect(quote.available).toBe(true);
+    expect(quote.rate).toBe(52.5);
+    expect(quote.effectiveDate).toBe('2026-12-31');
+    expect(quote.nextRate).toBe(54.0);
+    expect(quote.nextEffectiveDate).toBe('2027-01-05');
+  });
 });

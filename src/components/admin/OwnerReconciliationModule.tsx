@@ -428,15 +428,40 @@ export const OwnerReconciliationModule: React.FC = () => {
 
           <div className="space-y-2.5">
             {bankAccounts.map((b) => (
-              <Card key={b.id} className="text-xs space-y-1">
-                <div className="flex items-center justify-between">
+              <Card key={b.id} className="text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
                   <strong className="text-sm text-white">{b.bankName}</strong>
-                  <Badge tone={b.active ? 'success' : 'neutral'}>{b.active ? 'Activa' : 'Inactiva'}</Badge>
+                  <div className="flex items-center gap-2">
+                    <Badge tone={b.active ? 'success' : 'neutral'}>{b.active ? 'Activa' : 'Inactiva'}</Badge>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={async () => {
+                        if (!firebaseUser) return;
+                        await updateDoc(doc(db, 'bank_accounts', b.id), {
+                          active: !b.active,
+                          updatedBy: firebaseUser.uid,
+                          updatedAt: new Date().toISOString(),
+                        });
+                        toast.info(b.active ? 'Cuenta desactivada' : 'Cuenta activada para clientes');
+                      }}
+                    >
+                      {b.active ? 'Desactivar' : 'Activar'}
+                    </Button>
+                  </div>
                 </div>
                 <p className="text-[#94a3b8]">{b.accountHolder} · {b.taxOrPersonalId}</p>
                 <p className="font-bold text-orange-300">{b.accountNumberOrPhone}</p>
               </Card>
             ))}
+            <Card className="border-sky-500/30 bg-sky-500/10 text-xs text-sky-200">
+              <p className="font-bold">Vista previa · Así lo ven tus clientes en Pagar → A dónde:</p>
+              <p className="mt-1">
+                {bankAccounts.filter((b) => b.active).length > 0
+                  ? `${bankAccounts.filter((b) => b.active).length} cuenta(s) activa(s) listas con botones de copia rápida.`
+                  : 'El gym aún no publicó cuentas (se mostrará botón de WhatsApp).'}
+              </p>
+            </Card>
           </div>
         </div>
       )}

@@ -15,8 +15,9 @@ export interface CreditOriginationInput {
   serviceModality: ServiceModality;
   servicePeriodKey: string;
   cashPriceCents: number;
+  bonusAppliedCents?: number; // Rule 1B-A optional promotional discount
   installmentCount: number;
-  dueDates: string[]; // Explicit YYYY-MM-DD dates accepted by client
+  dueDates: string[]; // Explicit YYYY-MM-DD dates
   existingActiveInstallments: CreditInstallment[];
   existingContracts: CreditContract[];
   gymCurrentExposureCents: number;
@@ -29,6 +30,7 @@ export interface CreditOriginationResult {
   contract: CreditContract;
   installments: CreditInstallment[];
   updatedProfile: CreditProfile;
+  globalExposureAlert: boolean;
 }
 
 export function extractYearMonth(isoDate: string): string {
@@ -39,14 +41,103 @@ export function extractYearMonth(isoDate: string): string {
   return m[1];
 }
 
+function addOneMonth(yearMonth: string): string {
+  const [y, m] = yearMonth.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m, 1)); // m is already 1-based, so Date.UTC(y, m, 1) is 1st of next month
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function daysInYearMonth(yearMonth: string): number {
+  const [y, m] = yearMonth.split('-').map(Number);
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+/**
+ * Rule 1B-C: App assigns the month; client ONLY chooses the days.
+ * - If >= 10 days remain in current month, candidate month = current month; else next month.
+ * - Max 3 installments per calendar month per client. If candidate month lacks room for the full plan,
+ *   the entire plan moves to the next month.
+ * - Days must be distinct, in ascending order, and starting from tomorrow (if current month).
+ */
+export function assignInstallmentMonthAndDays(params: {
+  todayIso: string; // YYYY-MM-DD
+  installmentCount: number;
+  existingActiveInstallments: CreditInstallment[];
+  maxPerCalendarMonth?: number;
+}): {
+  assignedMonth: string; // YYYY-MM
+  minDay: number;
+  maxDay: number;
+  validDays: number[];
+  suggestedDates: string[];
+  shiftedForCapacity: boolean;
+} {
+  const { todayIso, installmentCount, existingActiveInstallments } = params;
+  const maxPerMonth = Math.min(3, params.maxPerCalendarMonth ?? 3);
+  const [y, m, day] = todayIso.split('-').map(Number);
+  const currentYm = `${y}-${String(m).padStart(2, '0')}`;
+  const totalDaysCur = daysInYearMonth(currentYm);
+  const daysRemaining = totalDaysCur - day;
+
+  let assignedMonth = daysRemaining >= 10 ? currentYm : addOneMonth(currentYm);
+  let shiftedForCapacity = false;
+
+  const countInMonth = (ym: string) =>
+    existingActiveInstallments.filter(
+      (i) => i.status !== 'pagada' && i.remainingUsdCents > 0 && i.dueMonth === ym
+    ).length;
+
+  // Find first month with enough room for the ENTIRE plan (up to 6 months ahead safety)
+  for (let guard = 0; guard < 6; guard++) {
+    if (countInMonth(assignedMonth) + installmentCount <= maxPerMonth) break;
+    assignedMonth = addOneMonth(assignedMonth);
+    shiftedForCapacity = true;
+  }
+
+  const isCurrent = assignedMonth === currentYm;
+  const minDay = isCurrent ? Math.min(totalDaysCur, day + 1) : 1;
+  const maxDay = daysInYearMonth(assignedMonth);
+  const validDays: number[] = [];
+  for (let d = minDay; d <= maxDay; d++) validDays.push(d);
+
+  // Propose evenly spaced distinct days inside [minDay, maxDay]
+  const suggestedDays: number[] = [];
+  const span = Math.max(1, maxDay - minDay);
+  for (let i = 0; i < installmentCount; i++) {
+    const raw =
+      installmentCount === 1
+        ? Math.min(maxDay, minDay + Math.min(5, Math.floor(span / 2)))
+        : Math.round(minDay + (span * i) / (installmentCount - 1));
+    const candidate = Math.max(minDay, Math.min(maxDay, raw));
+    const prev = suggestedDays[suggestedDays.length - 1] ?? minDay - 1;
+    suggestedDays.push(Math.min(maxDay, Math.max(prev + 1, candidate)));
+  }
+
+  const suggestedDates = suggestedDays.map(
+    (d) => `${assignedMonth}-${String(d).padStart(2, '0')}`
+  );
+
+  return {
+    assignedMonth,
+    minDay,
+    maxDay,
+    validDays,
+    suggestedDates,
+    shiftedForCapacity,
+  };
+}
+
 export function previewCreditPlan(params: {
   cashPriceCents: number;
+  bonusAppliedCents?: number;
   tierId: CreditProfile['tierId'];
   installmentCount: number;
   ruleVersion: CreditRuleVersion;
   dueDates: string[];
 }): {
   cashPriceCents: number;
+  bonusAppliedCents: number;
+  netPrincipalCents: number;
   financingFeeBps: number;
   financingFeeCents: number;
   totalFinancedCents: number;
@@ -63,13 +154,22 @@ export function previewCreditPlan(params: {
     throw new Error('Debes indicar una fecha de vencimiento explícita por cada cuota.');
   }
 
+  // Rule 1B-A Protection 1: bonus covers at most 50% (configurable) of purchase
+  const maxPct = ruleVersion.bonusMaxCoveragePercent ?? 50;
+  const maxBonus = Math.floor((cashPriceCents * maxPct) / 100);
+  const bonusAppliedCents = Math.max(0, Math.min(maxBonus, Math.round(params.bonusAppliedCents || 0)));
+  // Rule 1B-B: fees are calculated on (price - bonusUsed)
+  const netPrincipalCents = Math.max(1, cashPriceCents - bonusAppliedCents);
+
   const feeBps = getEffectiveFinancingFeeBps(tierId, ruleVersion);
-  const feeCents = computeFeeCents(cashPriceCents, feeBps);
-  const totalFinancedCents = cashPriceCents + feeCents;
+  const feeCents = computeFeeCents(netPrincipalCents, feeBps);
+  const totalFinancedCents = netPrincipalCents + feeCents;
   const amounts = splitInstallmentsExact(totalFinancedCents, installmentCount);
 
   return {
     cashPriceCents,
+    bonusAppliedCents,
+    netPrincipalCents,
     financingFeeBps: feeBps,
     financingFeeCents: feeCents,
     totalFinancedCents,
@@ -90,6 +190,7 @@ export function originateCredit(input: CreditOriginationInput): CreditOriginatio
     serviceModality,
     servicePeriodKey,
     cashPriceCents,
+    bonusAppliedCents = 0,
     installmentCount,
     dueDates,
     existingActiveInstallments,
@@ -107,7 +208,7 @@ export function originateCredit(input: CreditOriginationInput): CreditOriginatio
     throw new Error(`La cuenta de crédito está en estado "${profile.status}".`);
   }
 
-  // 1. Block if any active installment is overdue
+  // 1. Block if any active installment is overdue (Rule 1B-B)
   const hasOverdue = existingActiveInstallments.some(
     (inst) => inst.status === 'vencida' && inst.remainingUsdCents > 0
   );
@@ -115,7 +216,7 @@ export function originateCredit(input: CreditOriginationInput): CreditOriginatio
     throw new Error('No se puede aprobar un nuevo crédito mientras exista una cuota vencida sin regularizar.');
   }
 
-  // 2. Prevent double financing of the same service/period
+  // 2. Prevent double financing of the same service/period (Rule 1B-B)
   const duplicatePeriod = existingContracts.some(
     (c) => c.servicePeriodKey === servicePeriodKey && c.status !== 'cancelado'
   );
@@ -123,30 +224,29 @@ export function originateCredit(input: CreditOriginationInput): CreditOriginatio
     throw new Error(`El período de servicio "${servicePeriodKey}" ya fue financiado anteriormente.`);
   }
 
-  // 3. Calculate exact plan using frozen rule version
+  // 3. Validate distinct ascending due dates
+  for (let i = 1; i < dueDates.length; i++) {
+    if (dueDates[i] <= dueDates[i - 1]) {
+      throw new Error('Las fechas de las cuotas deben ser días distintos y en orden ascendente.');
+    }
+  }
+
+  // 4. Calculate exact plan using frozen rule version (bonus deducted BEFORE fee per 1B-B)
   const plan = previewCreditPlan({
     cashPriceCents,
+    bonusAppliedCents,
     tierId: profile.tierId,
     installmentCount,
     ruleVersion,
     dueDates,
   });
 
-  // 4. Enforce individual credit limit (availableCredit never negative)
-  if (plan.totalFinancedCents > profile.availableCreditCents) {
-    throw new Error(
-      `Cupo insuficiente. Total financiado: $${(plan.totalFinancedCents / 100).toFixed(2)}, disponible: $${(
-        profile.availableCreditCents / 100
-      ).toFixed(2)}.`
-    );
-  }
+  // Rule 1B-B: NO individual tier limit block! Gift bonus does NOT limit credit requests.
+  // Global exposure threshold only alerts the owner, never blocks origination.
+  const globalExposureAlert =
+    gymCurrentExposureCents + plan.totalFinancedCents > ruleVersion.globalExposureLimitCents;
 
-  // 5. Enforce global gym exposure limit
-  if (gymCurrentExposureCents + plan.totalFinancedCents > ruleVersion.globalExposureLimitCents) {
-    throw new Error('Límite global de exposición crediticia del gimnasio alcanzado.');
-  }
-
-  // 6. Enforce max 3 installments maturing in ANY single calendar month across ALL active contracts
+  // 5. Enforce max 3 installments maturing in ANY single calendar month across ALL active contracts
   const maxPerMonth = Math.min(3, ruleVersion.maxInstallmentsPerCalendarMonth);
   const monthCounts: Record<string, number> = {};
   for (const inst of existingActiveInstallments) {
@@ -171,6 +271,7 @@ export function originateCredit(input: CreditOriginationInput): CreditOriginatio
     serviceModality,
     servicePeriodKey,
     cashPriceCents: plan.cashPriceCents,
+    bonusAppliedCents: plan.bonusAppliedCents,
     tierId: profile.tierId,
     ruleVersionId: ruleVersion.versionId,
     financingFeeBpsApplied: plan.financingFeeBps,
@@ -205,15 +306,22 @@ export function originateCredit(input: CreditOriginationInput): CreditOriginatio
     confirmedAmountVesCents: null,
   }));
 
+  const prevBonus =
+    typeof profile.bonusBalanceCents === 'number'
+      ? profile.bonusBalanceCents
+      : profile.creditLimitCents;
+  const nextBonus = Math.max(0, prevBonus - plan.bonusAppliedCents);
   const nextUsed = profile.usedCreditCents + plan.totalFinancedCents;
   const updatedProfile: CreditProfile = {
     ...profile,
     usedCreditCents: nextUsed,
-    availableCreditCents: Math.max(0, profile.creditLimitCents - nextUsed),
+    bonusBalanceCents: nextBonus,
+    bonusDepletedAt: nextBonus === 0 && !profile.bonusDepletedAt ? now : profile.bonusDepletedAt ?? null,
+    availableCreditCents: nextBonus,
     lastReviewedAt: now,
   };
 
-  return { contract, installments, updatedProfile };
+  return { contract, installments, updatedProfile, globalExposureAlert };
 }
 
 /**
@@ -250,13 +358,12 @@ export function applyConfirmedInstallmentPayment(params: {
     throw new Error('El monto confirmado en USD debe ser mayor a $0.00.');
   }
   if (confirmedUsdCents > installment.remainingUsdCents) {
-    throw new Error('El monto confirmado excede el saldo pendiente de la cuota.');
+    throw new Error('El monto confirmado supera el saldo pendiente de la cuota.');
   }
 
-  const nextInstPaid = installment.paidUsdCents + confirmedUsdCents;
   const nextInstRemaining = installment.remainingUsdCents - confirmedUsdCents;
+  const nextInstPaid = installment.paidUsdCents + confirmedUsdCents;
   const isPartial = nextInstRemaining > 0;
-
   const paidDateOnly = paidAtIso.slice(0, 10);
   const wasOnTime = paidDateOnly <= installment.dueDate;
   const isEarly = paidDateOnly < installment.dueDate;
@@ -266,7 +373,7 @@ export function applyConfirmedInstallmentPayment(params: {
     paidUsdCents: nextInstPaid,
     remainingUsdCents: nextInstRemaining,
     status: isPartial ? 'pendiente' : 'pagada',
-    paidAt: isPartial ? installment.paidAt || null : paidAtIso,
+    paidAt: isPartial ? installment.paidAt ?? null : paidAtIso,
     confirmedRateBcv,
     confirmedRateDate,
     confirmedAmountVesCents: (installment.confirmedAmountVesCents || 0) + confirmedAmountVesCents,

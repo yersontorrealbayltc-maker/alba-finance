@@ -318,6 +318,33 @@ export const OwnerConfigModule: React.FC<{ creditConfig: GymCreditConfig }> = ({
           Guardar configuración de crédito
         </Button>
       </Card>
+
+      {/* Rule 1B-A & 1B-G: Bono y niveles + Simulación del peor mes */}
+      <Card className="space-y-3 lg:col-span-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-extrabold text-white">🎁 Bono de regalo, niveles y simulación del peor mes</h3>
+            <p className="text-xs text-[#94a3b8]">
+              Bronce $6 (0 pts) · Plata $9 (30 pts) · Oro $18 (100 pts) · Platino $27 (220 pts, regenera $6 cada 90d tras llegar a $0).
+            </p>
+          </div>
+          <Badge tone="success">Protección 50% por compra + 10% presupuesto mensual</Badge>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-3 text-xs tabular-nums">
+          <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5">
+            <p className="text-[#94a3b8]">Escenario peor mes (20 clientes Platino × $18)</p>
+            <p className="mt-1 text-lg font-extrabold text-white">$360.00 facturados</p>
+          </div>
+          <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5">
+            <p className="text-amber-300">Tope presupuesto mensual de bonos (10%)</p>
+            <p className="mt-1 text-lg font-extrabold text-white">$36.00 máximo en bonos</p>
+          </div>
+          <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3.5">
+            <p className="text-emerald-300">Cobro mínimo garantizado en caja</p>
+            <p className="mt-1 text-lg font-extrabold text-white">$324.00 reales (90%)</p>
+          </div>
+        </div>
+      </Card>
     </div>
   );
 };

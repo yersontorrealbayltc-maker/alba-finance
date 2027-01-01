@@ -36,7 +36,8 @@ import {
   type ServiceModality,
 } from '../../shared/albaCredit/types';
 import { convertUsdCentsToVesCents, formatUsdCents, formatVesCents } from '../../shared/albaCredit/money';
-import { previewCreditPlan } from '../../shared/albaCredit/installmentEngine';
+import { assignInstallmentMonthAndDays, previewCreditPlan } from '../../shared/albaCredit/installmentEngine';
+import { computeMaxUsableBonusCents, getEffectiveBonusBalanceCents } from '../../shared/albaCredit/levelsEngine';
 import { Badge, Button, Card, DateRange, EmptyState, HelpTerm, Input, Skeleton, Stepper, Tabs } from '../components/ui/Primitives';
 import { BottomNav, BottomSheet, CoachMark, Modal } from '../components/ui/Overlays';
 import { useToast } from '../components/ui/ToastProvider';
@@ -57,6 +58,7 @@ interface CreditRequestDoc {
   installmentCount: number;
   dueDates: string[];
   estimatedTotalUsdCents: number;
+  bonusReservedCents?: number;
   status: 'pendiente' | 'aprobada' | 'rechazada';
   rejectionReason?: string | null;
   createdAt: string;
@@ -65,9 +67,9 @@ interface CreditRequestDoc {
 const TIER_ORDER: CreditTierId[] = ['bronce', 'plata', 'oro', 'platino'];
 
 const CLIENT_COACH_STEPS = [
-  { title: 'Tu línea Alba Credit', body: 'Consulta tu disponible en USD y Bs a tasa BCV en un vistazo.', highlight: 'Toca la tarjeta de línea para ver niveles y beneficios.' },
-  { title: 'Paga o adelanta en 4 pasos', body: 'El botón naranja central Pagar te permite seleccionar una cuota, varias o Liquidar todo.' },
-  { title: 'Calendario y nivel', body: 'Ve tus fechas con puntos verde, ámbar y rojo. Cada pago puntual te acerca al siguiente nivel.' },
+  { title: '🎁 Tu Bono de regalo es un descuento', body: 'El Bono de regalo NO limita tus solicitudes de crédito: puedes pedir crédito aunque tu bono sea $0 y decidir si usarlo para descontar hasta el 50%.' },
+  { title: 'Fechas fáciles por día', body: 'Al solicitar un crédito en 1 a 3 cuotas, la app asigna el mes automáticamente y tú solo eliges los días que prefieras.' },
+  { title: 'Paga, suma puntos y sube de nivel', body: 'Cada $1 real pagado a tiempo suma 1 punto (+5 al completar el plan). Sube de Bronce ($6) a Plata ($9), Oro ($18) y Platino ($27).' },
 ];
 
 export const ClientCreditHub: React.FC = () => {
@@ -91,21 +93,21 @@ export const ClientCreditHub: React.FC = () => {
     verificationStatus: string;
     rate: number | null;
     effectiveDate: string | null;
+    nextRate?: number | null;
+    nextEffectiveDate?: string | null;
+    fetchedAt?: string | null;
   } | null>(null);
 
   // Pay wizard pre-selection
   const [paySelectedIds, setPaySelectedIds] = useState<string[]>([]);
 
-  // 3-step Simulator Sheet
+  // 3-step Simulator Sheet (Rule 1B-A, 1B-B, 1B-C)
   const [simOpen, setSimOpen] = useState(false);
   const [simStep, setSimStep] = useState(0);
   const [simModality, setSimModality] = useState<ServiceModality>('mensualidad');
   const [simCount, setSimCount] = useState(3);
-  const [simDueDates, setSimDueDates] = useState<string[]>([
-    addDaysIso(todayIsoDate(), 10),
-    addDaysIso(todayIsoDate(), 40),
-    addDaysIso(todayIsoDate(), 70),
-  ]);
+  const [simSelectedDays, setSimSelectedDays] = useState<number[]>([]);
+  const [simBonusCents, setSimBonusCents] = useState(0);
   const [simAcceptedTerms, setSimAcceptedTerms] = useState(false);
   const [simSubmitting, setSimSubmitting] = useState(false);
 
@@ -260,7 +262,7 @@ export const ClientCreditHub: React.FC = () => {
   if (effectiveRole === 'staff') return <Navigate to="/staff/caja" replace />;
   if (!profile) return <Navigate to="/registro" replace />;
 
-  // Unified single-system numbers (Alba Credit + Legacy Fiado Anterior without double-counting)
+  // Unified single-system numbers (Rule 1B-A Gift Bonus + Rule 1B-D Points)
   const currentTierId: CreditTierId = creditProfile?.tierId || 'bronce';
   const activeTierRule = ruleVersion.tiers[currentTierId];
   const nextTierIdx = Math.min(TIER_ORDER.length - 1, TIER_ORDER.indexOf(currentTierId) + 1);
@@ -269,18 +271,20 @@ export const ClientCreditHub: React.FC = () => {
   const legacyFiadoCents = Math.round(Number(legacyAccount?.currentDebt || 0) * 100);
   const albaUsedCents = creditProfile?.usedCreditCents ?? 0;
   const totalDebtCents = albaUsedCents + legacyFiadoCents;
-  const limitCents = creditProfile?.creditLimitCents ?? activeTierRule.creditLimitCents;
-  const availableCents = Math.max(0, limitCents - totalDebtCents);
+  const tierBonusCents = activeTierRule.creditLimitCents; // $6 / $9 / $18 / $27
+  const bonusState = creditProfile
+    ? getEffectiveBonusBalanceCents({ profile: creditProfile, ruleVersion, hasOverdueInstallments: hasOverdue })
+    : { availableBonusCents: tierBonusCents, regenerated: false };
+  const availableBonusCents = bonusState.availableBonusCents;
+  const usedBonusCents = Math.max(0, tierBonusCents - availableBonusCents);
 
   const ringData = [
-    { name: 'Usado', value: Math.max(0, totalDebtCents), color: '#f97316' },
-    { name: 'Disponible', value: Math.max(1, availableCents), color: '#10b981' },
+    { name: 'Usado', value: Math.max(0, usedBonusCents), color: '#334155' },
+    { name: 'Disponible', value: Math.max(1, availableBonusCents), color: '#10b981' },
   ];
 
-  const paymentsNeededForNext = Math.max(
-    0,
-    Math.ceil((nextTierRule.minPointsRequired - (creditProfile?.points ?? 0)) / Math.max(1, ruleVersion.pointsPerPunctualPayment))
-  );
+  const currentPoints = creditProfile?.points ?? 0;
+  const pointsNeededForNext = Math.max(0, nextTierRule.minPointsRequired - currentPoints);
 
   const nextInstDays = nextInstallment
     ? Math.round((new Date(`${nextInstallment.dueDate}T00:00:00Z`).getTime() - new Date(`${today}T00:00:00Z`).getTime()) / 86400000)
@@ -290,35 +294,69 @@ export const ClientCreditHub: React.FC = () => {
       ? convertUsdCentsToVesCents(nextInstallment.remainingUsdCents, bcvQuote.rate)
       : null;
 
+  // Rule 1B-C: App assigns month (>=10 days remaining -> current month, else next; shifts if >3/month)
+  const monthAssignment = assignInstallmentMonthAndDays({
+    todayIso: today,
+    installmentCount: simCount,
+    existingActiveInstallments: installments,
+    maxPerCalendarMonth: ruleVersion.maxInstallmentsPerCalendarMonth,
+  });
+
+  const activeSimDates =
+    simSelectedDays.length === simCount
+      ? [...simSelectedDays]
+          .sort((a, b) => a - b)
+          .map((d) => `${monthAssignment.assignedMonth}-${String(d).padStart(2, '0')}`)
+      : monthAssignment.suggestedDates;
+
+  const simCashPriceCents = SERVICE_CASH_PRICES_CENTS[simModality];
+  const simBonusCap = computeMaxUsableBonusCents({
+    amountCents: simCashPriceCents,
+    availableBonusCents,
+    maxCoveragePercent: ruleVersion.bonusMaxCoveragePercent ?? 50,
+  });
+  const effectiveSimBonusCents = Math.min(simBonusCents, simBonusCap.maxUsableCents);
+
   const simPreview = (() => {
     try {
       return previewCreditPlan({
-        cashPriceCents: SERVICE_CASH_PRICES_CENTS[simModality],
+        cashPriceCents: simCashPriceCents,
+        bonusAppliedCents: effectiveSimBonusCents,
         tierId: currentTierId,
         installmentCount: simCount,
         ruleVersion,
-        dueDates: simDueDates.slice(0, simCount),
+        dueDates: activeSimDates,
       });
     } catch {
       return null;
     }
   })();
 
-  const simMissingCents = simPreview ? Math.max(0, simPreview.totalFinancedCents - availableCents) : 0;
-
   const openPayWith = (ids: string[]) => {
     setPaySelectedIds(ids);
     setTab('pagar');
   };
 
+  const toggleSimDay = (day: number) => {
+    setSimSelectedDays((prev) => {
+      if (prev.includes(day)) return prev.filter((d) => d !== day);
+      if (prev.length >= simCount) return [...prev.slice(1), day].sort((a, b) => a - b);
+      return [...prev, day].sort((a, b) => a - b);
+    });
+  };
+
   const handleSubmitCreditRequest = async () => {
-    if (!simPreview || simMissingCents > 0) return;
+    if (!simPreview) return;
     if (!simAcceptedTerms) {
       toast.warning('Debes aceptar las condiciones antes de enviar tu solicitud');
       return;
     }
     if (profile.verificationStatus !== 'aprobado') {
       toast.warning('Verificación pendiente', 'Tu identidad (KYC) debe estar aprobada antes de solicitar crédito.');
+      return;
+    }
+    if (hasOverdue) {
+      toast.warning('Cuota vencida', 'Regulariza tu cuota vencida antes de solicitar un nuevo crédito.');
       return;
     }
     setSimSubmitting(true);
@@ -329,15 +367,18 @@ export const ClientCreditHub: React.FC = () => {
         serviceModality: simModality,
         servicePeriodKey: computePeriodKey(simModality),
         installmentCount: simCount,
-        dueDates: simDueDates.slice(0, simCount),
+        dueDates: activeSimDates,
         estimatedTotalUsdCents: simPreview.totalFinancedCents,
+        bonusReservedCents: effectiveSimBonusCents,
         status: 'pendiente',
         createdAt: new Date().toISOString(),
       });
       setSimOpen(false);
       setSimStep(0);
+      setSimBonusCents(0);
+      setSimSelectedDays([]);
       setSimAcceptedTerms(false);
-      toast.success('Solicitud enviada', 'El administrador la evaluará en breve.');
+      toast.success('Solicitud enviada (En revisión)', 'El dueño revisará tu solicitud y te avisaremos en la campana.');
       setTab('credito');
       setCreditSubTab('contratos');
       setContractFilter('solicitudes');
@@ -353,8 +394,8 @@ export const ClientCreditHub: React.FC = () => {
       title: `Estado de Cuenta · ${profile.fullName}`,
       subtitle: `Cédula ${profile.idNumber} · Nivel ${activeTierRule.label} · Generado el ${formatShortDate(today)}`,
       summaryRows: [
-        { label: 'Línea de crédito', value: formatUsdCents(limitCents) },
-        { label: 'Disponible', value: formatUsdCents(availableCents) },
+        { label: '🎁 Bono de regalo disponible', value: formatUsdCents(availableBonusCents) },
+        { label: 'Puntos acumulados', value: `${currentPoints} pts` },
         { label: 'Deuda total (Alba Credit + Fiado anterior)', value: formatUsdCents(totalDebtCents) },
         { label: 'Cuotas pendientes', value: String(unpaidInstallments.length) },
       ],
@@ -439,7 +480,7 @@ export const ClientCreditHub: React.FC = () => {
         />
       </div>
 
-      {/* TAB 1: INICIO */}
+      {/* TAB 1: INICIO (Rule 1B-G order: 1 Próximo pago, 2 🎁 Bono, 3 Simular/Estado, 4 Créditos, 5 Puntos) */}
       {tab === 'inicio' && (
         <div className="animate-alba-tab space-y-4">
           <div className="flex items-center justify-between md:hidden">
@@ -450,38 +491,7 @@ export const ClientCreditHub: React.FC = () => {
             <Badge tone="info">Nivel {activeTierRule.label}</Badge>
           </div>
 
-          {/* Credit Line Card with Ring */}
-          <Card onClick={() => setTab('credito')} className="bg-gradient-to-br from-[#0f172a] via-[#0f172a] to-[#090b10]">
-            <div className="flex items-center justify-between gap-4">
-              <div className="space-y-1">
-                <p className="text-xs font-semibold text-orange-400">
-                  <HelpTerm term="Disponible" explanation="Es el monto que puedes usar hoy en cuotas sin superar tu límite." />
-                </p>
-                <p className="text-3xl font-extrabold text-white tabular-nums">{formatUsdCents(availableCents)}</p>
-                <p className="text-xs text-[#94a3b8] tabular-nums">
-                  Límite {formatUsdCents(limitCents)} · Debes <strong className="text-white">{formatUsdCents(totalDebtCents)}</strong>
-                </p>
-                {bcvQuote?.available && bcvQuote.rate && (
-                  <p className="text-[11px] text-slate-400 tabular-nums">
-                    {formatVesCents(convertUsdCentsToVesCents(availableCents, bcvQuote.rate))} · BCV Bs. {bcvQuote.rate.toFixed(2)} ({formatShortDate(bcvQuote.effectiveDate)})
-                  </p>
-                )}
-              </div>
-              <div className="h-24 w-24 shrink-0">
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie data={ringData} dataKey="value" innerRadius={28} outerRadius={42} stroke="none" startAngle={90} endAngle={-270}>
-                      {ringData.map((d) => (
-                        <Cell key={d.name} fill={d.color} />
-                      ))}
-                    </Pie>
-                  </PieChart>
-                </ResponsiveContainer>
-              </div>
-            </div>
-          </Card>
-
-          {/* Next Payment Card (Single Primary Orange CTA) */}
+          {/* 1. Próximo pago (Single Primary Orange CTA) */}
           <Card className="border-orange-500/35 bg-orange-500/10">
             {nextInstallment ? (
               <div className="space-y-3">
@@ -494,6 +504,11 @@ export const ClientCreditHub: React.FC = () => {
                     {nextInstVes !== null && bcvQuote?.rate && (
                       <p className="text-xs font-semibold text-orange-200 tabular-nums">
                         {formatVesCents(nextInstVes)} · BCV Bs. {bcvQuote.rate.toFixed(2)} ({formatShortDate(bcvQuote.effectiveDate)})
+                      </p>
+                    )}
+                    {bcvQuote?.nextRate && bcvQuote.nextEffectiveDate && (
+                      <p className="text-[11px] text-slate-400 tabular-nums">
+                        Próxima BCV: Bs. {bcvQuote.nextRate.toFixed(2)} ({formatShortDate(bcvQuote.nextEffectiveDate)})
                       </p>
                     )}
                     <p className="mt-1 text-xs text-slate-300">
@@ -518,6 +533,11 @@ export const ClientCreditHub: React.FC = () => {
                 <div>
                   <Badge tone="success">Estás al día</Badge>
                   <p className="mt-1.5 text-sm font-bold text-white">No tienes cuotas pendientes por vencer.</p>
+                  {bcvQuote?.available && bcvQuote.rate && (
+                    <p className="mt-0.5 text-[11px] text-[#94a3b8] tabular-nums">
+                      Tasa BCV vigente: Bs. {bcvQuote.rate.toFixed(2)} ({formatShortDate(bcvQuote.effectiveDate)})
+                    </p>
+                  )}
                 </div>
                 <Button
                   variant="secondary"
@@ -534,7 +554,39 @@ export const ClientCreditHub: React.FC = () => {
             )}
           </Card>
 
-          {/* Two quick accesses: Simular & Estado de cuenta */}
+          {/* 2. Tarjeta 🎁 Bono de regalo (discount ONLY, never credit limit) */}
+          <Card onClick={() => setTab('credito')} className="bg-gradient-to-br from-[#0f172a] via-[#0f172a] to-[#090b10]">
+            <div className="flex items-center justify-between gap-4">
+              <div className="space-y-1">
+                <p className="text-xs font-semibold text-emerald-400">
+                  <HelpTerm
+                    term="🎁 Bono de regalo"
+                    explanation="Descuento opcional de hasta el 50% en tus compras o pagos. No es el límite para solicitar crédito."
+                  />
+                </p>
+                <p className="text-3xl font-extrabold text-white tabular-nums">{formatUsdCents(availableBonusCents)}</p>
+                <p className="text-xs text-[#94a3b8] tabular-nums">
+                  Debes <strong className="text-white">{formatUsdCents(totalDebtCents)}</strong> · Bono del nivel {activeTierRule.label}: {formatUsdCents(tierBonusCents)}
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Úsalo opcionalmente para descontar hasta el {ruleVersion.bonusMaxCoveragePercent ?? 50}% de tu compra o pago.
+                </p>
+              </div>
+              <div className="h-24 w-24 shrink-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie data={ringData} dataKey="value" innerRadius={28} outerRadius={42} stroke="none" startAngle={90} endAngle={-270}>
+                      {ringData.map((d) => (
+                        <Cell key={d.name} fill={d.color} />
+                      ))}
+                    </Pie>
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </Card>
+
+          {/* 3. Two quick accesses: Simular & Estado de cuenta */}
           <div className="grid grid-cols-2 gap-3">
             <Button
               variant="secondary"
@@ -552,7 +604,7 @@ export const ClientCreditHub: React.FC = () => {
             </Button>
           </div>
 
-          {/* Active Credits (max 2) + Fiado anterior */}
+          {/* 4. Active Credits (max 2) + Fiado anterior */}
           {(activeContracts.length > 0 || legacyFiadoCents > 0) && (
             <Card className="space-y-3">
               <div className="flex items-center justify-between">
@@ -599,12 +651,12 @@ export const ClientCreditHub: React.FC = () => {
             </Card>
           )}
 
-          {/* Level Progress */}
+          {/* 5. Progreso de puntos (Rule 1B-D) */}
           <Card className="space-y-2.5">
             <div className="flex items-center justify-between">
               <h2 className="flex items-center gap-2 text-sm font-extrabold text-white">
                 <Award className="h-4 w-4 text-orange-400" />
-                Progreso hacia {nextTierRule.label}
+                Puntos ({currentPoints} pts) · Hacia {nextTierRule.label}
               </h2>
               <button
                 type="button"
@@ -618,9 +670,9 @@ export const ClientCreditHub: React.FC = () => {
               </button>
             </div>
             <p className="text-xs text-[#94a3b8]">
-              {paymentsNeededForNext > 0
-                ? `Te faltan aproximadamente ${paymentsNeededForNext} pago(s) puntual(es) para subir a ${nextTierRule.label} (cupo ${formatUsdCents(nextTierRule.creditLimitCents)}).`
-                : `¡Cumples los puntos para nivel ${nextTierRule.label}!`}
+              {pointsNeededForNext > 0
+                ? `Te faltan ${pointsNeededForNext} punto(s) para subir a ${nextTierRule.label} (🎁 Bono ${formatUsdCents(nextTierRule.creditLimitCents)}).`
+                : `¡Alcanzaste los puntos de ${nextTierRule.label}!`}
             </p>
           </Card>
 
@@ -669,21 +721,24 @@ export const ClientCreditHub: React.FC = () => {
               <Card className="space-y-4">
                 <div className="grid grid-cols-3 gap-2 text-center tabular-nums">
                   <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3">
-                    <p className="text-[11px] text-[#94a3b8]">Límite</p>
-                    <p className="mt-0.5 text-base font-extrabold text-white">{formatUsdCents(limitCents)}</p>
+                    <p className="text-[11px] text-[#94a3b8]">🎁 Bono</p>
+                    <p className="mt-0.5 text-base font-extrabold text-emerald-400">{formatUsdCents(availableBonusCents)}</p>
                   </div>
                   <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3">
-                    <p className="text-[11px] text-[#94a3b8]">Usado</p>
+                    <p className="text-[11px] text-[#94a3b8]">Deuda actual</p>
                     <p className="mt-0.5 text-base font-extrabold text-amber-300">{formatUsdCents(totalDebtCents)}</p>
                   </div>
                   <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3">
-                    <p className="text-[11px] text-[#94a3b8]">Disponible</p>
-                    <p className="mt-0.5 text-base font-extrabold text-emerald-400">{formatUsdCents(availableCents)}</p>
+                    <p className="text-[11px] text-[#94a3b8]">Puntos</p>
+                    <p className="mt-0.5 text-base font-extrabold text-white">{currentPoints} pts</p>
                   </div>
                 </div>
 
                 <div className="space-y-2">
-                  <h3 className="text-sm font-extrabold text-white">Escalera de niveles Alba Credit</h3>
+                  <h3 className="text-sm font-extrabold text-white">Niveles y Bono de regalo</h3>
+                  <p className="text-xs text-[#94a3b8]">
+                    1 punto por cada $1 real pagado a tiempo (+5 por plan completado, -10 por atraso). El bono es un descuento opcional (máx. {ruleVersion.bonusMaxCoveragePercent ?? 50}%).
+                  </p>
                   <div className="grid gap-2.5 sm:grid-cols-2">
                     {TIER_ORDER.map((tId) => {
                       const t = ruleVersion.tiers[tId];
@@ -699,11 +754,12 @@ export const ClientCreditHub: React.FC = () => {
                             <span className="font-extrabold text-white">{t.label}</span>
                             {isCurrent && <Badge tone="warning">Tu nivel</Badge>}
                           </div>
-                          <p className="mt-1 text-base font-extrabold text-orange-300 tabular-nums">
-                            Cupo {formatUsdCents(t.creditLimitCents)}
+                          <p className="mt-1 text-base font-extrabold text-emerald-300 tabular-nums">
+                            🎁 Bono {formatUsdCents(t.creditLimitCents)}
                           </p>
                           <p className="mt-0.5 text-[11px] text-[#94a3b8]">
-                            Requisitos: {t.minPointsRequired} pts · {t.minCompletedCredits} crédito(s) · 0 retrasos
+                            Desde {t.minPointsRequired} pts · Sin atrasos en 90 días
+                            {tId === 'platino' ? ' · Regenera $6 cada 90d tras llegar a $0' : ''}
                           </p>
                         </div>
                       );
@@ -711,15 +767,31 @@ export const ClientCreditHub: React.FC = () => {
                   </div>
                 </div>
 
+                {creditProfile?.pointsHistory && creditProfile.pointsHistory.length > 0 && (
+                  <div className="space-y-1.5 border-t border-[#1e293b] pt-3">
+                    <p className="text-xs font-bold text-white">Historial reciente de puntos</p>
+                    {creditProfile.pointsHistory.slice(-5).reverse().map((ph, idx) => (
+                      <div key={idx} className="flex justify-between text-xs text-[#94a3b8]">
+                        <span>{ph.reason}</span>
+                        <strong className={ph.delta >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                          {ph.delta >= 0 ? `+${ph.delta}` : ph.delta} pts
+                        </strong>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 <Button
                   variant="primary"
                   className="w-full"
                   onClick={() => {
                     setSimStep(0);
+                    setSimSelectedDays([]);
+                    setSimBonusCents(0);
                     setSimOpen(true);
                   }}
                 >
-                  Simular y solicitar
+                  Solicitar crédito
                 </Button>
               </Card>
             </div>
@@ -831,6 +903,8 @@ export const ClientCreditHub: React.FC = () => {
             initialSelectedIds={paySelectedIds}
             bankAccounts={bankAccounts}
             bcvQuote={bcvQuote}
+            availableBonusCents={availableBonusCents}
+            maxBonusCoveragePct={ruleVersion.bonusMaxCoveragePercent ?? 50}
             legacyFiadoDebtUsd={legacyFiadoCents / 100}
             onSuccess={() => setTab('actividad')}
           />
@@ -981,7 +1055,10 @@ export const ClientCreditHub: React.FC = () => {
                   <button
                     key={n}
                     type="button"
-                    onClick={() => setSimCount(n)}
+                    onClick={() => {
+                      setSimCount(n);
+                      setSimSelectedDays([]);
+                    }}
                     className={`min-h-[48px] rounded-xl border text-sm font-extrabold ${
                       simCount === n ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
                     }`}
@@ -990,30 +1067,80 @@ export const ClientCreditHub: React.FC = () => {
                   </button>
                 ))}
               </div>
-              <div className="space-y-2">
-                {Array.from({ length: simCount }).map((_, idx) => (
-                  <Input
-                    key={idx}
-                    type="date"
-                    label={`Fecha cuota ${idx + 1}`}
-                    value={simDueDates[idx]}
-                    onChange={(e) => {
-                      const next = [...simDueDates];
-                      next[idx] = e.target.value;
-                      setSimDueDates(next);
-                    }}
-                  />
-                ))}
+
+              <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-xs space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-white">Mes asignado: {monthAssignment.assignedMonth}</span>
+                  <Badge tone="info">{simSelectedDays.length || simCount} / {simCount} día(s)</Badge>
+                </div>
+                <p className="text-[11px] text-[#94a3b8]">
+                  {monthAssignment.shiftedForCapacity
+                    ? 'Se asignó el mes siguiente para respetar el máximo de 3 cuotas por mes.'
+                    : 'La app asigna el mes automáticamente. Toca los días que prefieras (o deja los sugeridos).'}
+                </p>
+                <div className="grid grid-cols-7 gap-1.5 pt-1">
+                  {monthAssignment.validDays.map((d) => {
+                    const iso = `${monthAssignment.assignedMonth}-${String(d).padStart(2, '0')}`;
+                    const picked =
+                      simSelectedDays.length > 0
+                        ? simSelectedDays.includes(d)
+                        : activeSimDates.includes(iso);
+                    return (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => toggleSimDay(d)}
+                        className={`press-scale min-h-[38px] rounded-lg border text-xs font-bold tabular-nums ${
+                          picked
+                            ? 'border-[#f97316] bg-[#f97316] text-slate-950'
+                            : 'border-[#1e293b] bg-[#0f172a] text-slate-300 hover:border-[#334155]'
+                        }`}
+                      >
+                        {d}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           )}
 
           {simStep === 2 && simPreview && (
             <div className="space-y-3 text-xs">
-              <div className="grid grid-cols-3 gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 tabular-nums">
+              {/* Rule 1B-A: Optional Gift Bonus slider ($0 to max 50% of purchase) */}
+              {simBonusCap.maxUsableCents > 0 && (
+                <div className="space-y-2 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-emerald-200">🎁 Usar mi bono de regalo</span>
+                    <strong className="text-emerald-300 tabular-nums">
+                      -{formatUsdCents(effectiveSimBonusCents)} / {formatUsdCents(simBonusCap.maxUsableCents)} máx.
+                    </strong>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={simBonusCap.maxUsableCents}
+                    step={50}
+                    value={effectiveSimBonusCents}
+                    onChange={(e) => setSimBonusCents(Number(e.target.value))}
+                    className="w-full accent-emerald-500"
+                  />
+                  <div className="flex justify-between text-[11px] text-emerald-200/80">
+                    <button type="button" onClick={() => setSimBonusCents(0)} className="underline">No usar ($0)</button>
+                    <button type="button" onClick={() => setSimBonusCents(simBonusCap.maxUsableCents)} className="underline">
+                      Usar máximo ({formatUsdCents(simBonusCap.maxUsableCents)})
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 tabular-nums transition-all duration-300">
                 <div>
                   <p className="text-[#94a3b8]">Precio</p>
                   <p className="font-bold text-white">{formatUsdCents(simPreview.cashPriceCents)}</p>
+                  {simPreview.bonusAppliedCents > 0 && (
+                    <p className="text-[10px] text-emerald-400">Bono -{formatUsdCents(simPreview.bonusAppliedCents)}</p>
+                  )}
                 </div>
                 <div>
                   <p className="text-[#94a3b8]">Cargo ({(simPreview.financingFeeBps / 100).toFixed(1)}%)</p>
@@ -1033,21 +1160,15 @@ export const ClientCreditHub: React.FC = () => {
                 ))}
               </div>
 
-              {simMissingCents > 0 ? (
-                <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-3 text-rose-200">
-                  No tienes cupo suficiente para este plan. Te faltan <strong>{formatUsdCents(simMissingCents)}</strong> de cupo disponible.
-                </div>
-              ) : (
-                <label className="flex cursor-pointer items-start gap-2.5 text-slate-200">
-                  <input
-                    type="checkbox"
-                    checked={simAcceptedTerms}
-                    onChange={(e) => setSimAcceptedTerms(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 accent-[#f97316]"
-                  />
-                  <span>Acepto las condiciones, fechas de pago y cálculo en Bs a tasa oficial BCV.</span>
-                </label>
-              )}
+              <label className="flex cursor-pointer items-start gap-2.5 text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={simAcceptedTerms}
+                  onChange={(e) => setSimAcceptedTerms(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[#f97316]"
+                />
+                <span>Acepto las condiciones, fechas de pago y cálculo en Bs a tasa oficial BCV. Tu solicitud quedará En revisión hasta aprobación.</span>
+              </label>
             </div>
           )}
 
@@ -1063,7 +1184,7 @@ export const ClientCreditHub: React.FC = () => {
               <Button
                 variant="primary"
                 loading={simSubmitting}
-                disabled={simMissingCents > 0 || !simAcceptedTerms}
+                disabled={!simAcceptedTerms}
                 onClick={handleSubmitCreditRequest}
               >
                 Enviar solicitud
