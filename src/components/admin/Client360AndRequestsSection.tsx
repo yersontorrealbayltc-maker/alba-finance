@@ -43,6 +43,7 @@ export const Client360AndRequestsSection: React.FC<Props> = ({ clients, contract
   const [search, setSearch] = useState('');
   const [selectedClientUid, setSelectedClientUid] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -105,16 +106,22 @@ export const Client360AndRequestsSection: React.FC<Props> = ({ clients, contract
 
   const handleRejectRequest = async (req: CreditRequestItem) => {
     if (!firebaseUser) return;
+    const reason = (rejectReasons[req.id] || '').trim();
+    if (reason.length < 5) {
+      setErr('Indica un motivo de rechazo de al menos 5 caracteres.');
+      return;
+    }
     setBusyId(req.id);
     setErr(null);
     try {
       await updateDoc(doc(db, 'credit_requests', req.id), {
         status: 'rechazada',
-        rejectionReason: 'No cumple criterios de elegibilidad vigentes.',
+        rejectionReason: reason,
         reviewedBy: firebaseUser.uid,
         reviewedAt: new Date().toISOString(),
       });
-      setMsg(`Solicitud de ${req.customerName} rechazada.`);
+      setRejectReasons((prev) => ({ ...prev, [req.id]: '' }));
+      setMsg(`Solicitud de ${req.customerName} rechazada con motivo registrado.`);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'No se pudo rechazar.');
     } finally {
@@ -166,7 +173,7 @@ export const Client360AndRequestsSection: React.FC<Props> = ({ clients, contract
                 key={req.id}
                 className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/90 p-4 text-xs"
               >
-                <div>
+                <div className="min-w-[220px] flex-1">
                   <p className="font-bold text-white">
                     {req.customerName} · {req.serviceModality.toUpperCase()} ({req.installmentCount} cuotas)
                   </p>
@@ -175,7 +182,14 @@ export const Client360AndRequestsSection: React.FC<Props> = ({ clients, contract
                     {req.dueDates.map((d) => formatShortDate(d)).join(', ')}
                   </p>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={rejectReasons[req.id] || ''}
+                    onChange={(e) => setRejectReasons((prev) => ({ ...prev, [req.id]: e.target.value }))}
+                    placeholder="Motivo si rechazas..."
+                    className="w-44 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                  />
                   <button
                     type="button"
                     disabled={busyId === req.id}

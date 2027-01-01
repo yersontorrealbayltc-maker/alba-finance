@@ -218,6 +218,7 @@ service cloud.firestore {
         && request.resource.data.currentDebt < resource.data.currentDebt
         && isConsistentAvailableCredit(request.resource.data)
         && areImmutableFieldsUnchanged(['customerId', 'customerName', 'customerEmail', 'customerPhone'])
+        && 'lastPaymentId' in request.resource.data
         && request.resource.data.lastPaymentId is string
         && request.resource.data.lastPaymentId.size() > 0
         && !exists(/databases/$(database)/documents/fiado_payments/$(request.resource.data.lastPaymentId))
@@ -503,7 +504,7 @@ service cloud.firestore {
         && isValidFiadoTransaction(request.resource.data)
         && request.resource.data.authorizedBy == request.auth.uid
         && hasVerifiedEmail(request.resource.data.authorizedByEmail)
-        && (isOwner() || request.resource.data.type != 'condonacion');
+        && (isOwner() || request.resource.data.type in ['sesion', 'semana', 'mensualidad']);
       allow update, delete: if false;
     }
 
@@ -529,6 +530,7 @@ service cloud.firestore {
       allow update: if isOwner()
         && isValidExtensionRequest(request.resource.data)
         && areImmutableFieldsUnchanged(['customerId', 'customerName', 'requestedDays', 'reason', 'currentDueDate', 'createdAt'])
+        && 'reviewedBy' in request.resource.data
         && request.resource.data.reviewedBy == request.auth.uid
         && 'reviewedAt' in request.resource.data;
       allow delete: if false;
@@ -762,7 +764,11 @@ service cloud.firestore {
         && data.serviceModality in ['sesion', 'semana', 'mensualidad']
         && isNonEmptyString(data.servicePeriodKey, 64)
         && data.installmentCount is number && data.installmentCount >= 1 && data.installmentCount <= 3
-        && data.dueDates is list && data.dueDates.size() >= 1 && data.dueDates.size() <= 3
+        && data.dueDates is list
+        && data.dueDates.size() == data.installmentCount
+        && isNonEmptyString(data.dueDates[0], 32)
+        && (data.dueDates.size() < 2 || isNonEmptyString(data.dueDates[1], 32))
+        && (data.dueDates.size() < 3 || isNonEmptyString(data.dueDates[2], 32))
         && data.estimatedTotalUsdCents is number && data.estimatedTotalUsdCents > 0 && data.estimatedTotalUsdCents <= 100000
         && data.status in ['pendiente', 'aprobada', 'rechazada']
         && (!('rejectionReason' in data) || isNullableString(data.rejectionReason, 300))
@@ -792,7 +798,20 @@ service cloud.firestore {
         && data.expectedUsd is number && data.expectedUsd >= 0 && data.expectedUsd <= 100000
         && data.receivedUsd is number && data.receivedUsd >= 0 && data.receivedUsd <= 100000
         && data.differenceUsd is number && data.differenceUsd >= -100000 && data.differenceUsd <= 100000
+        && approxEqual(data.receivedUsd, data.cashUsd + data.transferUsd + data.pagoMovilUsd + data.otherUsd)
+        && approxEqual(data.differenceUsd, data.receivedUsd - data.expectedUsd)
         && data.notes is string && data.notes.size() <= 300
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['recipientUid', 'category', 'title', 'body', 'read', 'createdAt'])
+        && data.keys().hasOnly(['recipientUid', 'category', 'title', 'body', 'read', 'createdAt'])
+        && isNonEmptyString(data.recipientUid, 128)
+        && isNonEmptyString(data.category, 64)
+        && isNonEmptyString(data.title, 160)
+        && isNonEmptyString(data.body, 500)
+        && data.read is bool
         && isNonEmptyString(data.createdAt, 64);
     }
 
@@ -803,14 +822,19 @@ service cloud.firestore {
         && isValidCreditRequest(request.resource.data)
         && request.resource.data.customerId == request.auth.uid
         && request.resource.data.status == 'pendiente'
+        && !('rejectionReason' in request.resource.data)
         && !('reviewedBy' in request.resource.data)
         && !('reviewedAt' in request.resource.data);
       allow update: if isAuthorizedStaff()
         && isValidCreditRequest(request.resource.data)
+        && resource.data.status == 'pendiente'
+        && request.resource.data.status in ['aprobada', 'rechazada']
         && areImmutableFieldsUnchanged([
           'customerId', 'customerName', 'serviceModality', 'servicePeriodKey',
           'installmentCount', 'dueDates', 'estimatedTotalUsdCents', 'createdAt'
         ])
+        && 'reviewedBy' in request.resource.data
+        && 'reviewedAt' in request.resource.data
         && request.resource.data.reviewedBy == request.auth.uid
         && isNonEmptyString(request.resource.data.reviewedAt, 64);
       allow delete: if false;
@@ -824,6 +848,19 @@ service cloud.firestore {
         && request.resource.data.actorUid == request.auth.uid
         && hasVerifiedEmail(request.resource.data.actorEmail);
       allow update, delete: if false;
+    }
+
+    match /notifications/{notifId} {
+      allow get: if isOwner() || (isAuthenticated() && resource != null && resource.data.recipientUid == request.auth.uid);
+      allow list: if isOwner() || (isAuthenticated() && resource.data.recipientUid == request.auth.uid);
+      allow create: if isAuthorizedStaff()
+        && isValidNotification(request.resource.data)
+        && request.resource.data.read == false;
+      allow update: if isAuthenticated()
+        && resource.data.recipientUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read == true;
+      allow delete: if false;
     }
   }
 }

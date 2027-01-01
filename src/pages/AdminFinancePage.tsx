@@ -97,6 +97,23 @@ export const AdminFinancePage: React.FC = () => {
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [creditInstallments, setCreditInstallments] = useState<CreditInstallment[]>([]);
+  const [shiftClosings, setShiftClosings] = useState<
+    {
+      id: string;
+      actorEmail: string;
+      date: string;
+      cashUsd: number;
+      transferUsd: number;
+      pagoMovilUsd: number;
+      otherUsd: number;
+      expectedUsd: number;
+      receivedUsd: number;
+      differenceUsd: number;
+      notes?: string;
+      createdAt: string;
+    }[]
+  >([]);
+  const [periodFilter, setPeriodFilter] = useState<'hoy' | 'semana' | 'mes' | 'anio' | 'todo'>('mes');
 
   const [creditConfig, setCreditConfig] = useState<GymCreditConfig>(DEFAULT_CREDIT_CONFIG);
   const [distConfig, setDistConfig] = useState<FinanceDistributionConfig>(DEFAULT_DISTRIBUTION_CONFIG);
@@ -238,6 +255,33 @@ export const AdminFinancePage: React.FC = () => {
 
     unsubs.push(
       onSnapshot(
+        collection(db, 'shift_closings'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as {
+              actorEmail: string;
+              date: string;
+              cashUsd: number;
+              transferUsd: number;
+              pagoMovilUsd: number;
+              otherUsd: number;
+              expectedUsd: number;
+              receivedUsd: number;
+              differenceUsd: number;
+              notes?: string;
+              createdAt: string;
+            }),
+          }));
+          list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          setShiftClosings(list);
+        },
+        () => {}
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
         doc(db, 'gym_credit_config', 'default'),
         (snap) => {
           if (snap.exists()) setCreditConfig({ ...DEFAULT_CREDIT_CONFIG, ...(snap.data() as GymCreditConfig) });
@@ -261,9 +305,24 @@ export const AdminFinancePage: React.FC = () => {
     return () => unsubs.forEach((u) => u());
   }, [firebaseUser, effectiveRole]);
 
-  const currentMonthPrefix = todayIsoDate().slice(0, 7);
+  const todayStr = todayIsoDate();
+  const currentMonthPrefix = todayStr.slice(0, 7);
+  const currentYearPrefix = todayStr.slice(0, 4);
 
   const metrics = useMemo(() => {
+    const weekStartDate = new Date();
+    weekStartDate.setDate(weekStartDate.getDate() - 7);
+    const weekStartStr = weekStartDate.toISOString().slice(0, 10);
+
+    const matchesPeriod = (dateStr: string) => {
+      if (periodFilter === 'todo') return true;
+      if (periodFilter === 'hoy') return dateStr === todayStr;
+      if (periodFilter === 'semana') return dateStr >= weekStartStr;
+      if (periodFilter === 'mes') return dateStr.startsWith(currentMonthPrefix);
+      if (periodFilter === 'anio') return dateStr.startsWith(currentYearPrefix);
+      return true;
+    };
+
     const totalCollectedIncome = ledger
       .filter((e) => e.kind === 'ingreso' && e.status === 'pagado')
       .reduce((s, e) => s + Number(e.amount || 0), 0);
@@ -274,6 +333,13 @@ export const AdminFinancePage: React.FC = () => {
       .filter((e) => e.kind === 'gasto' && e.status === 'pendiente')
       .reduce((s, e) => s + Number(e.amount || 0), 0);
 
+    const periodIncome = ledger
+      .filter((e) => e.kind === 'ingreso' && e.status === 'pagado' && matchesPeriod(e.date))
+      .reduce((s, e) => s + Number(e.amount || 0), 0);
+    const periodExpenses = ledger
+      .filter((e) => e.kind === 'gasto' && e.status === 'pagado' && matchesPeriod(e.date))
+      .reduce((s, e) => s + Number(e.amount || 0), 0);
+
     const monthIncome = ledger
       .filter((e) => e.kind === 'ingreso' && e.status === 'pagado' && e.date.startsWith(currentMonthPrefix))
       .reduce((s, e) => s + Number(e.amount || 0), 0);
@@ -282,7 +348,7 @@ export const AdminFinancePage: React.FC = () => {
       .reduce((s, e) => s + Number(e.amount || 0), 0);
 
     const realAvailableCash = roundMoney(totalCollectedIncome - totalPaidExpenses);
-    const operatingProfit = roundMoney(monthIncome - monthExpenses);
+    const operatingProfit = roundMoney(periodIncome - periodExpenses);
 
     const totalReceivable = roundMoney(
       accounts.reduce((s, a) => s + Number(a.currentDebt || 0), 0)
@@ -309,6 +375,8 @@ export const AdminFinancePage: React.FC = () => {
       totalCollectedIncome: roundMoney(totalCollectedIncome),
       totalPaidExpenses: roundMoney(totalPaidExpenses),
       pendingExpenses: roundMoney(pendingExpenses),
+      periodIncome: roundMoney(periodIncome),
+      periodExpenses: roundMoney(periodExpenses),
       monthIncome: roundMoney(monthIncome),
       monthExpenses: roundMoney(monthExpenses),
       realAvailableCash,
@@ -320,7 +388,7 @@ export const AdminFinancePage: React.FC = () => {
       globalCap,
       globalUsagePct,
     };
-  }, [ledger, accounts, payments, creditConfig, currentMonthPrefix]);
+  }, [ledger, accounts, payments, creditConfig, currentMonthPrefix, currentYearPrefix, todayStr, periodFilter]);
 
   const unlinkedStaffPayments = useMemo(() => {
     const linked = new Set(ledger.map((l) => l.linkedPaymentId).filter(Boolean));
@@ -692,6 +760,34 @@ export const AdminFinancePage: React.FC = () => {
       {/* TAB 1: RESUMEN */}
       {activeTab === 'resumen' && (
         <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-slate-400">Período de análisis financiero</p>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: 'hoy', label: 'Hoy' },
+                  { id: 'semana', label: '7 días' },
+                  { id: 'mes', label: 'Mes' },
+                  { id: 'anio', label: 'Año' },
+                  { id: 'todo', label: 'Todo' },
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setPeriodFilter(p.id)}
+                  className={`rounded-xl px-3 py-1 text-xs font-bold transition ${
+                    periodFilter === p.id
+                      ? 'bg-orange-500 text-slate-950'
+                      : 'border border-slate-800 bg-slate-900/70 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
             <div className="rounded-3xl border border-emerald-500/30 bg-gradient-to-br from-emerald-500/15 to-slate-900 p-5">
               <p className="text-xs font-semibold text-emerald-300">Dinero real disponible</p>
@@ -701,16 +797,16 @@ export const AdminFinancePage: React.FC = () => {
               <p className="mt-1 text-[11px] text-emerald-200/70">Solo caja efectivamente cobrada</p>
             </div>
             <div className="rounded-3xl border border-slate-800 bg-slate-900/70 p-5">
-              <p className="text-xs text-slate-400">Ingresos del mes</p>
+              <p className="text-xs text-slate-400">Ingresos ({periodFilter.toUpperCase()})</p>
               <p className="mt-2 text-2xl font-extrabold text-white tabular-nums">
-                {formatMoney(metrics.monthIncome)}
+                {formatMoney(metrics.periodIncome)}
               </p>
-              <p className="mt-1 text-[11px] text-emerald-400">Cobrado en {currentMonthPrefix}</p>
+              <p className="mt-1 text-[11px] text-emerald-400">Cobrado en período</p>
             </div>
             <div className="rounded-3xl border border-slate-800 bg-slate-900/70 p-5">
-              <p className="text-xs text-slate-400">Gastos del mes</p>
+              <p className="text-xs text-slate-400">Gastos ({periodFilter.toUpperCase()})</p>
               <p className="mt-2 text-2xl font-extrabold text-rose-300 tabular-nums">
-                {formatMoney(metrics.monthExpenses)}
+                {formatMoney(metrics.periodExpenses)}
               </p>
               <p className="mt-1 text-[11px] text-slate-500">
                 Pendientes: {formatMoney(metrics.pendingExpenses)}
@@ -734,7 +830,7 @@ export const AdminFinancePage: React.FC = () => {
               >
                 {formatMoney(metrics.operatingProfit)}
               </p>
-              <p className="mt-1 text-[11px] text-slate-500">Ingresos - Gastos del mes</p>
+              <p className="mt-1 text-[11px] text-slate-500">Ingresos - Gastos ({periodFilter})</p>
             </div>
           </div>
 
@@ -1137,6 +1233,48 @@ export const AdminFinancePage: React.FC = () => {
                 </tbody>
               </table>
             </div>
+          </section>
+
+          {/* Shift Closings Reconciliation Table */}
+          <section className="rounded-3xl border border-slate-800 bg-slate-900/60 p-5">
+            <h2 className="mb-3 text-sm font-bold text-white">Cierres de turno registrados por el equipo ({shiftClosings.length})</h2>
+            {shiftClosings.length === 0 ? (
+              <p className="text-xs text-slate-400">Sin cierres de turno registrados todavía.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs tabular-nums">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-slate-400">
+                      <th className="pb-2 pr-3">Fecha</th>
+                      <th className="pb-2 pr-3">Encargado</th>
+                      <th className="pb-2 pr-3">Efectivo</th>
+                      <th className="pb-2 pr-3">Transf. / PM</th>
+                      <th className="pb-2 pr-3">Recibido</th>
+                      <th className="pb-2 pr-3">Esperado</th>
+                      <th className="pb-2 pr-3">Diferencia</th>
+                      <th className="pb-2">Notas</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {shiftClosings.slice(0, 15).map((sc) => (
+                      <tr key={sc.id}>
+                        <td className="py-2.5 pr-3 font-semibold text-white">{formatShortDate(sc.date)}</td>
+                        <td className="py-2.5 pr-3 text-slate-300">{sc.actorEmail}</td>
+                        <td className="py-2.5 pr-3 text-slate-300">{formatMoney(sc.cashUsd)}</td>
+                        <td className="py-2.5 pr-3 text-slate-300">{formatMoney(roundMoney(sc.transferUsd + sc.pagoMovilUsd))}</td>
+                        <td className="py-2.5 pr-3 font-bold text-emerald-300">{formatMoney(sc.receivedUsd)}</td>
+                        <td className="py-2.5 pr-3 text-slate-300">{formatMoney(sc.expectedUsd)}</td>
+                        <td className={`py-2.5 pr-3 font-bold ${sc.differenceUsd === 0 ? 'text-emerald-400' : 'text-amber-300'}`}>
+                          {sc.differenceUsd >= 0 ? '+' : ''}
+                          {formatMoney(sc.differenceUsd)}
+                        </td>
+                        <td className="py-2.5 text-[11px] text-slate-400">{sc.notes || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
         </div>
       )}

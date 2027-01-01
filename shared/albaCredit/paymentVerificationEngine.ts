@@ -308,6 +308,9 @@ export function summarizeDoubleLedger(entries: DoubleLedgerEntry[]): {
     if (e.debitAccount === 'EFECTIVO_RECIBIDO_CONFIRMADO') {
       confirmedCashUsdCents += e.amountUsdCents;
     }
+    if (e.creditAccount === 'EFECTIVO_RECIBIDO_CONFIRMADO') {
+      confirmedCashUsdCents -= e.amountUsdCents;
+    }
     if (e.debitAccount === 'PAGO_REPORTADO_PENDIENTE') {
       pendingReportedUsdCents += e.amountUsdCents;
     }

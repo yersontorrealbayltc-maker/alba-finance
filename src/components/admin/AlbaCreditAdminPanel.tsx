@@ -72,9 +72,12 @@ export const AlbaCreditAdminPanel: React.FC = () => {
   const [ipcIndex, setIpcIndex] = useState('');
   const [ipcSource, setIpcSource] = useState('BCV · Índice Nacional de Precios al Consumidor (INPC)');
 
+  const [reportStatusFilter, setReportStatusFilter] = useState<'PENDING' | 'CONFIRMED' | 'PARTIAL' | 'REJECTED'>('PENDING');
   const [inspectReceipt, setInspectReceipt] = useState<PaymentReport | null>(null);
   const [partialConfirmUsd, setPartialConfirmUsd] = useState('');
   const [rejectReason, setRejectReason] = useState('');
+  const [reverseTarget, setReverseTarget] = useState<PaymentReport | null>(null);
+  const [reverseReason, setReverseReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -277,6 +280,26 @@ export const AlbaCreditAdminPanel: React.FC = () => {
     }
   };
 
+  const handleReverseReport = async (rep: PaymentReport) => {
+    if (reverseReason.trim().length < 5) {
+      setErr('Indica un motivo de reverso de al menos 5 caracteres.');
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      await albaCreditApi.reversePaymentReport(rep.id, reverseReason.trim());
+      setReverseTarget(null);
+      setReverseReason('');
+      setMsg(`Pago ${rep.referenceNumber} reversado con asiento compensatorio en ledger y saldos restaurados.`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'No se pudo reversar el pago.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveRules = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!firebaseUser) return;
@@ -367,42 +390,93 @@ export const AlbaCreditAdminPanel: React.FC = () => {
       {/* Solicitudes pendientes + Ficha 360° de clientes */}
       <Client360AndRequestsSection clients={clients} contracts={contracts} reports={reports} />
 
-      {/* Bank Payment Verification Queue */}
+      {/* Bank Payment Verification Queue & Status Tabs */}
       <section className="rounded-3xl border border-slate-800 bg-slate-900/60 p-5">
-        <h2 className="mb-3 flex items-center gap-2 text-sm font-bold text-white">
-          <ShieldCheck className="h-4 w-4 text-orange-400" />
-          Verificación bancaria manual ({pendingReports.length} pendientes)
-        </h2>
-        {pendingReports.length === 0 ? (
-          <p className="text-xs text-slate-400">No hay transferencias pendientes por verificar.</p>
-        ) : (
-          <div className="space-y-2.5">
-            {pendingReports.map((r) => (
-              <div
-                key={r.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950/70 p-4 text-xs"
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-sm font-bold text-white">
+            <ShieldCheck className="h-4 w-4 text-orange-400" />
+            Verificación y control de pagos bancarios
+          </h2>
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                { id: 'PENDING', label: `Pendientes (${pendingReports.length})` },
+                { id: 'CONFIRMED', label: `Confirmados (${reports.filter((r) => r.status === 'CONFIRMED').length})` },
+                { id: 'PARTIAL', label: `Parciales (${reports.filter((r) => r.status === 'PARTIAL').length})` },
+                { id: 'REJECTED', label: `Rechazados (${reports.filter((r) => r.status === 'REJECTED').length})` },
+              ] as const
+            ).map((st) => (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => setReportStatusFilter(st.id)}
+                className={`rounded-xl px-3 py-1 text-[11px] font-bold transition ${
+                  reportStatusFilter === st.id
+                    ? 'bg-orange-500 text-slate-950'
+                    : 'border border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+                }`}
               >
-                <div>
-                  <p className="font-bold text-white">
-                    {r.customerName} · Ref. {r.referenceNumber} ({r.originBank})
-                  </p>
-                  <p className="mt-0.5 text-slate-400">
-                    Reportado: <strong className="text-orange-300">{formatVesCents(r.reportedAmountVesCents)}</strong> · Esperado:{' '}
-                    {formatVesCents(r.expectedAmountVesCents)} ({formatUsdCents(r.expectedAmountUsdCents)} @ BCV {r.appliedBcvRate})
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setInspectReceipt(r)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-orange-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-orange-400"
-                >
-                  <Eye className="h-3.5 w-3.5" />
-                  <span>Verificar comprobante</span>
-                </button>
-              </div>
+                {st.label}
+              </button>
             ))}
           </div>
-        )}
+        </div>
+        {(() => {
+          const filtered =
+            reportStatusFilter === 'PENDING'
+              ? pendingReports
+              : reports.filter((r) => r.status === reportStatusFilter);
+          if (filtered.length === 0) {
+            return <p className="text-xs text-slate-400">No hay pagos en esta categoría.</p>;
+          }
+          return (
+            <div className="space-y-2.5">
+              {filtered.slice(0, 20).map((r) => (
+                <div
+                  key={r.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950/70 p-4 text-xs"
+                >
+                  <div>
+                    <p className="font-bold text-white">
+                      {r.customerName} · Ref. {r.referenceNumber} ({r.originBank})
+                    </p>
+                    <p className="mt-0.5 text-slate-400">
+                      Reportado: <strong className="text-orange-300">{formatVesCents(r.reportedAmountVesCents)}</strong> · Esperado:{' '}
+                      {formatVesCents(r.expectedAmountVesCents)} ({formatUsdCents(r.expectedAmountUsdCents)} @ BCV {r.appliedBcvRate})
+                    </p>
+                    {r.rejectionReason && (
+                      <p className="mt-0.5 text-[11px] text-rose-300">Motivo: {r.rejectionReason}</p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {(r.status === 'PENDING' || r.status === 'IN_REVIEW') && (
+                      <button
+                        type="button"
+                        onClick={() => setInspectReceipt(r)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-orange-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-orange-400"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        <span>Verificar comprobante</span>
+                      </button>
+                    )}
+                    {(r.status === 'CONFIRMED' || r.status === 'PARTIAL') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReverseTarget(r);
+                          setReverseReason('');
+                        }}
+                        className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-bold text-rose-300 hover:bg-rose-500/20"
+                      >
+                        Reversar (asiento compensatorio)
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          );
+        })()}
       </section>
 
       {/* BCV Engine + Inflation Monitor */}
@@ -573,12 +647,51 @@ export const AlbaCreditAdminPanel: React.FC = () => {
           </div>
           <div className="grid grid-cols-2 gap-2 text-xs">
             {(['bronce', 'plata', 'oro', 'platino'] as const).map((tier) => (
-              <div key={tier} className="rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
+              <div key={tier} className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
                 <p className="font-bold uppercase text-orange-300">{tier}</p>
-                <p className="text-[11px] text-slate-400">
-                  Cupo: {formatUsdCents(rules.tiers[tier].creditLimitCents)} · Cargo sim:{' '}
-                  {(rules.tiers[tier].financingFeeBps / 100).toFixed(0)}%
-                </p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <label className="block">
+                    <span className="text-[10px] text-slate-400">Cupo (USD)</span>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      value={Math.round(rules.tiers[tier].creditLimitCents / 100)}
+                      onChange={(e) => {
+                        const usd = Math.max(0, Number(e.target.value) || 0);
+                        setRules({
+                          ...rules,
+                          tiers: {
+                            ...rules.tiers,
+                            [tier]: { ...rules.tiers[tier], creditLimitCents: Math.round(usd * 100) },
+                          },
+                        });
+                      }}
+                      className="mt-0.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white tabular-nums"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[10px] text-slate-400">Cargo sim (%)</span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      max="100"
+                      value={Number((rules.tiers[tier].financingFeeBps / 100).toFixed(2))}
+                      onChange={(e) => {
+                        const pct = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                        setRules({
+                          ...rules,
+                          tiers: {
+                            ...rules.tiers,
+                            [tier]: { ...rules.tiers[tier], financingFeeBps: Math.round(pct * 100) },
+                          },
+                        });
+                      }}
+                      className="mt-0.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white tabular-nums"
+                    />
+                  </label>
+                </div>
               </div>
             ))}
           </div>
@@ -755,6 +868,52 @@ export const AlbaCreditAdminPanel: React.FC = () => {
                 className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
               >
                 {partialConfirmUsd ? 'Confirmar abono parcial' : 'Confirmar abono real'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Owner-only Payment Reversal Modal (Compensating Ledger Entry) */}
+      {reverseTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md space-y-4 rounded-3xl border border-rose-500/40 bg-slate-900 p-6 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-white">Reversar pago confirmado</h3>
+              <button type="button" onClick={() => setReverseTarget(null)} className="text-slate-400 hover:text-white">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-300">
+              Esta operación <strong>no elimina</strong> ningún registro. Creará un asiento compensatorio en el ledger doble, restaurará el saldo de la cuota y del cupo, y dejará rastro en auditoría.
+            </p>
+            <div className="rounded-2xl border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-300">
+              <p><strong>Cliente:</strong> {reverseTarget.customerName}</p>
+              <p><strong>Ref:</strong> {reverseTarget.referenceNumber} ({reverseTarget.originBank})</p>
+              <p><strong>Monto confirmado:</strong> {formatUsdCents(reverseTarget.confirmedUsdCents ?? reverseTarget.expectedAmountUsdCents)}</p>
+            </div>
+            <input
+              type="text"
+              value={reverseReason}
+              onChange={(e) => setReverseReason(e.target.value)}
+              placeholder="Motivo obligatorio del reverso (mín. 5 caracteres)..."
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReverseTarget(null)}
+                className="rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-bold text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={busy || reverseReason.trim().length < 5}
+                onClick={() => handleReverseReport(reverseTarget)}
+                className="rounded-xl bg-rose-500 px-4 py-2 text-xs font-bold text-white hover:bg-rose-400 disabled:opacity-40"
+              >
+                {busy ? 'Reversando...' : 'Confirmar reverso'}
               </button>
             </div>
           </div>

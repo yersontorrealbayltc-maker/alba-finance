@@ -91,4 +91,11 @@ export const albaCreditApi = {
       body: JSON.stringify({ reason }),
     });
   },
+
+  reversePaymentReport(reportId: string, reason: string) {
+    return apiRequest(`/payments/${encodeURIComponent(reportId)}/reverse`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  },
 };

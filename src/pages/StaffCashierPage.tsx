@@ -39,6 +39,7 @@ import {
   getModalityLabel,
 } from '../utils/financeEngine';
 import { ShiftClosingPanel } from '../components/staff/ShiftClosingPanel';
+import { StaffBankVerificationPanel } from '../components/staff/StaffBankVerificationPanel';
 
 export const StaffCashierPage: React.FC = () => {
   const { firebaseUser, loading, effectiveRole } = useAuth();
@@ -652,6 +653,9 @@ export const StaffCashierPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Verificaciones bancarias */}
+      <StaffBankVerificationPanel />
 
       {/* Cierre de turno operativo */}
       <ShiftClosingPanel />

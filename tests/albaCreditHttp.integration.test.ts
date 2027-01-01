@@ -77,6 +77,8 @@ function createInMemoryFirestore() {
     };
   }
 
+  let txQueue: Promise<unknown> = Promise.resolve();
+
   const adminDb = {
     collection(name: string) {
       return {
@@ -101,14 +103,18 @@ function createInMemoryFirestore() {
       };
     },
     async runTransaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
-      const tx = {
-        get: (target: { get: () => Promise<unknown> }) => target.get(),
-        set: (ref: { set: (d: Record<string, unknown>) => Promise<void> }, data: Record<string, unknown>) =>
-          ref.set(data),
-        update: (ref: { update: (d: Record<string, unknown>) => Promise<void> }, patch: Record<string, unknown>) =>
-          ref.update(patch),
-      };
-      return fn(tx);
+      const run = txQueue.then(async () => {
+        const tx = {
+          get: (target: { get: () => Promise<unknown> }) => target.get(),
+          set: (ref: { set: (d: Record<string, unknown>) => Promise<void> }, data: Record<string, unknown>) =>
+            ref.set(data),
+          update: (ref: { update: (d: Record<string, unknown>) => Promise<void> }, patch: Record<string, unknown>) =>
+            ref.update(patch),
+        };
+        return fn(tx);
+      });
+      txQueue = run.catch(() => {});
+      return run;
     },
     _store: store,
   };
@@ -357,5 +363,105 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     expect(pendingNet).toBe(0);
     expect(cash).toBe(690);
     expect(arNet).toBe(1380);
+
+    // 10. Client CANNOT reverse a payment (403)
+    const clientReverse = await fetch(`${baseUrl}/payments/${report.id}/reverse`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Intento no autorizado' }),
+    });
+    expect(clientReverse.status).toBe(403);
+
+    // 11. Owner reverses confirmed payment -> compensating ledger restores AR = 2070, cash = 0, notifications written
+    const ownerReverse = await fetch(`${baseUrl}/payments/${report.id}/reverse`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Transferencia reversada por el banco emisor' }),
+    });
+    expect(ownerReverse.status).toBe(200);
+
+    // Reversing again must fail with 400
+    const secondReverse = await fetch(`${baseUrl}/payments/${report.id}/reverse`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Intento duplicado de reverso' }),
+    });
+    expect(secondReverse.status).toBe(400);
+
+    const ledgerAfterReverse = Array.from(adminDb._store.get('finance_double_ledger')?.values() || []);
+    let cashAfter = 0;
+    let arAfter = 0;
+    for (const e of ledgerAfterReverse) {
+      const amt = Number(e.amountUsdCents);
+      if (e.debitAccount === 'EFECTIVO_RECIBIDO_CONFIRMADO') cashAfter += amt;
+      if (e.creditAccount === 'EFECTIVO_RECIBIDO_CONFIRMADO') cashAfter -= amt;
+      if (e.debitAccount === 'CUENTA_POR_COBRAR') arAfter += amt;
+      if (e.creditAccount === 'CUENTA_POR_COBRAR') arAfter -= amt;
+    }
+    expect(cashAfter).toBe(0);
+    expect(arAfter).toBe(2070);
+
+    const notifs = Array.from(adminDb._store.get('notifications')?.values() || []);
+    expect(notifs.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('concurrencia Promise.all: dos reportes con misma referencia y dos confirmaciones simultáneas solo permiten 1 éxito', async () => {
+    const instList = Array.from(adminDb._store.get('credit_installments')?.values() || []);
+    const targetInst = instList.find((i) => Number(i.remainingUsdCents) > 0);
+    expect(targetInst).toBeTruthy();
+
+    // Two concurrent reports with identical referenceNumber
+    const [rA, rB] = await Promise.all([
+      fetch(`${baseUrl}/payments/report`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          installmentId: targetInst!.id,
+          bankAccountId: 'bank-1',
+          originBank: 'Mercantil',
+          referenceNumber: 'CONC-REF-999',
+          reportedAmountVesCents: 36225,
+          paymentDate: '2026-12-31',
+          receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+          idempotencyKey: 'conc-idem-A',
+        }),
+      }),
+      fetch(`${baseUrl}/payments/report`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          installmentId: targetInst!.id,
+          bankAccountId: 'bank-1',
+          originBank: 'Mercantil',
+          referenceNumber: 'CONC-REF-999',
+          reportedAmountVesCents: 36225,
+          paymentDate: '2026-12-31',
+          receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+          idempotencyKey: 'conc-idem-B',
+        }),
+      }),
+    ]);
+
+    const statuses = [rA.status, rB.status].sort();
+    expect(statuses).toEqual([201, 400]);
+
+    const winner = rA.status === 201 ? await rA.json() : await rB.json();
+
+    // Two concurrent confirmations on the same winning report
+    const [cA, cB] = await Promise.all([
+      fetch(`${baseUrl}/payments/${winner.id}/confirm`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+      fetch(`${baseUrl}/payments/${winner.id}/confirm`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+    ]);
+
+    const confirmStatuses = [cA.status, cB.status].sort();
+    expect(confirmStatuses).toEqual([200, 400]);
   });
 });

@@ -891,6 +891,15 @@ export function createAlbaCreditRouter(options = {}) {
           createdAt: now,
         });
 
+        tx.set(adminDb.collection('notifications').doc(), {
+          recipientUid: report.customerId,
+          title: isPartial ? 'Abono parcial confirmado' : 'Pago bancario confirmado',
+          body: `Se confirmó tu pago ref. ${report.referenceNumber} por $${(usdToApply / 100).toFixed(2)} USD. Nivel actual: ${nextTier.toUpperCase()}.`,
+          category: 'pago_confirmado',
+          read: false,
+          createdAt: now,
+        });
+
         return { status: nextStatus, confirmedUsdCents: usdToApply, tierId: nextTier };
       });
 
@@ -900,7 +909,7 @@ export function createAlbaCreditRouter(options = {}) {
     }
   });
 
-  // 6. Admin/Staff payment rejection (releases reference lock & reverses order ledger)
+  // 6. Admin/Staff payment rejection (releases reference lock, reverses order ledger, notifies client)
   router.post('/payments/:reportId/reject', async (req, res) => {
     if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
       res.status(403).json({ error: 'Permiso denegado.' });
@@ -922,7 +931,7 @@ export function createAlbaCreditRouter(options = {}) {
         if (!snap.exists) throw new Error('Reporte no encontrado.');
         const rep = snap.data();
         if (rep.status === 'CONFIRMED' || rep.status === 'PARTIAL') {
-          throw new Error('No se puede rechazar un pago ya confirmado.');
+          throw new Error('No se puede rechazar un pago ya confirmado; use un reverso autorizado.');
         }
 
         const lockRef = adminDb.collection('payment_reference_locks').doc(
@@ -960,11 +969,143 @@ export function createAlbaCreditRouter(options = {}) {
           actorUid: req.albaAuth.uid,
           createdAt: now,
         });
+        tx.set(adminDb.collection('notifications').doc(), {
+          recipientUid: rep.customerId,
+          title: 'Reporte de pago rechazado',
+          body: `Tu reporte ref. ${rep.referenceNumber} fue rechazado. Motivo: ${String(reason).trim()}`,
+          category: 'pago_rechazado',
+          read: false,
+          createdAt: now,
+        });
       });
 
       res.json({ status: 'REJECTED' });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Error rechazando reporte.' });
+    }
+  });
+
+  // 7. Owner-only authorized payment reversal (compensating double-entry ledger, NEVER deletes history)
+  router.post('/payments/:reportId/reverse', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el propietario (owner) puede autorizar reversos contables.' });
+      return;
+    }
+    const { reason } = req.body || {};
+    if (!reason || String(reason).trim().length < 6) {
+      res.status(400).json({ error: 'El reverso contable exige un motivo detallado (mínimo 6 caracteres).' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { reportId } = req.params;
+      const now = new Date().toISOString();
+
+      const out = await adminDb.runTransaction(async (tx) => {
+        const reportRef = adminDb.collection('payment_reports').doc(reportId);
+        const reportSnap = await tx.get(reportRef);
+        if (!reportSnap.exists) throw new Error('Reporte no encontrado.');
+        const rep = reportSnap.data();
+        if (rep.status !== 'CONFIRMED' && rep.status !== 'PARTIAL') {
+          throw new Error('Solo se pueden reversar pagos previamente confirmados.');
+        }
+        if (rep.reversedAt) {
+          throw new Error('Este pago ya fue reversado anteriormente.');
+        }
+
+        const amountToReverse = Number(rep.confirmedUsdCents || rep.expectedAmountUsdCents);
+        const instRef = adminDb.collection('credit_installments').doc(rep.installmentId);
+        const contractRef = adminDb.collection('credit_contracts').doc(rep.contractId);
+        const profileRef = adminDb.collection('credit_profiles').doc(rep.customerId);
+        const exposureRef = adminDb.collection('gym_exposure').doc('summary');
+
+        const [instSnap, contractSnap, profileSnap, exposureSnap] = await Promise.all([
+          tx.get(instRef),
+          tx.get(contractRef),
+          tx.get(profileRef),
+          tx.get(exposureRef),
+        ]);
+
+        const inst = instSnap.data();
+        const contract = contractSnap.data();
+        const profile = profileSnap.data();
+        const curExposure = exposureSnap.exists ? Number(exposureSnap.data().totalUsedCreditCents || 0) : 0;
+
+        tx.update(reportRef, {
+          status: 'REJECTED',
+          rejectionReason: `REVERSADO: ${String(reason).trim()}`,
+          reversedAt: now,
+          reversedBy: req.albaAuth.uid,
+        });
+
+        tx.update(instRef, {
+          paidUsdCents: Math.max(0, inst.paidUsdCents - amountToReverse),
+          remainingUsdCents: inst.remainingUsdCents + amountToReverse,
+          status: 'pendiente',
+          paidAt: null,
+        });
+
+        tx.update(contractRef, {
+          paidUsdCents: Math.max(0, contract.paidUsdCents - amountToReverse),
+          remainingUsdCents: contract.remainingUsdCents + amountToReverse,
+          status: 'activo',
+        });
+
+        const nextUsed = profile.usedCreditCents + amountToReverse;
+        tx.update(profileRef, {
+          usedCreditCents: nextUsed,
+          availableCreditCents: Math.max(0, profile.creditLimitCents - nextUsed),
+          lastReviewedAt: now,
+        });
+
+        tx.set(exposureRef, {
+          totalUsedCreditCents: curExposure + amountToReverse,
+          updatedAt: now,
+        });
+
+        // Compensating double-entry reversal: Debits CUENTA_POR_COBRAR, Credits EFECTIVO_RECIBIDO_CONFIRMADO
+        tx.set(adminDb.collection('finance_double_ledger').doc(`LED_COMP_REV_${reportId}`), {
+          id: `LED_COMP_REV_${reportId}`,
+          eventId: `EVT_COMP_REV_${reportId}`,
+          eventType: 'AUTHORIZED_ADJUSTMENT',
+          customerId: rep.customerId,
+          contractId: rep.contractId,
+          installmentId: rep.installmentId,
+          paymentReportId: reportId,
+          debitAccount: 'CUENTA_POR_COBRAR',
+          creditAccount: 'EFECTIVO_RECIBIDO_CONFIRMADO',
+          amountUsdCents: amountToReverse,
+          amountVesCents: rep.reportedAmountVesCents,
+          bcvRateSnapshot: rep.appliedBcvRate,
+          description: `Asiento compensatorio / Reverso ref. ${rep.referenceNumber}: ${String(reason).trim()}`,
+          actorUid: req.albaAuth.uid,
+          createdAt: now,
+        });
+
+        tx.set(adminDb.collection('audit_logs').doc(), {
+          actorUid: req.albaAuth.uid,
+          actorEmail: req.albaAuth.email,
+          action: 'REVERSE_PAYMENT_REPORT',
+          targetId: reportId,
+          details: `Reverso $${(amountToReverse / 100).toFixed(2)} USD · Motivo: ${String(reason).trim()}`,
+          createdAt: now,
+        });
+
+        tx.set(adminDb.collection('notifications').doc(), {
+          recipientUid: rep.customerId,
+          title: 'Ajuste / Reverso en pago',
+          body: `Tu pago ref. ${rep.referenceNumber} fue reversado por administración. Motivo: ${String(reason).trim()}`,
+          category: 'ajuste_autorizado',
+          read: false,
+          createdAt: now,
+        });
+
+        return { reversed: true, amountUsdCents: amountToReverse };
+      });
+
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error ejecutando reverso.' });
     }
   });
 

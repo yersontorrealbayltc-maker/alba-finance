@@ -734,4 +734,59 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     });
     expect(futurePlan.totalFinancedCents).toBe(2250);
   });
+
+  it('25. Proyección mensual de flujo de caja y asistente financiero son estrictamente de solo lectura', async () => {
+    const { buildCashflowForecast, answerFinancialQuestion } = await import('../shared/albaCredit/financialAssistant');
+    const sampleInstallments = [
+      {
+        id: 'i1',
+        contractId: 'c1',
+        customerId: 'u1',
+        installmentNumber: 1,
+        totalInstallments: 2,
+        dueDate: '2027-01-15',
+        dueMonth: '2027-01',
+        amountUsdCents: 690,
+        paidUsdCents: 0,
+        remainingUsdCents: 690,
+        status: 'pendiente' as const,
+        updatedAt: '2027-01-01T00:00:00.000Z',
+      },
+      {
+        id: 'i2',
+        contractId: 'c1',
+        customerId: 'u1',
+        installmentNumber: 2,
+        totalInstallments: 2,
+        dueDate: '2027-02-20',
+        dueMonth: '2027-02',
+        amountUsdCents: 690,
+        paidUsdCents: 0,
+        remainingUsdCents: 690,
+        status: 'proxima' as const,
+        updatedAt: '2027-01-01T00:00:00.000Z',
+      },
+    ];
+    const forecast = buildCashflowForecast(sampleInstallments);
+    expect(forecast).toEqual([
+      { month: '2027-01', expectedInstallmentCents: 690, installmentCount: 1 },
+      { month: '2027-02', expectedInstallmentCents: 690, installmentCount: 1 },
+    ]);
+
+    const ans = answerFinancialQuestion({
+      question: '¿Cuánto hay por cobrar en cartera?',
+      todayIso: '2027-01-01',
+      realCashCents: 14500,
+      monthIncomeCents: 18000,
+      monthExpensesCents: 3500,
+      fiadoReceivableCents: 500,
+      creditReceivableCents: 1380,
+      recoveredThisMonthCents: 2500,
+      overdueClients: [],
+      installments: sampleInstallments,
+      topExpenseCategories: [{ category: 'Mantenimiento', cents: 2000 }],
+    });
+    expect(ans.answer).toContain('$18.80');
+    expect(ans.disclaimer).toContain('solo lectura');
+  });
 });

@@ -11,6 +11,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { NotificationBell } from './NotificationBell';
 
 export const Navbar: React.FC = () => {
   const { firebaseUser, profile, effectiveRole, logout, switchAccount } = useAuth();
@@ -125,6 +126,8 @@ export const Navbar: React.FC = () => {
                 </p>
               </div>
             </div>
+
+            <NotificationBell />
 
             <button
               type="button"

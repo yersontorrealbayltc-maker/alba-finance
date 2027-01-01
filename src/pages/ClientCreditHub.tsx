@@ -230,6 +230,16 @@ export const ClientCreditHub: React.FC = () => {
     [unpaidInstallments, selectedInstallmentId, nextInstallment]
   );
 
+  const groupedInstallmentsByMonth = useMemo(() => {
+    const groups: Record<string, CreditInstallment[]> = {};
+    installments.forEach((inst) => {
+      const m = inst.dueMonth || inst.dueDate.slice(0, 7);
+      if (!groups[m]) groups[m] = [];
+      groups[m].push(inst);
+    });
+    return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
+  }, [installments]);
+
   const timelineItems = useMemo(() => {
     const items = [
       ...contracts.map((c) => ({
@@ -240,6 +250,7 @@ export const ClientCreditHub: React.FC = () => {
         amountLabel: formatUsdCents(c.totalFinancedCents),
         date: c.createdAt,
         status: c.status,
+        report: null as PaymentReport | null,
       })),
       ...reports.map((r) => ({
         id: r.id,
@@ -249,6 +260,7 @@ export const ClientCreditHub: React.FC = () => {
         amountLabel: formatVesCents(r.reportedAmountVesCents),
         date: r.createdAt,
         status: r.status,
+        report: r as PaymentReport | null,
       })),
     ];
     items.sort((a, b) => b.date.localeCompare(a.date));
@@ -417,6 +429,55 @@ export const ClientCreditHub: React.FC = () => {
       ['Fecha', 'Tipo', 'Detalle', 'Referencia / Período', 'Monto', 'Estado'],
       timelineItems.map((it) => [formatShortDate(it.date), it.kind, it.title, it.subtitle, it.amountLabel, it.status])
     );
+  };
+
+  const handleDownloadReceipt = (rep: PaymentReport) => {
+    const safeHtml = (s: string) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const html = `<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Recibo Alba Credit · ${safeHtml(rep.id)}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; padding: 32px; }
+    .card { max-width: 540px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 20px; padding: 28px; }
+    .brand { color: #f97316; font-weight: 800; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; }
+    h1 { margin: 6px 0 18px; font-size: 22px; }
+    .row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #334155; font-size: 14px; }
+    .row strong { color: #ffffff; }
+    .muted { color: #94a3b8; font-size: 12px; margin-top: 18px; }
+    @media print { body { background: #fff; color: #0f172a; } .card { background: #fff; border-color: #cbd5e1; } .row strong { color: #0f172a; } }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">Alba Fitness · Alba Credit</div>
+    <h1>Comprobante Oficial de Pago</h1>
+    <div class="row"><span>Recibo Nº</span><strong>${safeHtml(rep.id)}</strong></div>
+    <div class="row"><span>Cliente</span><strong>${safeHtml(profile.fullName)} (${safeHtml(profile.idNumber)})</strong></div>
+    <div class="row"><span>Estado</span><strong>${safeHtml(rep.status)}</strong></div>
+    <div class="row"><span>Banco origen</span><strong>${safeHtml(rep.originBank)}</strong></div>
+    <div class="row"><span>Referencia</span><strong>${safeHtml(rep.referenceNumber)}</strong></div>
+    <div class="row"><span>Fecha de pago</span><strong>${safeHtml(formatShortDate(rep.paymentDate))}</strong></div>
+    <div class="row"><span>Monto reportado (VES)</span><strong>${safeHtml(formatVesCents(rep.reportedAmountVesCents))}</strong></div>
+    <div class="row"><span>Tasa oficial BCV aplicada</span><strong>Bs. ${rep.appliedBcvRate.toFixed(4)} (${safeHtml(formatShortDate(rep.appliedBcvEffectiveDate))})</strong></div>
+    <div class="row"><span>Acreditado (USD)</span><strong>${safeHtml(formatUsdCents(rep.confirmedUsdCents ?? rep.expectedAmountUsdCents))}</strong></div>
+    <div class="row"><span>Confirmado el</span><strong>${safeHtml(formatShortDate(rep.reviewedAt || rep.createdAt))}</strong></div>
+    <p class="muted">Documento generado desde Alba Credit. Conserve este comprobante como respaldo verificable de su pago.</p>
+  </div>
+</body>
+</html>`;
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `recibo-alba-${rep.referenceNumber || rep.id}.html`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const nextInstVes =
@@ -757,6 +818,68 @@ export const ClientCreditHub: React.FC = () => {
               </div>
             )}
           </section>
+
+          {/* Monthly Installments Calendar */}
+          <section className="rounded-3xl border border-slate-800 bg-slate-900/60 p-5">
+            <h2 className="mb-3 flex items-center gap-2 text-sm font-bold text-white">
+              <Calendar className="h-4 w-4 text-orange-400" />
+              Calendario de cuotas por mes ({installments.length})
+            </h2>
+            {groupedInstallmentsByMonth.length === 0 ? (
+              <p className="text-xs text-slate-400">No tienes cuotas programadas en tu calendario.</p>
+            ) : (
+              <div className="space-y-4">
+                {groupedInstallmentsByMonth.map(([monthKey, items]) => (
+                  <div key={monthKey} className="space-y-2">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-orange-300">{monthKey}</p>
+                    {items.map((inst) => {
+                      const instVes =
+                        bcvQuote?.available && bcvQuote.rate
+                          ? convertUsdCentsToVesCents(inst.remainingUsdCents, bcvQuote.rate)
+                          : null;
+                      return (
+                        <div
+                          key={inst.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-slate-950/70 px-4 py-3 text-xs"
+                        >
+                          <div>
+                            <p className="font-bold text-white">
+                              Cuota {inst.installmentNumber}/{inst.totalInstallments} · Vence {formatShortDate(inst.dueDate)}
+                            </p>
+                            <p className="text-[11px] text-slate-400 tabular-nums">
+                              Saldo: <strong className="text-white">{formatUsdCents(inst.remainingUsdCents)}</strong>
+                              {instVes !== null && inst.remainingUsdCents > 0 ? ` (${formatVesCents(instVes)} @ BCV)` : ''}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                                STATUS_BADGES[inst.status] || STATUS_BADGES.pendiente
+                              }`}
+                            >
+                              {inst.status}
+                            </span>
+                            {inst.status !== 'pagada' && inst.remainingUsdCents > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedInstallmentId(inst.id);
+                                  setTab('pagar');
+                                }}
+                                className="rounded-lg bg-orange-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-orange-400"
+                              >
+                                Pagar
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
       )}
 
@@ -933,9 +1056,21 @@ export const ClientCreditHub: React.FC = () => {
                     <p className="font-bold text-white">{it.title}</p>
                     <p className="text-[11px] text-slate-400">{formatShortDate(it.date)} · {it.subtitle}</p>
                   </div>
-                  <div className="text-right tabular-nums">
-                    <p className="font-extrabold text-white">{it.amountLabel}</p>
-                    <span className="text-[10px] font-bold uppercase text-orange-300">{it.status}</span>
+                  <div className="flex items-center gap-3">
+                    {it.report && (it.report.status === 'CONFIRMED' || it.report.status === 'PARTIAL') && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadReceipt(it.report!)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/20"
+                      >
+                        <Receipt className="h-3 w-3" />
+                        <span>Recibo</span>
+                      </button>
+                    )}
+                    <div className="text-right tabular-nums">
+                      <p className="font-extrabold text-white">{it.amountLabel}</p>
+                      <span className="text-[10px] font-bold uppercase text-orange-300">{it.status}</span>
+                    </div>
                   </div>
                 </div>
               ))}
