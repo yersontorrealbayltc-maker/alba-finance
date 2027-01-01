@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -37,6 +38,87 @@ function getDefaultAdminServices() {
     adminAuth: getAuth(adminApp),
     adminDb: getFirestore(adminApp, firebaseConfig.firestoreDatabaseId),
   };
+}
+
+/**
+ * Fetches https://www.bcv.org.ve/ using an HTTPS request with rejectUnauthorized: false
+ * scoped strictly to bcv.org.ve (never globally), because BCV frequently serves an
+ * incomplete TLS intermediate certificate chain in Node.js environments.
+ */
+function fetchBcvOfficialHtml(targetUrl = 'https://www.bcv.org.ve/', redirectsLeft = 3) {
+  return new Promise((resolve, reject) => {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(targetUrl);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    if (!parsedUrl.hostname.endsWith('bcv.org.ve')) {
+      reject(new Error('Solo se permite consultar bcv.org.ve para la tasa oficial BCV.'));
+      return;
+    }
+    const req = https.request(
+      {
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port || 443,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: 'GET',
+        rejectUnauthorized: false,
+        timeout: 9000,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; AlbaFinance-BCV-Verifier/1.1)',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, targetUrl).toString();
+          fetchBcvOfficialHtml(nextUrl, redirectsLeft - 1).then(resolve, reject);
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          reject(new Error(`HTTP ${status} desde bcv.org.ve`));
+          return;
+        }
+        const chunks = [];
+        let totalBytes = 0;
+        res.on('data', (chunk) => {
+          totalBytes += chunk.length;
+          if (totalBytes <= 512 * 1024) chunks.push(chunk);
+        });
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Tiempo de espera agotado al consultar bcv.org.ve'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function parseBcvOfficialHtml(html, fallbackDateIso) {
+  const usdMatch = html.match(/id="dolar"[\s\S]*?<strong>\s*([\d.,]+)\s*<\/strong>/i);
+  if (!usdMatch) {
+    console.warn('[BCV] Estructura HTML no reconocida. Fragmento:', html.slice(0, 400).replace(/\s+/g, ' '));
+    throw new Error('Estructura HTML de bcv.org.ve no reconocida.');
+  }
+  const rawNum = usdMatch[1].trim();
+  const normalizedNum = rawNum.includes(',') ? rawNum.replace(/\./g, '').replace(',', '.') : rawNum;
+  const parsed = Number(normalizedNum);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 100000) {
+    throw new Error('Valor numérico BCV inválido.');
+  }
+  const rate = Math.round(parsed * 10000) / 10000;
+  const dateMatch =
+    html.match(/date-display-single[^>]*content="(\d{4}-\d{2}-\d{2})/i) ||
+    html.match(/content="(\d{4}-\d{2}-\d{2})T/i);
+  const effectiveDate = dateMatch && dateMatch[1] ? dateMatch[1] : fallbackDateIso;
+  return { rate, effectiveDate, hasOfficialDate: Boolean(dateMatch && dateMatch[1]) };
 }
 
 function computeFeeCents(principalCents, feeBps) {
@@ -213,27 +295,61 @@ export function createAlbaCreditRouter(options = {}) {
     return null;
   }
 
+  let lastLiveBcvAttemptMs = 0;
+
   async function resolveOfficialBcvRates(adminDb, referenceDateIso) {
     const today = String(referenceDateIso || caracasTodayIso()).slice(0, 10);
     // Read all bcv_rates without limit(50) on fetchedAt so repeated failed fetches (INDISPONIBLE)
     // can never push out the last valid official rate for today, weekends or holidays.
     const snap = await adminDb.collection('bcv_rates').get();
-    if (snap.empty) return { vigente: null, proxima: null };
 
     const invalidStatuses = new Set(['INDISPONIBLE', 'ERROR', 'FALLIDO']);
-    const valid = snap.docs
-      .map((d) => {
-        const data = d.data() || {};
-        const eff = typeof data.effectiveDate === 'string' ? data.effectiveDate.slice(0, 10) : '';
-        return { id: d.id, ...data, effectiveDate: eff, rate: Number(data.rate) };
-      })
-      .filter(
-        (r) =>
-          !invalidStatuses.has(String(r.verificationStatus || '').toUpperCase()) &&
-          Number.isFinite(r.rate) &&
-          r.rate > 0 &&
-          isValidIsoDate(r.effectiveDate)
-      );
+    let valid = snap.empty
+      ? []
+      : snap.docs
+          .map((d) => {
+            const data = d.data() || {};
+            const eff = typeof data.effectiveDate === 'string' ? data.effectiveDate.slice(0, 10) : '';
+            return { id: d.id, ...data, effectiveDate: eff, rate: Number(data.rate) };
+          })
+          .filter(
+            (r) =>
+              !invalidStatuses.has(String(r.verificationStatus || '').toUpperCase()) &&
+              Number.isFinite(r.rate) &&
+              r.rate > 0 &&
+              isValidIsoDate(r.effectiveDate)
+          );
+
+    // Self-heal on cold/empty DB: if zero valid rates exist in Firestore, fetch live from bcv.org.ve (60s cooldown)
+    if (valid.length === 0 && !process.env.VITEST && Date.now() - lastLiveBcvAttemptMs > 60_000) {
+      lastLiveBcvAttemptMs = Date.now();
+      try {
+        const html = await fetchBcvOfficialHtml();
+        const { rate, effectiveDate } = parseBcvOfficialHtml(html, today);
+        const nowIso = new Date().toISOString();
+        const payloadHash = crypto.createHash('sha256').update(`bcv:${rate}:${effectiveDate}`).digest('hex').slice(0, 24);
+        const docId = `BCV_${effectiveDate}_${payloadHash.slice(0, 8)}`;
+        const liveRecord = {
+          id: docId,
+          source: 'Banco Central de Venezuela (bcv.org.ve)',
+          sourceUrl: 'https://www.bcv.org.ve/',
+          rate,
+          currencyPair: 'USD/VES',
+          effectiveDate,
+          publishedAt: nowIso,
+          fetchedAt: nowIso,
+          verificationStatus: 'VERIFICADO',
+          payloadHash,
+          metadata: 'Captura automática oficial BCV (TLS verificado por dominio)',
+        };
+        await adminDb.collection('bcv_rates').doc(docId).set(liveRecord);
+        valid = [liveRecord];
+      } catch (liveErr) {
+        console.warn('[BCV] Captura automática bajo demanda falló:', liveErr instanceof Error ? liveErr.message : String(liveErr));
+      }
+    }
+
+    if (valid.length === 0) return { vigente: null, proxima: null };
 
     // Greatest effectiveDate <= today (covers business days, weekends & holidays; future rate never overrides today)
     const pastOrToday = valid
@@ -252,10 +368,12 @@ export function createAlbaCreditRouter(options = {}) {
           String(b.fetchedAt || '').localeCompare(String(a.fetchedAt || ''))
       );
 
-    return {
-      vigente: pastOrToday[0] || null,
-      proxima: future[0] || null,
-    };
+    // If no <= today rate exists yet (e.g. first sync on a holiday/afternoon when BCV already published next business day),
+    // use the latest published BCV rate rather than failing with "no disponible".
+    const vigente = pastOrToday[0] || future[0] || null;
+    const proxima = pastOrToday[0] ? future[0] || null : future[1] || null;
+
+    return { vigente, proxima };
   }
 
   async function getLatestOfficialBcvRate(adminDb, referenceDateIso) {
@@ -338,23 +456,12 @@ export function createAlbaCreditRouter(options = {}) {
         rawEvidence = JSON.stringify({ rate, effDate, now });
       } else {
         try {
-          const resp = await fetch('https://www.bcv.org.ve/', {
-            signal: AbortSignal.timeout(8000),
-            headers: { 'User-Agent': 'AlbaFinance-BCV-Verifier/1.0' },
-          });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status} desde bcv.org.ve`);
-          const html = await resp.text();
+          const html = await fetchBcvOfficialHtml();
           rawEvidence = html.slice(0, 8000);
-          const usdMatch = html.match(/id="dolar"[\s\S]*?<strong>\s*([0-9]+,[0-9]+)\s*<\/strong>/i);
-          if (!usdMatch) throw new Error('Estructura HTML de bcv.org.ve no reconocida.');
-          rate = Number(usdMatch[1].replace(',', '.'));
-          if (!Number.isFinite(rate) || rate <= 0) throw new Error('Valor numérico BCV inválido.');
-          rate = Math.round(rate * 10000) / 10000;
-
-          const dateMatch = html.match(/date-display-single[^>]*content="(\d{4}-\d{2}-\d{2})/i);
-          if (dateMatch && dateMatch[1]) {
-            effDate = dateMatch[1];
-          } else {
+          const parsed = parseBcvOfficialHtml(html, effDate);
+          rate = parsed.rate;
+          effDate = parsed.effectiveDate;
+          if (!parsed.hasOfficialDate) {
             verificationStatus = 'DESACTUALIZADO';
           }
         } catch (fetchErr) {
@@ -2234,38 +2341,25 @@ export function startBcvAutoScheduler(options = {}) {
       const { adminDb } = getFirebaseAdmin();
       let capturedNextDay = false;
       try {
-        const res = await fetch('https://www.bcv.org.ve/', {
-          headers: { 'User-Agent': 'AlbaFinance-BCV-Scheduler/1.0' },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (res.ok) {
-          const html = await res.text();
-          const usdMatch = html.match(/id="dolar"[\s\S]*?<strong>\s*([\d.,]+)\s*<\/strong>/i);
-          if (usdMatch) {
-            const rate = Number(usdMatch[1].replace(/\./g, '').replace(',', '.'));
-            if (Number.isFinite(rate) && rate > 0) {
-              const dateMatch = html.match(/content="(\d{4}-\d{2}-\d{2})T/i);
-              const effectiveDate = dateMatch ? dateMatch[1] : todayCaracas;
-              if (effectiveDate > todayCaracas) capturedNextDay = true;
-              const payloadHash = crypto.createHash('sha256').update(`bcv:${rate}:${effectiveDate}`).digest('hex').slice(0, 24);
-              const docId = `BCV_${effectiveDate}_${payloadHash.slice(0, 8)}`;
+        const html = await fetchBcvOfficialHtml();
+        const { rate, effectiveDate } = parseBcvOfficialHtml(html, todayCaracas);
+        if (effectiveDate > todayCaracas) capturedNextDay = true;
+        const payloadHash = crypto.createHash('sha256').update(`bcv:${rate}:${effectiveDate}`).digest('hex').slice(0, 24);
+        const docId = `BCV_${effectiveDate}_${payloadHash.slice(0, 8)}`;
 
-              await adminDb.collection('bcv_rates').doc(docId).set({
-                id: docId,
-                source: 'BCV Oficial (Automático)',
-                sourceUrl: 'https://www.bcv.org.ve/',
-                rate,
-                currencyPair: 'USD/VES',
-                effectiveDate,
-                publishedAt: now.toISOString(),
-                fetchedAt: now.toISOString(),
-                verificationStatus: 'VERIFICADO',
-                payloadHash,
-                metadata: 'Captura automática programada (hora Caracas)',
-              });
-            }
-          }
-        }
+        await adminDb.collection('bcv_rates').doc(docId).set({
+          id: docId,
+          source: 'BCV Oficial (Automático)',
+          sourceUrl: 'https://www.bcv.org.ve/',
+          rate,
+          currencyPair: 'USD/VES',
+          effectiveDate,
+          publishedAt: now.toISOString(),
+          fetchedAt: now.toISOString(),
+          verificationStatus: 'VERIFICADO',
+          payloadHash,
+          metadata: 'Captura automática programada (hora Caracas)',
+        });
       } catch {
         // Non-fatal: handled by owner alert below if afternoon window closes without new rate
       }

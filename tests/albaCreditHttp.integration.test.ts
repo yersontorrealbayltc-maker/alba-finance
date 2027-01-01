@@ -677,6 +677,29 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     expect(hol.rate).toBe(53.1);
     expect(hol.effectiveDate).toBe('2026-12-31');
     expect(hol.usedWeekendHolidayFallback).toBe(true);
+
+    // 3. Brand-new DB with ONLY next-business-day BCV rate (e.g. synced after 4pm or on holiday):
+    // must still return available: true using that latest published BCV rate instead of failing!
+    const futureOnlyMap = new Map<string, Record<string, unknown>>();
+    futureOnlyMap.set('bcv-future-only', {
+      rate: 54.0,
+      effectiveDate: '2027-01-04',
+      fetchedAt: '2027-01-01T14:00:00.000Z',
+      verificationStatus: 'VERIFICADO',
+      source: 'bcv_oficial',
+    });
+    adminDb._store.set('bcv_rates', futureOnlyMap);
+    const futureOnlyRes = await fetch(`${baseUrl}/bcv/latest?date=2027-01-01&usdCents=500`, {
+      headers: { Authorization: 'Bearer client-token' },
+    });
+    expect(futureOnlyRes.status).toBe(200);
+    const futureOnly = await futureOnlyRes.json();
+    expect(futureOnly.available).toBe(true);
+    expect(futureOnly.rate).toBe(54.0);
+    expect(futureOnly.effectiveDate).toBe('2027-01-04');
+
+    // Restore valid rates for subsequent tests
+    adminDb._store.set('bcv_rates', bcvMap);
   });
 
   it('reporte de pago funciona con comprobante, sin comprobante y en Binance Pay (sin banco origen); rechaza <4 dígitos', async () => {
