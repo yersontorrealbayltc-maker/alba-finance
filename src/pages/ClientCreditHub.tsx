@@ -239,7 +239,7 @@ export const ClientCreditHub: React.FC = () => {
 
   const handleRetryBcv = async () => {
     try {
-      const fresh = await albaCreditApi.getLatestBcvQuote();
+      const fresh = await albaCreditApi.getLatestBcvQuote(undefined, true);
       setBcvQuote(fresh);
     } catch (err) {
       setBcvQuote({

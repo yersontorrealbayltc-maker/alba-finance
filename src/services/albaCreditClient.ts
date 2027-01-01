@@ -24,8 +24,11 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
 }
 
 export const albaCreditApi = {
-  getLatestBcvQuote(usdCents?: number) {
-    const q = usdCents !== undefined ? `?usdCents=${usdCents}` : '';
+  getLatestBcvQuote(usdCents?: number, forceRefresh = false) {
+    const params = new URLSearchParams();
+    if (usdCents !== undefined) params.set('usdCents', String(usdCents));
+    if (forceRefresh) params.set('refresh', '1');
+    const q = params.toString() ? `?${params.toString()}` : '';
     return apiRequest<{
       available: boolean;
       verificationStatus: string;
@@ -35,6 +38,7 @@ export const albaCreditApi = {
       nextEffectiveDate?: string | null;
       fetchedAt?: string | null;
       source?: string | null;
+      obsoleta?: boolean;
       usedWeekendHolidayFallback?: boolean;
       vesCents: number | null;
       warning?: string;
