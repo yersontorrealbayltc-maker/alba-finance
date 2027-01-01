@@ -59,8 +59,11 @@ export const Navbar: React.FC = () => {
   const handleSwitch = async () => {
     setMenuOpen(false);
     try {
-      await switchAccount();
-      toast.success('Cuenta cambiada', 'Sesión iniciada con la cuenta seleccionada.');
+      const nextUser = await switchAccount();
+      if (nextUser) {
+        navigate('/', { replace: true });
+        toast.success('Cuenta cambiada', `Sesión iniciada como ${nextUser.email || 'usuario'}.`);
+      }
     } catch {
       toast.error('No se pudo cambiar de cuenta');
     }

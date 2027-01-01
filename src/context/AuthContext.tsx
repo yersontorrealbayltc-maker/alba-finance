@@ -1,6 +1,6 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
 import { OWNER_EMAIL, type UserProfile, type UserRole } from '../types';
 
@@ -26,6 +26,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [needsExternalBrowser, setNeedsExternalBrowser] = useState(false);
+  const authGenRef = useRef(0);
 
   const standaloneUrl = (() => {
     const url = new URL(window.location.href);
@@ -45,17 +46,46 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     let unsubProfile: (() => void) | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const clearSafetyTimer = () => {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
 
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
+      const gen = ++authGenRef.current;
       unsubProfile?.();
       unsubProfile = null;
+      clearSafetyTimer();
+
       setFirebaseUser(user);
+      setProfile(null);
+      setAuthError(null);
 
       if (!user) {
-        setProfile(null);
         setLoading(false);
         return;
       }
+
+      setLoading(true);
+
+      // Safety timer: never leave any user stuck on a loading skeleton forever
+      timeoutId = setTimeout(() => {
+        if (authGenRef.current === gen) {
+          setLoading(false);
+        }
+      }, 8000);
+
+      // Force fresh ID token so Firestore immediately switches credentials cleanly on in-place account switch
+      try {
+        await user.getIdToken(true);
+      } catch {
+        // Non-fatal; proceed with cached token
+      }
+      if (authGenRef.current !== gen) return;
 
       const userRef = doc(db, 'users', user.uid);
       const isBootstrapOwner =
@@ -63,40 +93,67 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user.email?.toLowerCase() === OWNER_EMAIL.toLowerCase() &&
         user.emailVerified;
 
+      const applySnap = async (exists: boolean, data: UserProfile | undefined) => {
+        if (authGenRef.current !== gen) return;
+        if (exists && data) {
+          setProfile(data);
+          clearSafetyTimer();
+          setLoading(false);
+        } else if (isBootstrapOwner) {
+          const now = new Date().toISOString();
+          const ownerProfile: UserProfile = {
+            uid: user.uid,
+            email: user.email || OWNER_EMAIL,
+            fullName: user.displayName || 'Administrador Alba Fitness',
+            phone: '',
+            idNumber: 'OWNER',
+            role: 'owner',
+            verificationStatus: 'aprobado',
+            termsAccepted: true,
+            createdAt: now,
+            updatedAt: now,
+          };
+          try {
+            await setDoc(userRef, ownerProfile);
+            if (authGenRef.current === gen) setProfile(ownerProfile);
+          } catch (err) {
+            try {
+              handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+            } catch (formatted) {
+              if (authGenRef.current === gen) {
+                setAuthError(formatted instanceof Error ? formatted.message : String(formatted));
+              }
+            }
+          } finally {
+            if (authGenRef.current === gen) {
+              clearSafetyTimer();
+              setLoading(false);
+            }
+          }
+        } else {
+          setProfile(null);
+          clearSafetyTimer();
+          setLoading(false);
+        }
+      };
+
+      // Immediate one-shot read to hydrate fast even if WebChannel is reconnecting after account switch
+      try {
+        const firstSnap = await getDoc(userRef);
+        await applySnap(firstSnap.exists(), firstSnap.exists() ? (firstSnap.data() as UserProfile) : undefined);
+      } catch {
+        // Fallback to onSnapshot below
+      }
+      if (authGenRef.current !== gen) return;
+
       unsubProfile = onSnapshot(
         userRef,
         async (snap) => {
-          if (snap.exists()) {
-            setProfile(snap.data() as UserProfile);
-            setLoading(false);
-          } else if (isBootstrapOwner) {
-            const now = new Date().toISOString();
-            const ownerProfile: UserProfile = {
-              uid: user.uid,
-              email: user.email || OWNER_EMAIL,
-              fullName: user.displayName || 'Administrador Alba Fitness',
-              phone: '',
-              idNumber: 'OWNER',
-              role: 'owner',
-              verificationStatus: 'aprobado',
-              termsAccepted: true,
-              createdAt: now,
-              updatedAt: now,
-            };
-            try {
-              await setDoc(userRef, ownerProfile);
-              setProfile(ownerProfile);
-            } catch (err) {
-              handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
-            } finally {
-              setLoading(false);
-            }
-          } else {
-            setProfile(null);
-            setLoading(false);
-          }
+          await applySnap(snap.exists(), snap.exists() ? (snap.data() as UserProfile) : undefined);
         },
         (err) => {
+          if (authGenRef.current !== gen) return;
+          clearSafetyTimer();
           setLoading(false);
           try {
             handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
@@ -108,6 +165,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     return () => {
+      authGenRef.current += 1;
+      clearSafetyTimer();
       unsubProfile?.();
       unsubAuth();
     };

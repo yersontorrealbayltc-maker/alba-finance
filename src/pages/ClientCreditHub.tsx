@@ -266,20 +266,6 @@ export const ClientCreditHub: React.FC = () => {
     });
   }, [contracts, reports, activityChip, activitySearch, dateFrom, dateTo]);
 
-  if (loading) {
-    return (
-      <main className="mx-auto max-w-4xl space-y-4 px-4 py-8">
-        <Skeleton className="h-44" />
-        <Skeleton className="h-32" />
-        <Skeleton className="h-32" />
-      </main>
-    );
-  }
-  if (!firebaseUser) return <Navigate to="/" replace />;
-  if (effectiveRole === 'owner') return <Navigate to="/admin/finance" replace />;
-  if (effectiveRole === 'staff') return <Navigate to="/staff/caja" replace />;
-  if (!profile) return <Navigate to="/registro" replace />;
-
   // Unified single-system numbers (Rule 1B-A Gift Bonus + Rule 1B-D Points)
   const currentTierId: CreditTierId = creditProfile?.tierId || 'bronce';
   const activeTierRule = ruleVersion.tiers[currentTierId];
@@ -386,6 +372,20 @@ export const ClientCreditHub: React.FC = () => {
       setLevelUpTier(activeTierRule.label);
     }
   }, [firebaseUser, creditProfile, currentTierId, activeTierRule.label]);
+
+  if (loading) {
+    return (
+      <main className="mx-auto max-w-4xl space-y-4 px-4 py-8">
+        <Skeleton className="h-44" />
+        <Skeleton className="h-32" />
+        <Skeleton className="h-32" />
+      </main>
+    );
+  }
+  if (!firebaseUser) return <Navigate to="/" replace />;
+  if (effectiveRole === 'owner') return <Navigate to="/admin/finance" replace />;
+  if (effectiveRole === 'staff') return <Navigate to="/staff/caja" replace />;
+  if (!profile) return <Navigate to="/registro" replace />;
 
   const openPayWith = (ids: string[]) => {
     setPaySelectedIds(ids);
