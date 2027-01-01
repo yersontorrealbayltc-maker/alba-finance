@@ -1343,7 +1343,11 @@ export function createAlbaCreditRouter(options = {}) {
         const userSnap = await tx.get(adminDb.collection('users').doc(ownerUid));
         const customerName = userSnap.exists ? userSnap.data().fullName : req.albaAuth.email;
         const expectedAmountUsdCents = insts.reduce((s, i) => s + Number(i.remainingUsdCents || 0), 0);
-        const expectedAmountVesCents = convertUsdCentsToVesCents(expectedAmountUsdCents, latestBcv.rate);
+        const rawReqBonus = Math.max(0, Math.round(Number(req.body?.bonusAppliedCents || 0)));
+        const maxBonus50 = Math.floor((expectedAmountUsdCents * 50) / 100);
+        const bonusAppliedCents = Math.min(rawReqBonus, maxBonus50);
+        const netPayableUsdCents = Math.max(0, expectedAmountUsdCents - bonusAppliedCents);
+        const expectedAmountVesCents = convertUsdCentsToVesCents(netPayableUsdCents, latestBcv.rate);
 
         const reportDoc = {
           id: reportId,
@@ -1359,6 +1363,7 @@ export function createAlbaCreditRouter(options = {}) {
           reportedAmountVesCents: Number(reportedAmountVesCents),
           expectedAmountVesCents,
           expectedAmountUsdCents,
+          bonusAppliedCents,
           appliedBcvRate: latestBcv.rate,
           appliedBcvEffectiveDate: latestBcv.effectiveDate,
           paymentDate: String(paymentDate || todayIso),
@@ -1888,6 +1893,7 @@ export function createAlbaCreditRouter(options = {}) {
 export function startBcvAutoScheduler(options = {}) {
   const intervalMs = Number(options.intervalMs || 10 * 60 * 1000); // every 10 min
   let lastSyncedKey = '';
+  let lastAlertedDay = '';
 
   const tick = async () => {
     try {
@@ -1919,35 +1925,60 @@ export function startBcvAutoScheduler(options = {}) {
       lastSyncedKey = slotKey;
 
       const { adminDb } = getFirebaseAdmin();
-      const res = await fetch('https://www.bcv.org.ve/', {
-        headers: { 'User-Agent': 'AlbaFinance-BCV-Scheduler/1.0' },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) return;
-      const html = await res.text();
-      const usdMatch = html.match(/id="dolar"[\s\S]*?<strong>\s*([\d.,]+)\s*<\/strong>/i);
-      if (!usdMatch) return;
-      const rate = Number(usdMatch[1].replace(/\./g, '').replace(',', '.'));
-      if (!Number.isFinite(rate) || rate <= 0) return;
+      let capturedNextDay = false;
+      try {
+        const res = await fetch('https://www.bcv.org.ve/', {
+          headers: { 'User-Agent': 'AlbaFinance-BCV-Scheduler/1.0' },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.ok) {
+          const html = await res.text();
+          const usdMatch = html.match(/id="dolar"[\s\S]*?<strong>\s*([\d.,]+)\s*<\/strong>/i);
+          if (usdMatch) {
+            const rate = Number(usdMatch[1].replace(/\./g, '').replace(',', '.'));
+            if (Number.isFinite(rate) && rate > 0) {
+              const dateMatch = html.match(/content="(\d{4}-\d{2}-\d{2})T/i);
+              const effectiveDate = dateMatch ? dateMatch[1] : todayCaracas;
+              if (effectiveDate > todayCaracas) capturedNextDay = true;
+              const payloadHash = crypto.createHash('sha256').update(`bcv:${rate}:${effectiveDate}`).digest('hex').slice(0, 24);
+              const docId = `BCV_${effectiveDate}_${payloadHash.slice(0, 8)}`;
 
-      const dateMatch = html.match(/content="(\d{4}-\d{2}-\d{2})T/i);
-      const effectiveDate = dateMatch ? dateMatch[1] : todayCaracas;
-      const payloadHash = crypto.createHash('sha256').update(`bcv:${rate}:${effectiveDate}`).digest('hex').slice(0, 24);
-      const docId = `BCV_${effectiveDate}_${payloadHash.slice(0, 8)}`;
+              await adminDb.collection('bcv_rates').doc(docId).set({
+                id: docId,
+                source: 'BCV Oficial (Automático)',
+                sourceUrl: 'https://www.bcv.org.ve/',
+                rate,
+                currencyPair: 'USD/VES',
+                effectiveDate,
+                publishedAt: now.toISOString(),
+                fetchedAt: now.toISOString(),
+                verificationStatus: 'VERIFICADO',
+                payloadHash,
+                metadata: 'Captura automática programada (hora Caracas)',
+              });
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: handled by owner alert below if afternoon window closes without new rate
+      }
 
-      await adminDb.collection('bcv_rates').doc(docId).set({
-        id: docId,
-        source: 'BCV Oficial (Automático)',
-        sourceUrl: 'https://www.bcv.org.ve/',
-        rate,
-        currencyPair: 'USD/VES',
-        effectiveDate,
-        publishedAt: now.toISOString(),
-        fetchedAt: now.toISOString(),
-        verificationStatus: 'VERIFICADO',
-        payloadHash,
-        metadata: 'Captura automática programada (hora Caracas)',
-      });
+      // Rule 1B-F: If afternoon window closes (19:50-20:00 Caracas) without a new next-day rate, alert the owner once
+      if (!capturedNextDay && mins >= 1190 && mins <= 1200 && lastAlertedDay !== todayCaracas) {
+        lastAlertedDay = todayCaracas;
+        const ownerSnap = await adminDb.collection('users').where('email', '==', OWNER_EMAIL).limit(1).get();
+        const ownerUid = !ownerSnap.empty ? ownerSnap.docs[0].id : null;
+        if (ownerUid) {
+          await adminDb.collection('notifications').doc(`BCV_ALERT_${todayCaracas}`).set({
+            recipientUid: ownerUid,
+            title: 'Tasa BCV nueva no recibida hoy',
+            body: `Al cierre de las 8:00 p. m. (${todayCaracas}) no se detectó nueva tasa oficial en bcv.org.ve. La tasa vigente sigue activa y puedes usar carga manual como respaldo.`,
+            category: 'bcv_alerta',
+            read: false,
+            createdAt: now.toISOString(),
+          });
+        }
+      }
     } catch {
       // Non-fatal: never disturb serving requests if bcv.org.ve times out
     }
