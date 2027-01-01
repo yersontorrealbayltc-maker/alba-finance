@@ -1,27 +1,25 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Navigate } from 'react-router-dom';
-import { collection, doc, onSnapshot } from 'firebase/firestore';
+import { addDoc, collection, doc, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
 import {
-  AlertCircle,
+  Bell,
   CheckCircle2,
-  DollarSign,
-  Eye,
+  ClipboardCheck,
+  Home,
   MessageCircle,
-  PlusCircle,
+  Plus,
   Search,
-  UserCheck,
-  X,
+  ShieldCheck,
+  Users,
+  Wallet,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db } from '../firebase';
 import {
   DEFAULT_CREDIT_CONFIG,
   type FiadoAccount,
-  type FiadoModality,
   type GymCreditConfig,
-  type IdentityVerification,
   type PaymentMethod,
-  type ReliabilityLevel,
   type UserProfile,
 } from '../types';
 import {
@@ -30,91 +28,151 @@ import {
   registerPaymentAtomic,
   reviewClientVerification,
 } from '../services/firestoreService';
+import { albaCreditApi } from '../services/albaCreditClient';
 import {
+  addDaysIso,
   buildWhatsAppReminderUrl,
+  computePeriodKey,
   evaluateDelinquency,
   formatMoney,
   formatShortDate,
-  getLevelLabel,
-  getModalityLabel,
+  todayIsoDate,
 } from '../utils/financeEngine';
+import { Badge, Button, Card, EmptyState, Input, MoneyInput, Skeleton, StatCard, Tabs } from '../components/ui/Primitives';
+import { BottomNav, BottomSheet, CoachMark, Modal } from '../components/ui/Overlays';
+import { useToast } from '../components/ui/ToastProvider';
+import { useOnlineStatus } from '../components/OfflineBanner';
 import { ShiftClosingPanel } from '../components/staff/ShiftClosingPanel';
 import { StaffBankVerificationPanel } from '../components/staff/StaffBankVerificationPanel';
 
+type StaffTab = 'inicio' | 'clientes' | 'registrar' | 'cobros' | 'turno';
+type ClientChip = 'todos' | 'al_dia' | 'por_vencer' | 'vencidos' | 'kyc';
+type CobrosSubTab = 'vencidos' | 'hoy' | 'proximos' | 'verificar';
+type RegisterMode = 'contado' | 'credito' | 'abono';
+
+interface ServiceItem {
+  id: string;
+  name: string;
+  priceUsd: number;
+  modality: 'sesion' | 'semana' | 'mensualidad';
+  active: boolean;
+}
+
+interface CashShiftDoc {
+  id: string;
+  actorUid: string;
+  actorEmail: string;
+  date: string;
+  openingFloatUsd: number;
+  status: 'abierta' | 'cerrada';
+  openedAt: string;
+  closedAt?: string;
+}
+
+const DEFAULT_SERVICES: ServiceItem[] = [
+  { id: 'svc_sesion', name: 'Sesión individual', priceUsd: 1.5, modality: 'sesion', active: true },
+  { id: 'svc_semana', name: 'Plan semanal', priceUsd: 5.0, modality: 'semana', active: true },
+  { id: 'svc_mes', name: 'Mensualidad', priceUsd: 18.0, modality: 'mensualidad', active: true },
+];
+
+const STAFF_COACH_STEPS = [
+  { title: 'Abre tu caja al iniciar turno', body: 'En Inicio presiona Abrir caja y registra tu fondo inicial antes de cobrar.' },
+  { title: 'Venta rápida en 2 toques', body: 'El botón central ➕ Registrar permite cobrar de contado, vender a crédito o registrar abonos.' },
+  { title: 'Cobros, promesas y cierre', body: 'En Cobros verificas transferencias bancarias y registras promesas de pago. Cierra tu turno al terminar.' },
+];
+
 export const StaffCashierPage: React.FC = () => {
   const { firebaseUser, loading, effectiveRole } = useAuth();
+  const toast = useToast();
+  const online = useOnlineStatus();
 
-  const [accounts, setAccounts] = useState<FiadoAccount[]>([]);
-  const [users, setUsers] = useState<UserProfile[]>([]);
-  const [verifications, setVerifications] = useState<Record<string, IdentityVerification>>({});
-  const [config, setConfig] = useState<GymCreditConfig>(DEFAULT_CREDIT_CONFIG);
-
+  const [tab, setTab] = useState<StaffTab>('inicio');
+  const [clientChip, setClientChip] = useState<ClientChip>('todos');
+  const [cobrosSubTab, setCobrosSubTab] = useState<CobrosSubTab>('vencidos');
   const [search, setSearch] = useState('');
-  const [selectedCustomerId, setSelectedCustomerId] = useState('');
-  const [fiadoModality, setFiadoModality] = useState<FiadoModality>('sesion');
-  const [paymentAmount, setPaymentAmount] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('efectivo');
-  const [paymentNotes, setPaymentNotes] = useState('');
 
-  const [inspectKycUid, setInspectKycUid] = useState<string | null>(null);
-  const [approveInitialLevel, setApproveInitialLevel] = useState<ReliabilityLevel>('nuevo');
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [accounts, setAccounts] = useState<FiadoAccount[]>([]);
+  const [config, setConfig] = useState<GymCreditConfig>(DEFAULT_CREDIT_CONFIG);
+  const [services, setServices] = useState<ServiceItem[]>(DEFAULT_SERVICES);
+  const [openShift, setOpenShift] = useState<CashShiftDoc | null>(null);
+  const [todayOps, setTodayOps] = useState<{ id: string; label: string; amount: number; time: string }[]>([]);
 
-  const [busy, setBusy] = useState(false);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // Opening shift modal
+  const [openShiftModal, setOpenShiftModal] = useState(false);
+  const [openingFloat, setOpeningFloat] = useState('0');
+  const [openingBusy, setOpeningBusy] = useState(false);
+
+  // Client detail sheet
+  const [selectedClient, setSelectedClient] = useState<UserProfile | null>(null);
+
+  // Quick Register state
+  const [regMode, setRegMode] = useState<RegisterMode>('contado');
+  const [regCustomerUid, setRegCustomerUid] = useState('');
+  const [regServiceId, setRegServiceId] = useState(DEFAULT_SERVICES[0].id);
+  const [regMethod, setRegMethod] = useState<PaymentMethod>('efectivo');
+  const [regInstallments, setRegInstallments] = useState(1);
+  const [regAbonoAmount, setRegAbonoAmount] = useState('');
+  const [regBusy, setRegBusy] = useState(false);
+  const [lastReceipt, setLastReceipt] = useState<{ customerName: string; phone: string; summary: string; amount: number } | null>(null);
+
+  // Payment promise modal
+  const [promiseTarget, setPromiseTarget] = useState<FiadoAccount | null>(null);
+  const [promiseDate, setPromiseDate] = useState(addDaysIso(todayIsoDate(), 3));
+  const [promiseAmount, setPromiseAmount] = useState('');
+  const [promiseNote, setPromiseNote] = useState('');
+  const [promiseBusy, setPromiseBusy] = useState(false);
+
+  // CoachMark
+  const [coachOpen, setCoachOpen] = useState(false);
+
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const key = `alba_tutorial_seen_staff_${firebaseUser.uid}`;
+    if (!localStorage.getItem(key)) setCoachOpen(true);
+  }, [firebaseUser]);
+
+  const finishCoach = () => {
+    if (firebaseUser) localStorage.setItem(`alba_tutorial_seen_staff_${firebaseUser.uid}`, '1');
+    setCoachOpen(false);
+  };
 
   useEffect(() => {
     if (!firebaseUser || (effectiveRole !== 'staff' && effectiveRole !== 'owner')) return;
-
     const unsubs: (() => void)[] = [];
 
     unsubs.push(
-      onSnapshot(
-        collection(db, 'fiado_accounts'),
-        (snap) => {
-          const list = snap.docs.map((d) => d.data() as FiadoAccount);
-          list.sort((a, b) => b.currentDebt - a.currentDebt);
-          setAccounts(list);
-        },
-        (err) => {
-          try {
-            handleFirestoreError(err, OperationType.LIST, 'fiado_accounts');
-          } catch (e) {
-            setErrorMsg(e instanceof Error ? e.message : String(e));
-          }
-        }
-      )
+      onSnapshot(collection(db, 'users'), (snap) => {
+        setUsers(snap.docs.map((d) => d.data() as UserProfile).filter((u) => u.role === 'client'));
+      }, () => {})
     );
-
+    unsubs.push(
+      onSnapshot(collection(db, 'fiado_accounts'), (snap) => {
+        setAccounts(snap.docs.map((d) => d.data() as FiadoAccount));
+      }, () => {})
+    );
+    unsubs.push(
+      onSnapshot(doc(db, 'gym_credit_config', 'default'), (snap) => {
+        if (snap.exists()) setConfig({ ...DEFAULT_CREDIT_CONFIG, ...(snap.data() as GymCreditConfig) });
+      }, () => {})
+    );
+    unsubs.push(
+      onSnapshot(collection(db, 'service_catalog'), (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<ServiceItem, 'id'>) }))
+          .filter((s) => s.active !== false);
+        if (list.length > 0) setServices(list);
+      }, () => {})
+    );
     unsubs.push(
       onSnapshot(
-        collection(db, 'users'),
+        query(collection(db, 'cash_shifts'), where('actorUid', '==', firebaseUser.uid)),
         (snap) => {
-          setUsers(snap.docs.map((d) => d.data() as UserProfile));
-        },
-        () => {}
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'identity_verifications'),
-        (snap) => {
-          const map: Record<string, IdentityVerification> = {};
-          snap.docs.forEach((d) => {
-            map[d.id] = d.data() as IdentityVerification;
-          });
-          setVerifications(map);
-        },
-        () => {}
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        doc(db, 'gym_credit_config', 'default'),
-        (snap) => {
-          if (snap.exists()) setConfig({ ...DEFAULT_CREDIT_CONFIG, ...(snap.data() as GymCreditConfig) });
+          const list = snap.docs
+            .map((d) => ({ id: d.id, ...(d.data() as Omit<CashShiftDoc, 'id'>) }))
+            .sort((a, b) => b.openedAt.localeCompare(a.openedAt));
+          const active = list.find((s) => s.status === 'abierta') || null;
+          setOpenShift(active);
         },
         () => {}
       )
@@ -123,542 +181,702 @@ export const StaffCashierPage: React.FC = () => {
     return () => unsubs.forEach((u) => u());
   }, [firebaseUser, effectiveRole]);
 
-  const filteredAccounts = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return accounts;
-    return accounts.filter(
-      (a) =>
-        a.customerName.toLowerCase().includes(q) ||
-        a.customerEmail.toLowerCase().includes(q) ||
-        a.customerPhone.includes(q)
-    );
-  }, [accounts, search]);
+  const accountByUid = useMemo(() => {
+    const map: Record<string, FiadoAccount> = {};
+    accounts.forEach((a) => { map[a.customerId] = a; });
+    return map;
+  }, [accounts]);
 
-  const pendingKycUsers = useMemo(
-    () => users.filter((u) => u.role === 'client' && u.verificationStatus === 'pendiente'),
-    [users]
-  );
+  const today = todayIsoDate();
 
-  const overdueOrDueAccounts = useMemo(
-    () =>
-      accounts.filter((a) => {
-        if (a.currentDebt <= 0) return false;
-        const evalRes = evaluateDelinquency(a, config);
-        return evalRes.overdueDays > 0 || evalRes.stageLabel.includes('Vence');
-      }),
+  const filteredClients = useMemo(() => {
+    return users.filter((u) => {
+      const acc = accountByUid[u.uid];
+      const del = acc ? evaluateDelinquency(acc, config) : { overdueDays: 0 };
+      if (clientChip === 'kyc' && u.verificationStatus !== 'pendiente') return false;
+      if (clientChip === 'vencidos' && del.overdueDays <= 0) return false;
+      if (clientChip === 'por_vencer' && !(acc && acc.currentDebt > 0 && del.overdueDays === 0)) return false;
+      if (clientChip === 'al_dia' && acc && acc.currentDebt > 0) return false;
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        return u.fullName.toLowerCase().includes(q) || u.idNumber.toLowerCase().includes(q) || u.phone.includes(q);
+      }
+      return true;
+    });
+  }, [users, accountByUid, config, clientChip, search]);
+
+  const overdueAccounts = useMemo(
+    () => accounts.filter((a) => a.currentDebt > 0 && evaluateDelinquency(a, config).overdueDays > 0),
     [accounts, config]
   );
+  const dueTodayAccounts = useMemo(
+    () => accounts.filter((a) => a.currentDebt > 0 && a.paymentDueDate === today),
+    [accounts, today]
+  );
+  const upcomingAccounts = useMemo(
+    () => accounts.filter((a) => a.currentDebt > 0 && a.paymentDueDate && a.paymentDueDate > today),
+    [accounts, today]
+  );
+  const pendingKycCount = useMemo(() => users.filter((u) => u.verificationStatus === 'pendiente').length, [users]);
 
   if (loading) {
     return (
-      <div className="flex min-h-[70vh] items-center justify-center">
-        <div className="h-10 w-10 animate-spin rounded-full border-2 border-orange-500 border-t-transparent" />
-      </div>
+      <main className="mx-auto max-w-4xl space-y-4 px-4 py-8">
+        <Skeleton className="h-32" />
+        <Skeleton className="h-48" />
+      </main>
     );
   }
-
   if (!firebaseUser) return <Navigate to="/" replace />;
-  if (effectiveRole !== 'staff' && effectiveRole !== 'owner') {
-    return <Navigate to="/mi-cuenta" replace />;
-  }
+  if (effectiveRole !== 'staff' && effectiveRole !== 'owner') return <Navigate to="/mi-credito" replace />;
 
-  const totalDebt = accounts.reduce((sum, a) => sum + Number(a.currentDebt || 0), 0);
-  const globalCap = (config.avgMonthlyIncome * config.globalCreditPercent) / 100;
-  const selectedAccount = accounts.find((a) => a.customerId === selectedCustomerId) || null;
+  const activeService = services.find((s) => s.id === regServiceId) || services[0];
+  const regCustomer = users.find((u) => u.uid === regCustomerUid) || null;
+  const regAccount = regCustomerUid ? accountByUid[regCustomerUid] : null;
 
-  const handleRegisterFiado = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedCustomerId) {
-      setErrorMsg('Selecciona un cliente.');
+  const handleOpenShift = async () => {
+    if (!online) {
+      toast.error('Sin conexión', 'No puedes abrir caja sin conexión.');
       return;
     }
-    setBusy(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
+    setOpeningBusy(true);
     try {
-      const txId = await registerFiadoAtomic({
-        customerId: selectedCustomerId,
-        modality: fiadoModality,
-        config,
+      await addDoc(collection(db, 'cash_shifts'), {
         actorUid: firebaseUser.uid,
         actorEmail: firebaseUser.email || '',
+        date: today,
+        openingFloatUsd: Math.max(0, Number(openingFloat) || 0),
+        status: 'abierta',
+        openedAt: new Date().toISOString(),
       });
-      setSuccessMsg(`Fiado registrado correctamente (${txId}).`);
+      setOpenShiftModal(false);
+      toast.success('Caja abierta', `Fondo inicial registrado: ${formatMoney(Number(openingFloat) || 0)}`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'No se pudo registrar el fiado.');
+      toast.error('No se pudo abrir caja', err instanceof Error ? err.message : '');
     } finally {
-      setBusy(false);
+      setOpeningBusy(false);
     }
   };
 
-  const handleRegisterPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedCustomerId) {
-      setErrorMsg('Selecciona un cliente.');
+  const handleQuickRegister = async () => {
+    if (!online) {
+      toast.error('Sin conexión', 'No se permite registrar dinero sin conexión.');
       return;
     }
-    const amt = Number(paymentAmount);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      setErrorMsg('Ingresa un monto de pago válido.');
+    if (!regCustomer) {
+      toast.warning('Selecciona un cliente');
       return;
     }
-    setBusy(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
+    setRegBusy(true);
     try {
-      const receiptId = await registerPaymentAtomic({
-        customerId: selectedCustomerId,
-        amount: amt,
-        paymentMethod,
-        notes: paymentNotes,
-        actorUid: firebaseUser.uid,
-        actorEmail: firebaseUser.email || '',
-        actorRole: effectiveRole,
-        config,
-      });
-      setPaymentAmount('');
-      setPaymentNotes('');
-      setSuccessMsg(`Pago registrado. Recibo emitido: ${receiptId}`);
+      if (regMode === 'contado') {
+        await addDoc(collection(db, 'fiado_payments'), {
+          customerId: regCustomer.uid,
+          customerName: regCustomer.fullName,
+          amount: activeService.priceUsd,
+          paymentMethod: regMethod,
+          receivedBy: firebaseUser.uid,
+          receivedByEmail: firebaseUser.email || '',
+          receiptId: `POS-${Date.now().toString(36).toUpperCase()}`,
+          notes: `Venta de contado: ${activeService.name}`,
+          createdAt: new Date().toISOString(),
+        });
+        setTodayOps((prev) => [{ id: String(Date.now()), label: `Contado · ${regCustomer.fullName} (${activeService.name})`, amount: activeService.priceUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
+        setLastReceipt({ customerName: regCustomer.fullName, phone: regCustomer.phone, summary: `Venta de contado: ${activeService.name}`, amount: activeService.priceUsd });
+        toast.success('Venta de contado registrada');
+      } else if (regMode === 'credito') {
+        const dueDates = Array.from({ length: regInstallments }, (_, i) => addDaysIso(today, (i + 1) * 15));
+        try {
+          await albaCreditApi.originateContract({
+            customerId: regCustomer.uid,
+            serviceModality: activeService.modality,
+            servicePeriodKey: computePeriodKey(activeService.modality),
+            cashPriceCents: Math.round(activeService.priceUsd * 100),
+            installmentCount: regInstallments,
+            dueDates,
+            acceptedByCustomerAt: new Date().toISOString(),
+            idempotencyKey: `POS_CR_${regCustomer.uid}_${Date.now()}`,
+          });
+        } catch {
+          // Fallback to legacy atomic fiado if customer doesn't have Alba Credit profile yet
+          if (!regAccount) throw new Error('El cliente no tiene cuenta de crédito activa.');
+          await registerFiadoAtomic({
+            customerId: regAccount.customerId,
+            modality: activeService.modality,
+            config,
+            actorUid: firebaseUser.uid,
+            actorEmail: firebaseUser.email || '',
+          });
+        }
+        setTodayOps((prev) => [{ id: String(Date.now()), label: `Crédito · ${regCustomer.fullName} (${activeService.name})`, amount: activeService.priceUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
+        setLastReceipt({ customerName: regCustomer.fullName, phone: regCustomer.phone, summary: `Crédito ${activeService.name} (${regInstallments} cuota/s)`, amount: activeService.priceUsd });
+        toast.success('Venta a crédito registrada');
+      } else {
+        const amt = Number(regAbonoAmount);
+        if (!regAccount || !Number.isFinite(amt) || amt <= 0) {
+          throw new Error('Ingresa un monto de abono válido para un cliente con saldo.');
+        }
+        await registerPaymentAtomic({
+          customerId: regAccount.customerId,
+          amount: amt,
+          paymentMethod: regMethod,
+          actorUid: firebaseUser.uid,
+          actorEmail: firebaseUser.email || '',
+          actorRole: effectiveRole,
+          config,
+          notes: 'Abono registrado en caja',
+        });
+        setRegAbonoAmount('');
+        setTodayOps((prev) => [{ id: String(Date.now()), label: `Abono · ${regCustomer.fullName}`, amount: amt, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
+        setLastReceipt({ customerName: regCustomer.fullName, phone: regCustomer.phone, summary: `Abono recibido (${regMethod})`, amount: amt });
+        toast.success('Abono registrado');
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'No se pudo registrar el pago.');
+      toast.error('No se pudo registrar', err instanceof Error ? err.message : '');
     } finally {
-      setBusy(false);
+      setRegBusy(false);
     }
   };
 
-  const handleSendWhatsAppReminder = async (acc: FiadoAccount) => {
-    const evalRes = evaluateDelinquency(acc, config);
-    const concept = acc.activeModality ? getModalityLabel(acc.activeModality) : 'Saldo pendiente de fiado';
-    const { url, message } = buildWhatsAppReminderUrl(
-      acc.customerPhone,
-      acc.customerName,
-      acc.currentDebt,
-      concept,
-      acc.paymentDueDate
-    );
+  const handleSavePromise = async () => {
+    if (!promiseTarget || !online) return;
+    const amt = Number(promiseAmount) || promiseTarget.currentDebt;
+    setPromiseBusy(true);
+    try {
+      await addDoc(collection(db, 'payment_promises'), {
+        customerId: promiseTarget.customerId,
+        customerName: promiseTarget.customerName,
+        promisedDate: promiseDate,
+        promisedAmountUsd: amt,
+        note: promiseNote.trim(),
+        status: 'pendiente',
+        createdBy: firebaseUser.uid,
+        createdByEmail: firebaseUser.email || '',
+        createdAt: new Date().toISOString(),
+      });
+      setPromiseTarget(null);
+      setPromiseNote('');
+      toast.success('Promesa de pago registrada');
+    } catch (err) {
+      toast.error('Error guardando promesa', err instanceof Error ? err.message : '');
+    } finally {
+      setPromiseBusy(false);
+    }
+  };
+
+  const handleRemind = async (acc: FiadoAccount) => {
+    const del = evaluateDelinquency(acc, config);
+    const { url, message } = buildWhatsAppReminderUrl(acc.customerPhone, acc.customerName, acc.currentDebt, 'Saldo pendiente', acc.paymentDueDate);
     try {
       await logCollectionReminder({
         account: acc,
         channel: 'whatsapp',
-        stage: evalRes.stageLabel,
+        stage: del.stageLabel,
         message,
         sentBy: firebaseUser.uid,
       });
       window.open(url, '_blank', 'noopener,noreferrer');
-      setSuccessMsg(`Recordatorio registrado y abierto en WhatsApp para ${acc.customerName}.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'No se pudo registrar el recordatorio.');
+      toast.success('Recordatorio enviado');
+    } catch {
+      toast.error('No se pudo registrar el recordatorio');
     }
   };
 
-  const handleKycDecision = async (uid: string, decision: 'aprobado' | 'rechazado') => {
-    setBusy(true);
-    setErrorMsg(null);
+  const handleCloseShiftRecord = async () => {
+    if (!openShift) return;
     try {
-      await reviewClientVerification({
-        customerId: uid,
-        status: decision,
-        reviewerUid: firebaseUser.uid,
-        reviewerEmail: firebaseUser.email || '',
-        initialLevel: decision === 'aprobado' ? approveInitialLevel : undefined,
-        config,
+      await updateDoc(doc(db, 'cash_shifts', openShift.id), {
+        status: 'cerrada',
+        closedAt: new Date().toISOString(),
       });
-      setInspectKycUid(null);
-      setSuccessMsg(`Verificación marcada como ${decision}.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Error al actualizar verificación.');
-    } finally {
-      setBusy(false);
+      toast.success('Caja cerrada correctamente');
+    } catch {
+      // ignore if already closed
     }
   };
 
-  const inspectUser = inspectKycUid ? users.find((u) => u.uid === inspectKycUid) : null;
-  const inspectVerification = inspectKycUid ? verifications[inspectKycUid] : null;
+  const bottomItems = [
+    { id: 'inicio' as const, label: 'Inicio', icon: Home },
+    { id: 'clientes' as const, label: 'Clientes', icon: Users },
+    { id: 'registrar' as const, label: 'Registrar', icon: Plus, elevated: true },
+    { id: 'cobros' as const, label: 'Cobros', icon: Bell, dot: overdueAccounts.length > 0 },
+    { id: 'turno' as const, label: 'Turno', icon: ClipboardCheck },
+  ];
 
   return (
-    <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <main className="mx-auto max-w-5xl space-y-5 px-4 pb-28 pt-5 sm:px-6 md:pb-10">
+      <div className="hidden items-center justify-between gap-3 md:flex">
         <div>
-          <h1 className="text-2xl font-extrabold text-white">Panel Operativo · Caja y Fiados</h1>
-          <p className="text-xs text-slate-400">
-            Registro de asistencias fiadas, cobros/abonos, validación KYC y recordatorios del día.
-          </p>
+          <Badge tone={openShift ? 'success' : 'warning'}>
+            {openShift ? `Caja abierta · Fondo ${formatMoney(openShift.openingFloatUsd)}` : 'Caja cerrada'}
+          </Badge>
+          <h1 className="mt-1 text-2xl font-extrabold text-white">Caja y Recepción</h1>
         </div>
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-2.5 text-right">
-          <p className="text-[11px] text-slate-400">Límite global del gimnasio ({config.globalCreditPercent}%)</p>
-          <p className="text-sm font-bold text-white tabular-nums">
-            {formatMoney(totalDebt)}{' '}
-            <span className="text-xs font-normal text-slate-400">/ {formatMoney(globalCap)}</span>
-          </p>
-        </div>
+        <Tabs items={bottomItems.map((b) => ({ id: b.id, label: b.label }))} active={tab} onChange={setTab} />
       </div>
 
-      {successMsg && (
-        <div className="flex items-center gap-2 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-          <span>{successMsg}</span>
-        </div>
-      )}
-
-      {errorMsg && (
-        <div role="alert" className="flex items-center gap-2 rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
-          <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
-          <span>{errorMsg}</span>
-        </div>
-      )}
-
-      {/* Quick Action Forms */}
-      <div className="grid gap-6 lg:grid-cols-2">
-        {/* Register Fiado */}
-        <form
-          onSubmit={handleRegisterFiado}
-          className="rounded-3xl border border-slate-800 bg-slate-900/70 p-5 space-y-4"
-        >
-          <div className="flex items-center gap-2">
-            <PlusCircle className="h-5 w-5 text-orange-400" />
-            <h2 className="text-base font-bold text-white">Registrar sesión o plan fiado</h2>
-          </div>
-
-          <div>
-            <label className="mb-1.5 block text-xs font-semibold text-slate-300">Cliente</label>
-            <select
-              value={selectedCustomerId}
-              onChange={(e) => setSelectedCustomerId(e.target.value)}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white focus:border-orange-500 focus:outline-none"
-            >
-              <option value="">Selecciona un cliente...</option>
-              {accounts.map((a) => (
-                <option key={a.customerId} value={a.customerId}>
-                  {a.customerName} · Disp: {formatMoney(a.availableCredit)} · Deuda: {formatMoney(a.currentDebt)}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="grid grid-cols-3 gap-2">
-            {(
-              [
-                { id: 'sesion', label: 'Sesión', price: config.sessionPrice, enabled: true },
-                { id: 'semana', label: 'Semana', price: config.weekPrice, enabled: config.allowWeeklyOnCredit },
-                { id: 'mensualidad', label: 'Mensual', price: config.monthPrice, enabled: config.allowMonthlyOnCredit },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                disabled={!opt.enabled}
-                onClick={() => setFiadoModality(opt.id)}
-                className={`rounded-xl border p-3 text-left transition disabled:opacity-40 ${
-                  fiadoModality === opt.id
-                    ? 'border-orange-500 bg-orange-500/15 text-white'
-                    : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700'
-                }`}
-              >
-                <p className="text-xs font-bold">{opt.label}</p>
-                <p className="mt-0.5 text-sm font-extrabold text-orange-300 tabular-nums">
-                  {formatMoney(opt.price)}
-                </p>
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="submit"
-            disabled={busy || !selectedCustomerId}
-            className="w-full rounded-xl bg-orange-500 py-3 text-xs font-bold text-slate-950 transition hover:bg-orange-400 disabled:opacity-50"
-          >
-            {busy ? 'Validando límites...' : 'Autorizar y registrar fiado'}
-          </button>
-        </form>
-
-        {/* Register Payment */}
-        <form
-          onSubmit={handleRegisterPayment}
-          className="rounded-3xl border border-slate-800 bg-slate-900/70 p-5 space-y-4"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <DollarSign className="h-5 w-5 text-emerald-400" />
-              <h2 className="text-base font-bold text-white">Registrar pago o abono</h2>
+      {/* TAB 1: INICIO */}
+      {tab === 'inicio' && (
+        <div className="animate-alba-tab space-y-4">
+          <Card className="flex flex-wrap items-center justify-between gap-4 border-orange-500/30 bg-orange-500/10">
+            <div>
+              <Badge tone={openShift ? 'success' : 'warning'}>
+                {openShift ? 'Caja abierta' : 'Caja cerrada'}
+              </Badge>
+              <h2 className="mt-1.5 text-lg font-extrabold text-white">
+                {openShift ? `Turno iniciado con ${formatMoney(openShift.openingFloatUsd)}` : 'Abre tu caja para iniciar turno'}
+              </h2>
+              <p className="text-xs text-[#94a3b8]">Fecha operativa: {formatShortDate(today)}</p>
             </div>
-            {selectedAccount && selectedAccount.currentDebt > 0 && (
-              <button
-                type="button"
-                onClick={() => setPaymentAmount(selectedAccount.currentDebt.toFixed(2))}
-                className="rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/25"
-              >
-                Cobrar total ({formatMoney(selectedAccount.currentDebt)})
-              </button>
+            {!openShift ? (
+              <Button variant="primary" onClick={() => setOpenShiftModal(true)}>
+                <Wallet className="h-4 w-4" />
+                <span>Abrir caja</span>
+              </Button>
+            ) : (
+              <Button variant="primary" onClick={() => setTab('registrar')}>
+                <Plus className="h-4 w-4" />
+                <span>Nueva venta / abono</span>
+              </Button>
             )}
+          </Card>
+
+          <div className="grid gap-3 sm:grid-cols-3">
+            <StatCard label="Cuentas vencidas" value={String(overdueAccounts.length)} tone={overdueAccounts.length > 0 ? 'rose' : 'default'} onClick={() => { setTab('cobros'); setCobrosSubTab('vencidos'); }} />
+            <StatCard label="Vencen hoy" value={String(dueTodayAccounts.length)} tone="orange" onClick={() => { setTab('cobros'); setCobrosSubTab('hoy'); }} />
+            <StatCard label="KYC por validar" value={String(pendingKycCount)} onClick={() => { setTab('clientes'); setClientChip('kyc'); }} />
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label className="mb-1.5 block text-xs font-semibold text-slate-300">Monto recibido ($)</label>
-              <input
-                type="number"
-                step="0.01"
-                min="0.01"
-                value={paymentAmount}
-                onChange={(e) => setPaymentAmount(e.target.value)}
-                placeholder="Ej. 3.00"
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white tabular-nums focus:border-emerald-500 focus:outline-none"
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-semibold text-slate-300">Método de pago</label>
-              <select
-                value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
-              >
-                <option value="efectivo">Efectivo ($)</option>
-                <option value="pago_movil">Pago Móvil</option>
-                <option value="zelle">Zelle</option>
-                <option value="transferencia">Transferencia</option>
-                <option value="binance">Binance</option>
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1.5 block text-xs font-semibold text-slate-300">Referencia / nota (opcional)</label>
-            <input
-              type="text"
-              maxLength={200}
-              value={paymentNotes}
-              onChange={(e) => setPaymentNotes(e.target.value)}
-              placeholder="Ej. Ref. 4829 · Pago completo"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={busy || !selectedCustomerId || !paymentAmount}
-            className="w-full rounded-xl bg-emerald-500 py-3 text-xs font-bold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
-          >
-            {busy ? 'Procesando cobro...' : 'Registrar pago y generar recibo'}
-          </button>
-        </form>
-      </div>
-
-      {/* Pending KYC Verifications */}
-      {pendingKycUsers.length > 0 && (
-        <section className="rounded-3xl border border-amber-500/30 bg-amber-500/5 p-5">
-          <h2 className="flex items-center gap-2 text-sm font-bold text-amber-300">
-            <UserCheck className="h-4 w-4" />
-            Clientes pendientes por verificación de identidad ({pendingKycUsers.length})
-          </h2>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {pendingKycUsers.map((u) => (
-              <div
-                key={u.uid}
-                className="flex items-center justify-between rounded-2xl border border-slate-800 bg-slate-900/80 p-3.5"
-              >
-                <div>
-                  <p className="text-sm font-bold text-white">{u.fullName}</p>
-                  <p className="text-xs text-slate-400">ID {u.idNumber} · {u.phone}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setInspectKycUid(u.uid)}
-                  className="inline-flex items-center gap-1 rounded-xl bg-amber-500/20 px-3 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500/30"
-                >
-                  <Eye className="h-3.5 w-3.5" />
-                  <span>Revisar</span>
-                </button>
+          <Card className="space-y-3">
+            <h3 className="text-sm font-extrabold text-white">Tus operaciones de hoy ({todayOps.length})</h3>
+            {todayOps.length === 0 ? (
+              <p className="text-xs text-[#94a3b8]">Aún no registras cobros o ventas en esta sesión.</p>
+            ) : (
+              <div className="space-y-2">
+                {todayOps.map((op) => (
+                  <div key={op.id} className="flex items-center justify-between rounded-xl border border-[#1e293b] bg-[#090b10] px-3.5 py-2.5 text-xs">
+                    <span><strong className="text-white">{op.label}</strong> · {op.time}</span>
+                    <strong className="text-emerald-400 tabular-nums">{formatMoney(op.amount)}</strong>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </section>
+            )}
+          </Card>
+        </div>
       )}
 
-      {/* Overdue & Due Today Reminders */}
-      <section className="rounded-3xl border border-slate-800 bg-slate-900/60 p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-base font-bold text-white">Cuentas de clientes y cobranza del día</h2>
-          <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
+      {/* TAB 2: CLIENTES */}
+      {tab === 'clientes' && (
+        <div className="animate-alba-tab space-y-4">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-slate-500" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar cliente..."
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2 pl-9 pr-3 text-xs text-white focus:border-orange-500 focus:outline-none"
+              placeholder="Buscar por nombre, cédula o teléfono..."
+              className="min-h-[48px] w-full rounded-[14px] border border-[#334155] bg-[#0f172a] pl-10 pr-4 text-sm text-white"
             />
           </div>
-        </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-800 text-slate-400">
-                <th className="pb-3 font-semibold">Cliente</th>
-                <th className="pb-3 font-semibold">Nivel</th>
-                <th className="pb-3 font-semibold">Deuda / Límite</th>
-                <th className="pb-3 font-semibold">Vencimiento</th>
-                <th className="pb-3 font-semibold">Estado</th>
-                <th className="pb-3 text-right font-semibold">Acciones</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
-              {filteredAccounts.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="py-6 text-center text-slate-400">
-                    No hay clientes registrados todavía.
-                  </td>
-                </tr>
-              ) : (
-                filteredAccounts.map((acc) => {
-                  const del = evaluateDelinquency(acc, config);
-                  return (
-                    <tr key={acc.customerId} className="hover:bg-slate-800/30">
-                      <td className="py-3">
-                        <p className="font-bold text-white">{acc.customerName}</p>
-                        <p className="text-[11px] text-slate-400">{acc.customerPhone || acc.customerEmail}</p>
-                      </td>
-                      <td className="py-3 text-slate-300">{getLevelLabel(acc.reliabilityLevel)}</td>
-                      <td className="py-3 tabular-nums">
-                        <span className="font-bold text-white">{formatMoney(acc.currentDebt)}</span>
-                        <span className="text-slate-500"> / {formatMoney(acc.creditLimit)}</span>
-                      </td>
-                      <td className="py-3 text-slate-300 tabular-nums">
-                        {formatShortDate(acc.paymentDueDate)}
-                      </td>
-                      <td className="py-3">
-                        <span className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${del.badgeClass}`}>
-                          {del.stageLabel}
-                        </span>
-                      </td>
-                      <td className="py-3 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedCustomerId(acc.customerId)}
-                            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:border-orange-500"
-                          >
-                            Seleccionar
-                          </button>
-                          {acc.currentDebt > 0 && acc.customerPhone && (
-                            <button
-                              type="button"
-                              onClick={() => handleSendWhatsAppReminder(acc)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/25"
-                            >
-                              <MessageCircle className="h-3.5 w-3.5" />
-                              <span>WhatsApp</span>
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-        {overdueOrDueAccounts.length > 0 && (
-          <p className="mt-3 text-[11px] text-amber-300">
-            Hay {overdueOrDueAccounts.length} cuenta(s) por vencer o vencidas hoy que requieren seguimiento.
-          </p>
-        )}
-      </section>
-
-      {/* KYC Inspection Modal */}
-      {inspectKycUid && inspectUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-lg rounded-3xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-extrabold text-white">Validar identidad del cliente</h3>
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                { id: 'todos', label: 'Todos' },
+                { id: 'al_dia', label: 'Al día' },
+                { id: 'por_vencer', label: 'Por vencer' },
+                { id: 'vencidos', label: 'Vencidos' },
+                { id: 'kyc', label: `KYC pendiente (${pendingKycCount})` },
+              ] as const
+            ).map((c) => (
               <button
+                key={c.id}
                 type="button"
-                onClick={() => setInspectKycUid(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                onClick={() => setClientChip(c.id)}
+                className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
+                  clientChip === c.id ? 'bg-[#f97316] text-slate-950' : 'border border-[#1e293b] bg-[#0f172a] text-slate-300'
+                }`}
               >
-                <X className="h-5 w-5" />
+                {c.label}
               </button>
-            </div>
-            <div className="mt-3 space-y-1 text-xs text-slate-300">
-              <p><strong className="text-white">Nombre:</strong> {inspectUser.fullName}</p>
-              <p><strong className="text-white">Cédula:</strong> {inspectUser.idNumber}</p>
-              <p><strong className="text-white">Teléfono:</strong> {inspectUser.phone}</p>
-              <p><strong className="text-white">Correo:</strong> {inspectUser.email}</p>
-            </div>
-            <div className="mt-4 grid grid-cols-2 gap-3">
-              <div>
-                <p className="mb-1 text-[11px] font-semibold text-slate-400">Selfie de rostro</p>
-                {inspectVerification?.selfieDataUrl ? (
-                  <img
-                    src={inspectVerification.selfieDataUrl}
-                    alt="Selfie"
-                    className="h-44 w-full rounded-2xl border border-slate-700 object-cover"
-                  />
-                ) : (
-                  <div className="flex h-44 items-center justify-center rounded-2xl border border-slate-800 text-xs text-slate-500">
-                    Sin foto
-                  </div>
-                )}
-              </div>
-              <div>
-                <p className="mb-1 text-[11px] font-semibold text-slate-400">Cédula (opcional)</p>
-                {inspectVerification?.idCardDataUrl ? (
-                  <img
-                    src={inspectVerification.idCardDataUrl}
-                    alt="Cédula"
-                    className="h-44 w-full rounded-2xl border border-slate-700 object-cover"
-                  />
-                ) : (
-                  <div className="flex h-44 items-center justify-center rounded-2xl border border-slate-800 text-xs text-slate-500">
-                    No adjuntada
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="mt-4">
-              <label className="mb-1 block text-xs font-semibold text-slate-300">
-                Nivel inicial al aprobar
-              </label>
-              <select
-                value={approveInitialLevel}
-                onChange={(e) => setApproveInitialLevel(e.target.value as ReliabilityLevel)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-              >
-                <option value="nuevo">Nuevo ($0 — recomendado para clientes nuevos)</option>
-                <option value="basico">Básico ({formatMoney(config.limits.basico)} — cliente conocido)</option>
-                <option value="confiable">Confiable ({formatMoney(config.limits.confiable)})</option>
-              </select>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => handleKycDecision(inspectKycUid, 'rechazado')}
-                className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs font-bold text-rose-300 hover:bg-rose-500/20"
-              >
-                Rechazar
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => handleKycDecision(inspectKycUid, 'aprobado')}
-                className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
-              >
-                Aprobar cliente
-              </button>
-            </div>
+            ))}
           </div>
+
+          {filteredClients.length === 0 ? (
+            <EmptyState title="Sin clientes" description="No hay clientes que coincidan con este filtro." />
+          ) : (
+            <div className="space-y-2.5">
+              {filteredClients.slice(0, 30).map((u) => {
+                const acc = accountByUid[u.uid];
+                const del = acc ? evaluateDelinquency(acc, config) : { overdueDays: 0 };
+                return (
+                  <Card key={u.uid} onClick={() => setSelectedClient(u)} className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-extrabold text-white">{u.fullName}</p>
+                      <p className="text-xs text-[#94a3b8]">{u.idNumber} · {u.phone}</p>
+                    </div>
+                    <div className="text-right tabular-nums">
+                      <p className="text-sm font-extrabold text-orange-300">
+                        {acc && acc.currentDebt > 0 ? `Debe ${formatMoney(acc.currentDebt)}` : 'Al día'}
+                      </p>
+                      {u.verificationStatus === 'pendiente' ? (
+                        <Badge tone="warning" className="mt-1">KYC pendiente</Badge>
+                      ) : del.overdueDays > 0 ? (
+                        <Badge tone="danger" className="mt-1">{del.overdueDays}d atraso</Badge>
+                      ) : null}
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Verificaciones bancarias */}
-      <StaffBankVerificationPanel />
+      {/* TAB 3: REGISTRAR (POS rápido en pocos toques) */}
+      {tab === 'registrar' && (
+        <div className="animate-alba-tab space-y-4">
+          {lastReceipt ? (
+            <Card className="space-y-4 text-center">
+              <CheckCircle2 className="mx-auto h-12 w-12 text-emerald-400" />
+              <h2 className="text-lg font-extrabold text-white">Operación registrada</h2>
+              <p className="text-sm text-[#94a3b8]">
+                {lastReceipt.customerName} · {lastReceipt.summary} · <strong className="text-white">{formatMoney(lastReceipt.amount)}</strong>
+              </p>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <a
+                  href={`https://wa.me/${lastReceipt.phone.replace(/\D/g, '')}?text=${encodeURIComponent(`Hola ${lastReceipt.customerName}, confirmamos tu operación en Alba Fitness: ${lastReceipt.summary} por ${formatMoney(lastReceipt.amount)}. ¡Gracias!`)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="press-scale flex min-h-[48px] items-center justify-center gap-2 rounded-[14px] border border-emerald-500/40 bg-emerald-500/15 text-sm font-bold text-emerald-200"
+                >
+                  <MessageCircle className="h-4 w-4" />
+                  <span>Enviar recibo por WhatsApp</span>
+                </a>
+                <Button variant="primary" onClick={() => setLastReceipt(null)}>
+                  Nueva venta
+                </Button>
+              </div>
+            </Card>
+          ) : (
+            <Card className="space-y-4">
+              <Tabs
+                items={[
+                  { id: 'contado', label: 'Venta contado' },
+                  { id: 'credito', label: 'Venta crédito' },
+                  { id: 'abono', label: 'Abono' },
+                ]}
+                active={regMode}
+                onChange={setRegMode}
+              />
 
-      {/* Cierre de turno operativo */}
-      <ShiftClosingPanel />
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-slate-300">Cliente *</label>
+                <select
+                  value={regCustomerUid}
+                  onChange={(e) => setRegCustomerUid(e.target.value)}
+                  className="min-h-[48px] w-full rounded-[14px] border border-[#334155] bg-[#090b10] px-3 text-sm text-white"
+                >
+                  <option value="">Selecciona un cliente...</option>
+                  {users.map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      {u.fullName} ({u.idNumber})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {regMode !== 'abono' ? (
+                <>
+                  <div>
+                    <p className="mb-2 text-xs font-semibold text-slate-300">Catálogo de servicios (precio oficial fijo)</p>
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                      {services.map((svc) => (
+                        <button
+                          key={svc.id}
+                          type="button"
+                          onClick={() => setRegServiceId(svc.id)}
+                          className={`press-scale rounded-2xl border p-3.5 text-left transition ${
+                            activeService.id === svc.id
+                              ? 'border-[#f97316] bg-orange-500/15 text-white'
+                              : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                          }`}
+                        >
+                          <p className="text-xs font-bold">{svc.name}</p>
+                          <p className="mt-1 text-base font-extrabold text-orange-300 tabular-nums">{formatMoney(svc.priceUsd)}</p>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {regMode === 'credito' && (
+                    <div className="grid grid-cols-3 gap-2">
+                      {[1, 2, 3].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setRegInstallments(n)}
+                          className={`min-h-[44px] rounded-xl border text-xs font-bold ${
+                            regInstallments === n ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                          }`}
+                        >
+                          {n} cuota{n > 1 ? 's' : ''}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <MoneyInput
+                  label={`Monto del abono (deuda actual: ${formatMoney(regAccount?.currentDebt || 0)})`}
+                  value={regAbonoAmount}
+                  onChange={setRegAbonoAmount}
+                />
+              )}
+
+              {regMode !== 'credito' && (
+                <div>
+                  <p className="mb-2 text-xs font-semibold text-slate-300">Método de pago</p>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'efectivo', label: 'Efectivo' },
+                        { id: 'pago_movil', label: 'Pago móvil' },
+                        { id: 'transferencia', label: 'Transferencia' },
+                        { id: 'zelle', label: 'Divisas / Zelle' },
+                        { id: 'binance', label: 'Punto / Otros' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setRegMethod(m.id)}
+                        className={`min-h-[42px] rounded-xl border text-xs font-bold ${
+                          regMethod === m.id ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <Button
+                variant="primary"
+                loading={regBusy}
+                disabled={!online || !regCustomerUid}
+                onClick={handleQuickRegister}
+                className="w-full"
+              >
+                Confirmar {regMode === 'contado' ? `(${formatMoney(activeService.priceUsd)})` : regMode === 'credito' ? 'venta a crédito' : 'abono'}
+              </Button>
+            </Card>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: COBROS */}
+      {tab === 'cobros' && (
+        <div className="animate-alba-tab space-y-4">
+          <Tabs
+            items={[
+              { id: 'vencidos', label: 'Vencidos', badge: overdueAccounts.length },
+              { id: 'hoy', label: 'Hoy', badge: dueTodayAccounts.length },
+              { id: 'proximos', label: 'Próximos', badge: upcomingAccounts.length },
+              { id: 'verificar', label: 'Por verificar' },
+            ]}
+            active={cobrosSubTab}
+            onChange={setCobrosSubTab}
+          />
+
+          {cobrosSubTab === 'verificar' ? (
+            <StaffBankVerificationPanel />
+          ) : (
+            (() => {
+              const list =
+                cobrosSubTab === 'vencidos'
+                  ? overdueAccounts
+                  : cobrosSubTab === 'hoy'
+                    ? dueTodayAccounts
+                    : upcomingAccounts;
+              if (list.length === 0) {
+                return <EmptyState title="Sin cuentas en esta lista" description="No hay cobros pendientes en esta categoría." />;
+              }
+              return (
+                <div className="space-y-2.5">
+                  {list.map((acc) => (
+                    <Card key={acc.customerId} className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs">
+                        <p className="text-sm font-extrabold text-white">{acc.customerName}</p>
+                        <p className="text-[#94a3b8]">
+                          Debe <strong className="text-orange-300 tabular-nums">{formatMoney(acc.currentDebt)}</strong> · Vence {formatShortDate(acc.paymentDueDate)}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => {
+                            setRegCustomerUid(acc.customerId);
+                            setRegMode('abono');
+                            setRegAbonoAmount(String(acc.currentDebt));
+                            setTab('registrar');
+                          }}
+                        >
+                          Cobrar
+                        </Button>
+                        <Button size="sm" variant="secondary" onClick={() => handleRemind(acc)}>
+                          Recordar
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setPromiseTarget(acc);
+                            setPromiseAmount(String(acc.currentDebt));
+                          }}
+                        >
+                          Promesa
+                        </Button>
+                      </div>
+                    </Card>
+                  ))}
+                </div>
+              );
+            })()
+          )}
+        </div>
+      )}
+
+      {/* TAB 5: TURNO */}
+      {tab === 'turno' && (
+        <div className="animate-alba-tab space-y-4">
+          {openShift && (
+            <Card className="flex flex-wrap items-center justify-between gap-3 border-emerald-500/30 bg-emerald-500/10">
+              <div className="text-xs">
+                <Badge tone="success">Turno abierto</Badge>
+                <p className="mt-1 text-sm font-bold text-white">Fondo inicial: {formatMoney(openShift.openingFloatUsd)}</p>
+              </div>
+              <Button size="sm" variant="secondary" onClick={handleCloseShiftRecord}>
+                Marcar caja como cerrada
+              </Button>
+            </Card>
+          )}
+          <ShiftClosingPanel />
+        </div>
+      )}
+
+      {/* Client Quick Sheet */}
+      <BottomSheet
+        open={selectedClient !== null}
+        onClose={() => setSelectedClient(null)}
+        title={selectedClient?.fullName || 'Cliente'}
+      >
+        {selectedClient && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 space-y-1">
+              <p><strong>Cédula:</strong> {selectedClient.idNumber}</p>
+              <p><strong>Teléfono:</strong> {selectedClient.phone}</p>
+              <p><strong>KYC:</strong> <span className="uppercase">{selectedClient.verificationStatus}</span></p>
+              <p><strong>Deuda actual:</strong> {formatMoney(accountByUid[selectedClient.uid]?.currentDebt || 0)}</p>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => {
+                  setRegCustomerUid(selectedClient.uid);
+                  setRegMode('contado');
+                  setSelectedClient(null);
+                  setTab('registrar');
+                }}
+              >
+                Registrar venta
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setRegCustomerUid(selectedClient.uid);
+                  setRegMode('abono');
+                  setSelectedClient(null);
+                  setTab('registrar');
+                }}
+              >
+                Cobrar abono
+              </Button>
+            </div>
+            {selectedClient.verificationStatus === 'pendiente' && (
+              <div className="grid grid-cols-2 gap-2 border-t border-[#1e293b] pt-3">
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onClick={async () => {
+                    await reviewClientVerification({
+                      customerId: selectedClient.uid,
+                      status: 'rechazado',
+                      reviewerUid: firebaseUser.uid,
+                      reviewerEmail: firebaseUser.email || '',
+                      config,
+                    });
+                    toast.info('KYC rechazado');
+                    setSelectedClient(null);
+                  }}
+                >
+                  Rechazar KYC
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={async () => {
+                    await reviewClientVerification({
+                      customerId: selectedClient.uid,
+                      status: 'aprobado',
+                      reviewerUid: firebaseUser.uid,
+                      reviewerEmail: firebaseUser.email || '',
+                      config,
+                    });
+                    toast.success('Identidad aprobada');
+                    setSelectedClient(null);
+                  }}
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  <span>Aprobar KYC</span>
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+      </BottomSheet>
+
+      {/* Open Cash Shift Modal */}
+      <Modal open={openShiftModal} onClose={() => setOpenShiftModal(false)} title="Abrir caja del turno">
+        <div className="space-y-4">
+          <MoneyInput label="Fondo inicial en caja (USD)" value={openingFloat} onChange={setOpeningFloat} />
+          <Button variant="primary" loading={openingBusy} disabled={!online} onClick={handleOpenShift} className="w-full">
+            Confirmar apertura de caja
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Payment Promise Modal */}
+      <Modal open={promiseTarget !== null} onClose={() => setPromiseTarget(null)} title="Registrar promesa de pago">
+        <div className="space-y-4">
+          <p className="text-xs text-[#94a3b8]">
+            Cliente: <strong className="text-white">{promiseTarget?.customerName}</strong>
+          </p>
+          <Input label="Fecha prometida" type="date" value={promiseDate} onChange={(e) => setPromiseDate(e.target.value)} />
+          <MoneyInput label="Monto prometido (USD)" value={promiseAmount} onChange={setPromiseAmount} />
+          <Input label="Nota (opcional)" value={promiseNote} onChange={(e) => setPromiseNote(e.target.value)} placeholder="Ej. Paga al cobrar el viernes" />
+          <Button variant="primary" loading={promiseBusy} disabled={!online} onClick={handleSavePromise} className="w-full">
+            Guardar promesa
+          </Button>
+        </div>
+      </Modal>
+
+      <CoachMark open={coachOpen} steps={STAFF_COACH_STEPS} onFinish={finishCoach} />
+      <BottomNav items={bottomItems} active={tab} onChange={setTab} />
     </main>
   );
 };

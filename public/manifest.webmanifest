@@ -1,0 +1,10 @@
+{
+  "name": "Alba Finance · Alba Fitness",
+  "short_name": "Alba Finance",
+  "description": "Crédito inteligente, caja y finanzas para Alba Fitness",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090b10",
+  "theme_color": "#f97316",
+  "orientation": "portrait-primary"
+}

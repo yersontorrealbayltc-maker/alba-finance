@@ -751,29 +751,46 @@ export function createAlbaCreditRouter(options = {}) {
           throw new Error('No se puede confirmar un pago rechazado.');
         }
 
-        const instRef = adminDb.collection('credit_installments').doc(report.installmentId);
-        const contractRef = adminDb.collection('credit_contracts').doc(report.contractId);
+        const targetIds =
+          Array.isArray(report.installmentIds) && report.installmentIds.length > 0
+            ? report.installmentIds
+            : [report.installmentId];
+
+        const instRefs = targetIds.map((id) => adminDb.collection('credit_installments').doc(id));
         const profileRef = adminDb.collection('credit_profiles').doc(report.customerId);
         const exposureRef = adminDb.collection('gym_exposure').doc('summary');
         const lockRef = adminDb.collection('payment_reference_locks').doc(
           report.referenceFingerprint || refFingerprint(report.originBank, report.referenceNumber)
         );
-        const [instSnap, contractSnap, profileSnap, exposureSnap] = await Promise.all([
-          tx.get(instRef),
-          tx.get(contractRef),
+        const [instSnaps, profileSnap, exposureSnap] = await Promise.all([
+          Promise.all(instRefs.map((r) => tx.get(r))),
           tx.get(profileRef),
           tx.get(exposureRef),
         ]);
 
-        const inst = instSnap.data();
-        const contract = contractSnap.data();
+        const instList = instSnaps
+          .map((s) => (s.exists ? { id: s.id, ...s.data() } : null))
+          .filter(Boolean)
+          .sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
+        if (instList.length === 0) throw new Error('Cuota(s) no encontrada(s).');
+
+        const uniqueContractIds = Array.from(new Set(instList.map((i) => i.contractId)));
+        const contractSnaps = await Promise.all(
+          uniqueContractIds.map((cid) => tx.get(adminDb.collection('credit_contracts').doc(cid)))
+        );
+        const contractMap = new Map();
+        contractSnaps.forEach((s) => {
+          if (s.exists) contractMap.set(s.id, { ...s.data() });
+        });
+
         const profile = profileSnap.data();
+        const totalRemainingAcrossTargets = instList.reduce((sum, i) => sum + Number(i.remainingUsdCents || 0), 0);
 
         const usdToApply = Number.isInteger(Number(confirmedUsdCents))
           ? Number(confirmedUsdCents)
           : report.expectedAmountUsdCents;
-        if (usdToApply <= 0 || usdToApply > inst.remainingUsdCents) {
-          throw new Error('Monto confirmado inválido respecto al saldo de la cuota.');
+        if (usdToApply <= 0 || usdToApply > totalRemainingAcrossTargets) {
+          throw new Error('Monto confirmado inválido respecto al saldo de la(s) cuota(s).');
         }
 
         const currentExposure = exposureSnap.exists ? Number(exposureSnap.data().totalUsedCreditCents || 0) : 0;
@@ -782,14 +799,64 @@ export function createAlbaCreditRouter(options = {}) {
           updatedAt: now,
         });
 
-        const nextInstRem = inst.remainingUsdCents - usdToApply;
-        const isPartial = nextInstRem > 0;
+        let remainingToAllocate = usdToApply;
         const paidDateOnly = now.slice(0, 10);
-        const wasOnTime = paidDateOnly <= inst.dueDate;
-        const wasEarly = paidDateOnly < inst.dueDate;
+        let punctualCount = 0;
+        let earlyCount = 0;
+        let lateCount = 0;
+        let anyPartial = false;
 
-        const nextContractRem = Math.max(0, contract.remainingUsdCents - usdToApply);
-        const contractCompleted = nextContractRem === 0;
+        for (const inst of instList) {
+          if (remainingToAllocate <= 0) break;
+          const alloc = Math.min(remainingToAllocate, Number(inst.remainingUsdCents || 0));
+          if (alloc <= 0) continue;
+          remainingToAllocate -= alloc;
+
+          const nextInstRem = inst.remainingUsdCents - alloc;
+          const instPartial = nextInstRem > 0;
+          if (instPartial) anyPartial = true;
+
+          const wasOnTime = paidDateOnly <= inst.dueDate;
+          const wasEarly = paidDateOnly < inst.dueDate;
+          if (!instPartial) {
+            if (wasOnTime) {
+              punctualCount += 1;
+              if (wasEarly) earlyCount += 1;
+            } else {
+              lateCount += 1;
+            }
+          }
+
+          const propVes = Math.round((report.reportedAmountVesCents * alloc) / usdToApply);
+          tx.update(adminDb.collection('credit_installments').doc(inst.id), {
+            paidUsdCents: inst.paidUsdCents + alloc,
+            remainingUsdCents: nextInstRem,
+            status: instPartial ? 'pendiente' : 'pagada',
+            paidAt: instPartial ? inst.paidAt || null : now,
+            confirmedRateBcv: report.appliedBcvRate,
+            confirmedRateDate: report.appliedBcvEffectiveDate,
+            confirmedAmountVesCents: (inst.confirmedAmountVesCents || 0) + propVes,
+          });
+
+          const c = contractMap.get(inst.contractId);
+          if (c) {
+            c.paidUsdCents = Number(c.paidUsdCents || 0) + alloc;
+            c.remainingUsdCents = Math.max(0, Number(c.remainingUsdCents || 0) - alloc);
+            c.status = c.remainingUsdCents === 0 ? 'saldado' : c.status;
+          }
+        }
+
+        let completedCreditsDelta = 0;
+        for (const [cid, c] of contractMap.entries()) {
+          if (c.remainingUsdCents === 0) completedCreditsDelta += 1;
+          tx.update(adminDb.collection('credit_contracts').doc(cid), {
+            paidUsdCents: c.paidUsdCents,
+            remainingUsdCents: c.remainingUsdCents,
+            status: c.status,
+          });
+        }
+
+        const isPartial = anyPartial || usdToApply < report.expectedAmountUsdCents;
         const nextStatus = isPartial ? 'PARTIAL' : 'CONFIRMED';
 
         tx.update(reportRef, {
@@ -805,33 +872,18 @@ export function createAlbaCreditRouter(options = {}) {
           updatedAt: now,
         });
 
-        tx.update(instRef, {
-          paidUsdCents: inst.paidUsdCents + usdToApply,
-          remainingUsdCents: nextInstRem,
-          status: isPartial ? 'pendiente' : 'pagada',
-          paidAt: isPartial ? inst.paidAt || null : now,
-          confirmedRateBcv: report.appliedBcvRate,
-          confirmedRateDate: report.appliedBcvEffectiveDate,
-          confirmedAmountVesCents: (inst.confirmedAmountVesCents || 0) + report.reportedAmountVesCents,
-        });
-
-        tx.update(contractRef, {
-          paidUsdCents: contract.paidUsdCents + usdToApply,
-          remainingUsdCents: nextContractRem,
-          status: contractCompleted ? 'saldado' : contract.status,
-        });
-
-        const pointsDelta = wasOnTime
-          ? rules.pointsPerPunctualPayment + (wasEarly ? rules.bonusPointsEarlyPayment : 0)
-          : -rules.penaltyPointsLatePayment;
+        const pointsDelta =
+          punctualCount * rules.pointsPerPunctualPayment +
+          earlyCount * rules.bonusPointsEarlyPayment -
+          lateCount * rules.penaltyPointsLatePayment;
         const nextUsed = Math.max(0, profile.usedCreditCents - usdToApply);
         const draftProfile = {
           ...profile,
           points: Math.max(0, profile.points + pointsDelta),
           usedCreditCents: nextUsed,
-          punctualPayments: wasOnTime ? profile.punctualPayments + 1 : profile.punctualPayments,
-          latePayments: wasOnTime ? profile.latePayments : profile.latePayments + 1,
-          completedCredits: contractCompleted ? profile.completedCredits + 1 : profile.completedCredits,
+          punctualPayments: profile.punctualPayments + punctualCount,
+          latePayments: profile.latePayments + lateCount,
+          completedCredits: profile.completedCredits + completedCreditsDelta,
           lastReviewedAt: now,
         };
         const nextTier = evaluateTierProgression(draftProfile, rules);
@@ -877,7 +929,7 @@ export function createAlbaCreditRouter(options = {}) {
           amountUsdCents: usdToApply,
           amountVesCents: report.reportedAmountVesCents,
           bcvRateSnapshot: report.appliedBcvRate,
-          description: `Pago bancario confirmado ref. ${report.referenceNumber} @ BCV ${report.appliedBcvRate}`,
+          description: `Pago bancario confirmado (${instList.length} cuota/s) ref. ${report.referenceNumber} @ BCV ${report.appliedBcvRate}`,
           actorUid: req.albaAuth.uid,
           createdAt: now,
         });
@@ -887,20 +939,20 @@ export function createAlbaCreditRouter(options = {}) {
           actorEmail: req.albaAuth.email,
           action: 'CONFIRM_PAYMENT_REPORT',
           targetId: reportId,
-          details: `Confirmado $${(usdToApply / 100).toFixed(2)} USD (ref ${report.referenceNumber}) · Nivel ${nextTier}`,
+          details: `Confirmado $${(usdToApply / 100).toFixed(2)} USD en ${instList.length} cuota(s) (ref ${report.referenceNumber}) · Nivel ${nextTier}`,
           createdAt: now,
         });
 
         tx.set(adminDb.collection('notifications').doc(), {
           recipientUid: report.customerId,
           title: isPartial ? 'Abono parcial confirmado' : 'Pago bancario confirmado',
-          body: `Se confirmó tu pago ref. ${report.referenceNumber} por $${(usdToApply / 100).toFixed(2)} USD. Nivel actual: ${nextTier.toUpperCase()}.`,
+          body: `Se confirmó tu pago ref. ${report.referenceNumber} por $${(usdToApply / 100).toFixed(2)} USD (${instList.length} cuota/s). Nivel actual: ${nextTier.toUpperCase()}.`,
           category: 'pago_confirmado',
           read: false,
           createdAt: now,
         });
 
-        return { status: nextStatus, confirmedUsdCents: usdToApply, tierId: nextTier };
+        return { status: nextStatus, confirmedUsdCents: usdToApply, tierId: nextTier, installmentsUpdated: instList.length };
       });
 
       res.json(out);
@@ -1106,6 +1158,280 @@ export function createAlbaCreditRouter(options = {}) {
       res.json(out);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Error ejecutando reverso.' });
+    }
+  });
+
+  // 8. Multi-installment / Advance / Settle-all payment report (atomic reference lock + idempotency + suspense ledger)
+  router.post('/payments/report-batch', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const {
+        installmentIds,
+        bankAccountId,
+        originBank,
+        referenceNumber,
+        reportedAmountVesCents,
+        paymentDate,
+        receiptImageDataUrl,
+        idempotencyKey,
+      } = req.body || {};
+
+      if (!Array.isArray(installmentIds) || installmentIds.length === 0 || installmentIds.length > 12) {
+        res.status(400).json({ error: 'Selecciona entre 1 y 12 cuotas para reportar.' });
+        return;
+      }
+      if (!bankAccountId || !originBank || !referenceNumber || !receiptImageDataUrl || !idempotencyKey) {
+        res.status(400).json({ error: 'Faltan datos obligatorios del reporte de pago.' });
+        return;
+      }
+      if (!Number.isInteger(Number(reportedAmountVesCents)) || Number(reportedAmountVesCents) <= 0) {
+        res.status(400).json({ error: 'El monto reportado en VES debe ser un entero positivo en centavos.' });
+        return;
+      }
+
+      const bankSnap = await adminDb.collection('bank_accounts').doc(String(bankAccountId)).get();
+      if (!bankSnap.exists || bankSnap.data()?.active !== true) {
+        res.status(400).json({ error: 'La cuenta bancaria receptora no está activa.' });
+        return;
+      }
+
+      const latestBcv = await getLatestOfficialBcvRate(adminDb);
+      const todayIso = new Date().toISOString().slice(0, 10);
+      if (!latestBcv || latestBcv.verificationStatus === 'INDISPONIBLE' || !latestBcv.rate) {
+        res.status(503).json({ error: 'Tasa oficial BCV no disponible.' });
+        return;
+      }
+
+      const cleanIds = Array.from(new Set(installmentIds.map(String)));
+      const reportId = `REP_${String(idempotencyKey).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48)}`;
+      const fingerprint = refFingerprint(originBank, referenceNumber);
+      const now = new Date().toISOString();
+
+      const out = await adminDb.runTransaction(async (tx) => {
+        const reportRef = adminDb.collection('payment_reports').doc(reportId);
+        const existingReport = await tx.get(reportRef);
+        if (existingReport.exists) {
+          return { idempotent: true, ...existingReport.data() };
+        }
+
+        const lockRef = adminDb.collection('payment_reference_locks').doc(fingerprint);
+        const lockSnap = await tx.get(lockRef);
+        if (lockSnap.exists && lockSnap.data()?.status !== 'REJECTED') {
+          throw new Error(`La referencia bancaria ${referenceNumber} ya fue utilizada en otro reporte.`);
+        }
+
+        const instSnaps = await Promise.all(
+          cleanIds.map((id) => tx.get(adminDb.collection('credit_installments').doc(id)))
+        );
+        const insts = instSnaps
+          .map((s) => (s.exists ? { id: s.id, ...s.data() } : null))
+          .filter(Boolean)
+          .sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
+
+        if (insts.length !== cleanIds.length) {
+          throw new Error('Una o más cuotas seleccionadas no existen.');
+        }
+
+        const ownerUid = insts[0].customerId;
+        for (const inst of insts) {
+          if (inst.customerId !== ownerUid) {
+            throw new Error('Todas las cuotas de un pago múltiple deben pertenecer al mismo cliente.');
+          }
+          if (req.albaAuth.role === 'client' && inst.customerId !== req.albaAuth.uid) {
+            throw new Error('No puedes reportar pagos de otro cliente.');
+          }
+          if (inst.status === 'pagada' || Number(inst.remainingUsdCents || 0) <= 0) {
+            throw new Error(`La cuota ${inst.installmentNumber} ya se encuentra pagada.`);
+          }
+        }
+
+        const userSnap = await tx.get(adminDb.collection('users').doc(ownerUid));
+        const customerName = userSnap.exists ? userSnap.data().fullName : req.albaAuth.email;
+        const expectedAmountUsdCents = insts.reduce((s, i) => s + Number(i.remainingUsdCents || 0), 0);
+        const expectedAmountVesCents = convertUsdCentsToVesCents(expectedAmountUsdCents, latestBcv.rate);
+
+        const reportDoc = {
+          id: reportId,
+          installmentId: insts[0].id,
+          installmentIds: insts.map((i) => i.id),
+          contractId: insts[0].contractId,
+          customerId: ownerUid,
+          customerName,
+          bankAccountId: String(bankAccountId),
+          originBank: String(originBank).trim(),
+          referenceNumber: String(referenceNumber).trim(),
+          referenceFingerprint: fingerprint,
+          reportedAmountVesCents: Number(reportedAmountVesCents),
+          expectedAmountVesCents,
+          expectedAmountUsdCents,
+          appliedBcvRate: latestBcv.rate,
+          appliedBcvEffectiveDate: latestBcv.effectiveDate,
+          paymentDate: String(paymentDate || todayIso),
+          receiptImageDataUrl: String(receiptImageDataUrl),
+          status: 'IN_REVIEW',
+          idempotencyKey: String(idempotencyKey),
+          createdAt: now,
+        };
+
+        tx.set(reportRef, reportDoc);
+        tx.set(lockRef, {
+          fingerprint,
+          reportId,
+          status: 'IN_REVIEW',
+          updatedAt: now,
+        });
+
+        for (const inst of insts) {
+          tx.update(adminDb.collection('credit_installments').doc(inst.id), {
+            status: 'en_revision',
+            updatedAt: now,
+          });
+        }
+
+        tx.set(adminDb.collection('finance_double_ledger').doc(`LED_REP_${reportId}`), {
+          id: `LED_REP_${reportId}`,
+          eventId: `EVT_REP_${reportId}`,
+          eventType: 'PAYMENT_REPORTED',
+          customerId: ownerUid,
+          contractId: insts[0].contractId,
+          installmentId: insts[0].id,
+          paymentReportId: reportId,
+          debitAccount: 'PAGO_REPORTADO_PENDIENTE',
+          creditAccount: 'CONTRA_PAGO_REPORTADO',
+          amountUsdCents: expectedAmountUsdCents,
+          amountVesCents: Number(reportedAmountVesCents),
+          bcvRateSnapshot: latestBcv.rate,
+          description: `Pago múltiple (${insts.length} cuotas) en revisión ref. ${referenceNumber}`,
+          actorUid: req.albaAuth.uid,
+          createdAt: now,
+        });
+
+        return reportDoc;
+      });
+
+      res.status(201).json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error enviando reporte múltiple.' });
+    }
+  });
+
+  // 9. Scheduled / On-demand internal collections reminder runner (idempotent per day, skips paid items)
+  router.post('/collections/run-reminders', async (req, res) => {
+    if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
+      res.status(403).json({ error: 'Permiso denegado.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const now = new Date().toISOString();
+      const todayIso = now.slice(0, 10);
+      const todayMs = new Date(`${todayIso}T00:00:00Z`).getTime();
+
+      const instSnap = await adminDb.collection('credit_installments').get();
+      let sentCount = 0;
+      let skippedCount = 0;
+      const triggerOffsets = new Set([-3, -1, 0, 3, 7]);
+
+      for (const docSnap of instSnap.docs) {
+        const inst = docSnap.data();
+        if (inst.status === 'pagada' || Number(inst.remainingUsdCents || 0) <= 0) {
+          skippedCount += 1;
+          continue;
+        }
+        const dueMs = new Date(`${inst.dueDate}T00:00:00Z`).getTime();
+        const diffDays = Math.round((todayMs - dueMs) / 86400000); // negative = before due, positive = overdue
+        if (!triggerOffsets.has(diffDays)) {
+          skippedCount += 1;
+          continue;
+        }
+
+        const notifId = `REM_${docSnap.id}_${todayIso}`;
+        const notifRef = adminDb.collection('notifications').doc(notifId);
+        const existing = await notifRef.get();
+        if (existing.exists) {
+          skippedCount += 1;
+          continue;
+        }
+
+        const stageLabel =
+          diffDays === -3
+            ? 'Recordatorio: vence en 3 días'
+            : diffDays === -1
+              ? 'Tu cuota vence mañana'
+              : diffDays === 0
+                ? 'Tu cuota vence hoy'
+                : `Cuota con ${diffDays} días de retraso`;
+
+        await notifRef.set({
+          recipientUid: inst.customerId,
+          title: stageLabel,
+          body: `Cuota ${inst.installmentNumber}/${inst.totalInstallments} por $${(inst.remainingUsdCents / 100).toFixed(2)} USD (vence ${inst.dueDate}).`,
+          category: diffDays > 0 ? 'mora' : 'recordatorio',
+          read: false,
+          createdAt: now,
+        });
+        sentCount += 1;
+      }
+
+      res.json({ sentCount, skippedCount, evaluatedAt: now });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error ejecutando recordatorios.' });
+    }
+  });
+
+  // 10. Bank statement CSV import & suggested matches (NEVER auto-confirms payments)
+  router.post('/bank-reconciliation/import', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el propietario puede importar extractos bancarios.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { rows } = req.body || {};
+      if (!Array.isArray(rows) || rows.length === 0 || rows.length > 500) {
+        res.status(400).json({ error: 'Debes enviar entre 1 y 500 movimientos del extracto.' });
+        return;
+      }
+
+      const reportsSnap = await adminDb.collection('payment_reports').get();
+      const openReports = reportsSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .filter((r) => r.status === 'PENDING' || r.status === 'IN_REVIEW');
+
+      const now = new Date().toISOString();
+      let importedCount = 0;
+      let suggestedMatches = 0;
+
+      for (const row of rows) {
+        const refClean = String(row.reference || '').trim().toUpperCase();
+        const amountVesCents = Math.round(Number(row.amountVesCents) || 0);
+        if (!refClean || amountVesCents <= 0) continue;
+
+        const match = openReports.find(
+          (r) =>
+            String(r.referenceNumber || '').trim().toUpperCase() === refClean ||
+            (Math.abs(Number(r.reportedAmountVesCents || 0) - amountVesCents) <= 50 &&
+              String(r.paymentDate || '') === String(row.date || ''))
+        );
+        if (match) suggestedMatches += 1;
+
+        await adminDb.collection('bank_statement_lines').add({
+          date: String(row.date || now.slice(0, 10)),
+          reference: refClean,
+          amountVesCents,
+          description: String(row.description || '').slice(0, 200),
+          suggestedReportId: match ? match.id : null,
+          linkedReportId: null,
+          status: 'pendiente',
+          importedBy: req.albaAuth.uid,
+          createdAt: now,
+        });
+        importedCount += 1;
+      }
+
+      res.status(201).json({ importedCount, suggestedMatches });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error importando extracto.' });
     }
   });
 

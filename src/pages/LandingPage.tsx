@@ -1,35 +1,43 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Navigate } from 'react-router-dom';
-import {
-  ArrowRight,
-  Award,
-  CalendarClock,
-  CheckCircle2,
-  Dumbbell,
-  ExternalLink,
-  ShieldCheck,
-  Sparkles,
-  Wallet,
-} from 'lucide-react';
+import { ArrowRight, Award, CalendarCheck, ChevronLeft, ChevronRight, CreditCard, Dumbbell, HelpCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { Button, Skeleton } from '../components/ui/Primitives';
+import { BottomSheet } from '../components/ui/Overlays';
+import { useToast } from '../components/ui/ToastProvider';
+
+const HOW_IT_WORKS_CARDS = [
+  {
+    icon: CreditCard,
+    title: '1. Entrena hoy, paga en 1 a 3 cuotas',
+    body: 'Consulta tu línea disponible en USD y Bs a tasa oficial BCV. Elige tu plan de Alba Fitness y revisa el total exacto antes de confirmar.',
+  },
+  {
+    icon: CalendarCheck,
+    title: '2. Paga fácil y sube tu comprobante',
+    body: 'Copia los datos bancarios con un toque, paga una o varias cuotas juntas y recibe tu comprobante oficial al confirmarse.',
+  },
+  {
+    icon: Award,
+    title: '3. Sube de Bronce a Platino',
+    body: 'Cada pago puntual suma puntos reales, aumenta tu cupo disponible y desbloquea mejores beneficios en Alba Fitness.',
+  },
+];
 
 export const LandingPage: React.FC = () => {
-  const {
-    firebaseUser,
-    profile,
-    loading,
-    authError,
-    needsExternalBrowser,
-    standaloneUrl,
-    effectiveRole,
-    signInWithGoogle,
-  } = useAuth();
+  const { firebaseUser, profile, loading, effectiveRole, signInWithGoogle } = useAuth();
+  const toast = useToast();
+  const [signingIn, setSigningIn] = useState(false);
+  const [howOpen, setHowOpen] = useState(false);
+  const [cardIdx, setCardIdx] = useState(0);
 
   if (loading) {
     return (
-      <div className="flex min-h-[70vh] items-center justify-center">
-        <div className="h-10 w-10 animate-spin rounded-full border-2 border-orange-500 border-t-transparent" />
-      </div>
+      <main className="mx-auto max-w-md space-y-4 px-4 py-16">
+        <Skeleton className="h-14 w-14 mx-auto rounded-2xl" />
+        <Skeleton className="h-10 w-3/4 mx-auto" />
+        <Skeleton className="h-12 w-full" />
+      </main>
     );
   }
 
@@ -37,178 +45,117 @@ export const LandingPage: React.FC = () => {
     if (effectiveRole === 'owner') return <Navigate to="/admin/finance" replace />;
     if (effectiveRole === 'staff') return <Navigate to="/staff/caja" replace />;
     if (!profile) return <Navigate to="/registro" replace />;
-    return <Navigate to="/mi-cuenta" replace />;
+    return <Navigate to="/mi-credito" replace />;
   }
 
+  const handleLogin = async () => {
+    setSigningIn(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      toast.error('No se pudo iniciar sesión', err instanceof Error ? err.message : 'Intenta nuevamente.');
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const activeCard = HOW_IT_WORKS_CARDS[cardIdx];
+  const CardIcon = activeCard.icon;
+
   return (
-    <main className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:py-16">
-      <div className="grid items-center gap-10 lg:grid-cols-12">
-        <div className="space-y-6 lg:col-span-7">
-          <div className="inline-flex items-center gap-2 rounded-full border border-orange-500/30 bg-orange-500/10 px-3.5 py-1.5 text-xs font-semibold text-orange-300">
-            <Sparkles className="h-3.5 w-3.5" />
-            Exclusivo para miembros de Alba Fitness
-          </div>
+    <main className="mx-auto flex min-h-[calc(100vh-72px)] max-w-md flex-col items-center justify-center px-5 py-12 text-center">
+      <div className="animate-alba-card w-full space-y-6 rounded-[24px] border border-[#1e293b] bg-[#0f172a] p-7 shadow-2xl">
+        <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-[#f97316] to-[#d97706] shadow-xl shadow-orange-500/25">
+          <Dumbbell className="h-8 w-8 text-slate-950" />
+        </div>
 
-          <h1 className="text-4xl font-extrabold tracking-tight text-white sm:text-5xl lg:leading-[1.1]">
-            Entrena hoy en{' '}
-            <span className="bg-gradient-to-r from-orange-400 to-amber-300 bg-clip-text text-transparent">
-              Alba Fitness
-            </span>{' '}
-            y paga después con tu reputación.
-          </h1>
-
-          <p className="max-w-xl text-base leading-relaxed text-slate-300">
-            Registra tu cuenta verificada con tu identificación y selfie, construye tu historial de pagos
-            puntuales y desbloquea crédito inteligente para tus sesiones, semanas o mensualidades.
+        <div className="space-y-2">
+          <h1 className="text-3xl font-extrabold tracking-tight text-[#f1f5f9]">Alba Finance</h1>
+          <p className="text-sm text-[#94a3b8]">
+            Tu línea de crédito inteligente, pagos claros a tasa oficial BCV y control financiero exclusivo para Alba Fitness.
           </p>
-
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            <button
-              type="button"
-              onClick={signInWithGoogle}
-              className="inline-flex items-center gap-2.5 rounded-2xl bg-gradient-to-r from-orange-500 to-amber-500 px-6 py-3.5 text-sm font-bold text-slate-950 shadow-lg shadow-orange-500/25 transition hover:brightness-110 active:scale-[0.99]"
-            >
-              <span>Continuar con Google</span>
-              <ArrowRight className="h-4 w-4" />
-            </button>
-
-            {needsExternalBrowser && (
-              <a
-                href={standaloneUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-2 rounded-2xl border border-orange-400/50 bg-orange-500/10 px-5 py-3.5 text-sm font-semibold text-orange-200 transition hover:bg-orange-500/20"
-              >
-                <ExternalLink className="h-4 w-4" />
-                <span>Abrir en el navegador para iniciar sesión</span>
-              </a>
-            )}
-          </div>
-
-          {authError && (
-            <div
-              role="alert"
-              className="rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
-            >
-              {authError}
-            </div>
-          )}
-
-          <div className="grid grid-cols-3 gap-3 pt-4">
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-              <p className="text-xs font-medium text-slate-400">Por sesión</p>
-              <p className="mt-1 text-2xl font-extrabold text-white tabular-nums">$1.50</p>
-              <p className="mt-0.5 text-[11px] text-slate-500">Tarifa normal</p>
-            </div>
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-              <p className="text-xs font-medium text-slate-400">Por semana</p>
-              <p className="mt-1 text-2xl font-extrabold text-white tabular-nums">$5.00</p>
-              <p className="mt-0.5 text-[11px] text-slate-500">Acceso semanal</p>
-            </div>
-            <div className="rounded-2xl border border-orange-500/30 bg-orange-500/10 p-4">
-              <p className="text-xs font-medium text-orange-300">Por mes</p>
-              <p className="mt-1 text-2xl font-extrabold text-white tabular-nums">$18.00</p>
-              <p className="mt-0.5 text-[11px] text-orange-200/70">Plan mensual</p>
-            </div>
-          </div>
         </div>
 
-        <div className="lg:col-span-5">
-          <div className="relative overflow-hidden rounded-3xl border border-slate-800 bg-gradient-to-b from-slate-900 to-slate-950 p-6 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-orange-500/20 text-orange-400">
-                  <Wallet className="h-5 w-5" />
-                </div>
-                <div>
-                  <p className="text-xs font-semibold text-white">Mi cuenta Alba Fitness</p>
-                  <p className="text-[11px] text-slate-400">Vista previa de tu crédito</p>
-                </div>
-              </div>
-              <span className="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
-                Activa
-              </span>
-            </div>
+        <Button
+          type="button"
+          variant="primary"
+          loading={signingIn}
+          onClick={handleLogin}
+          className="w-full"
+        >
+          <span>Entrar con Google</span>
+          <ArrowRight className="h-4 w-4" />
+        </Button>
 
-            <div className="mt-6 grid grid-cols-2 gap-4 rounded-2xl border border-slate-800/90 bg-slate-950/70 p-4">
-              <div>
-                <p className="text-[11px] text-slate-400">Saldo pendiente</p>
-                <p className="mt-1 text-2xl font-extrabold text-white tabular-nums">$3.00</p>
-              </div>
-              <div>
-                <p className="text-[11px] text-slate-400">Crédito disponible</p>
-                <p className="mt-1 text-2xl font-extrabold text-emerald-400 tabular-nums">$2.00</p>
-              </div>
-            </div>
-
-            <div className="mt-5 space-y-3">
-              <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                Niveles de crédito inteligente
-              </p>
-              {[
-                { level: 'Nuevo (Bronce)', req: 'Sin historial', limit: '$0' },
-                { level: 'Básico (Plata)', req: '3 pagos puntuales', limit: '$3' },
-                { level: 'Confiable (Oro)', req: '6 pagos puntuales', limit: '$5' },
-                { level: 'Preferencial (Platino)', req: '3 meses sin retrasos', limit: '$10' },
-              ].map((item) => (
-                <div
-                  key={item.level}
-                  className="flex items-center justify-between rounded-xl border border-slate-800/70 bg-slate-900/60 px-3.5 py-2.5 text-xs"
-                >
-                  <div>
-                    <p className="font-semibold text-slate-100">{item.level}</p>
-                    <p className="text-[11px] text-slate-400">{item.req}</p>
-                  </div>
-                  <span className="rounded-lg bg-slate-800 px-2.5 py-1 font-bold text-orange-300 tabular-nums">
-                    {item.limit}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            <div className="mt-5 grid grid-cols-3 gap-2 border-t border-slate-800 pt-4 text-[11px] text-slate-400">
-              <div className="flex items-center gap-1.5">
-                <ShieldCheck className="h-3.5 w-3.5 text-orange-400" />
-                <span>Historial seguro</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <CalendarClock className="h-3.5 w-3.5 text-orange-400" />
-                <span>Prórrogas</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Award className="h-3.5 w-3.5 text-orange-400" />
-                <span>Reputación</span>
-              </div>
-            </div>
-          </div>
-        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setCardIdx(0);
+            setHowOpen(true);
+          }}
+          className="inline-flex min-h-[44px] items-center justify-center gap-1.5 text-sm font-semibold text-orange-400 hover:text-orange-300"
+        >
+          <HelpCircle className="h-4 w-4" />
+          <span>¿Cómo funciona?</span>
+        </button>
       </div>
 
-      <section className="mt-14 grid gap-4 sm:grid-cols-3">
-        {[
-          {
-            icon: CheckCircle2,
-            title: 'Registro verificado',
-            desc: 'Completa tu alta con correo, teléfono, cédula y foto de rostro para activar tu cuenta personal.',
-          },
-          {
-            icon: Dumbbell,
-            title: 'El fiado es un método de pago',
-            desc: 'Mantienes exactamente las mismas tarifas de Alba Fitness ($1.50 sesión, $5 semana, $18 mes).',
-          },
-          {
-            icon: CalendarClock,
-            title: 'Recordatorios y prórroga',
-            desc: 'Consulta siempre cuánto debes, cuándo vence tu pago y solicita prórroga si tienes un imprevisto.',
-          },
-        ].map((card) => (
-          <div key={card.title} className="rounded-2xl border border-slate-800/80 bg-slate-900/50 p-5">
-            <card.icon className="h-5 w-5 text-orange-400" />
-            <h2 className="mt-3 text-sm font-bold text-white">{card.title}</h2>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-400">{card.desc}</p>
+      <BottomSheet open={howOpen} onClose={() => setHowOpen(false)} title="¿Cómo funciona Alba Finance?">
+        <div className="space-y-5 text-left">
+          <div className="rounded-[20px] border border-[#1e293b] bg-[#090b10] p-5">
+            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-orange-500/15 text-orange-400">
+              <CardIcon className="h-5 w-5" />
+            </div>
+            <h4 className="text-base font-extrabold text-white">{activeCard.title}</h4>
+            <p className="mt-1.5 text-sm text-[#94a3b8]">{activeCard.body}</p>
           </div>
-        ))}
-      </section>
+
+          <div className="flex items-center justify-between">
+            <div className="flex gap-1.5">
+              {HOW_IT_WORKS_CARDS.map((_, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  aria-label={`Tarjeta ${i + 1}`}
+                  onClick={() => setCardIdx(i)}
+                  className={`h-2 rounded-full transition-all ${
+                    i === cardIdx ? 'w-6 bg-[#f97316]' : 'w-2 bg-slate-700'
+                  }`}
+                />
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={cardIdx === 0}
+                onClick={() => setCardIdx((i) => Math.max(0, i - 1))}
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </Button>
+              {cardIdx < HOW_IT_WORKS_CARDS.length - 1 ? (
+                <Button type="button" variant="primary" size="sm" onClick={() => setCardIdx((i) => i + 1)}>
+                  <span>Siguiente</span>
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    setHowOpen(false);
+                    handleLogin();
+                  }}
+                >
+                  Entrar con Google
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+      </BottomSheet>
     </main>
   );
 };

@@ -98,4 +98,34 @@ export const albaCreditApi = {
       body: JSON.stringify({ reason }),
     });
   },
+
+  submitBatchPaymentReport(payload: {
+    installmentIds: string[];
+    bankAccountId: string;
+    originBank: string;
+    referenceNumber: string;
+    reportedAmountVesCents: number;
+    paymentDate: string;
+    receiptImageDataUrl: string;
+    idempotencyKey: string;
+  }) {
+    return apiRequest('/payments/report-batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  runScheduledReminders() {
+    return apiRequest<{ sentCount: number; skippedCount: number; evaluatedAt: string }>('/collections/run-reminders', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  importBankStatement(rows: { date: string; reference: string; amountVesCents: number; description: string }[]) {
+    return apiRequest<{ importedCount: number; suggestedMatches: number }>('/bank-reconciliation/import', {
+      method: 'POST',
+      body: JSON.stringify({ rows }),
+    });
+  },
 };

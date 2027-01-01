@@ -862,5 +862,102 @@ service cloud.firestore {
         && request.resource.data.read == true;
       allow delete: if false;
     }
+
+    function isValidCashShift(data) {
+      return data.keys().hasAll(['actorUid', 'actorEmail', 'date', 'openingFloatUsd', 'status', 'openedAt'])
+        && data.keys().hasOnly(['actorUid', 'actorEmail', 'date', 'openingFloatUsd', 'status', 'openedAt', 'closedAt'])
+        && isNonEmptyString(data.actorUid, 128)
+        && isValidEmail(data.actorEmail)
+        && isNonEmptyString(data.date, 32)
+        && data.openingFloatUsd is number && data.openingFloatUsd >= 0 && data.openingFloatUsd <= 100000
+        && data.status in ['abierta', 'cerrada']
+        && isNonEmptyString(data.openedAt, 64)
+        && isOptionalString(data, 'closedAt', 64);
+    }
+
+    match /cash_shifts/{shiftId} {
+      allow get: if isOwner() || (isStaff() && resource != null && resource.data.actorUid == request.auth.uid);
+      allow list: if isOwner() || (isStaff() && resource.data.actorUid == request.auth.uid);
+      allow create: if isAuthorizedStaff()
+        && isValidCashShift(request.resource.data)
+        && request.resource.data.actorUid == request.auth.uid
+        && hasVerifiedEmail(request.resource.data.actorEmail)
+        && request.resource.data.status == 'abierta'
+        && !('closedAt' in request.resource.data);
+      allow update: if (isOwner() || (isStaff() && resource.data.actorUid == request.auth.uid))
+        && isValidCashShift(request.resource.data)
+        && resource.data.status == 'abierta'
+        && request.resource.data.status == 'cerrada'
+        && areImmutableFieldsUnchanged(['actorUid', 'actorEmail', 'date', 'openingFloatUsd', 'openedAt'])
+        && 'closedAt' in request.resource.data
+        && isNonEmptyString(request.resource.data.closedAt, 64);
+      allow delete: if false;
+    }
+
+    function isValidServiceItem(data) {
+      return data.keys().hasAll(['name', 'priceUsd', 'modality', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'priceUsd', 'modality', 'active', 'updatedBy', 'updatedAt'])
+        && isNonEmptyString(data.name, 100)
+        && data.priceUsd is number && data.priceUsd > 0 && data.priceUsd <= 1000
+        && data.modality in ['sesion', 'semana', 'mensualidad']
+        && data.active is bool
+        && isOptionalString(data, 'updatedBy', 128)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    match /service_catalog/{serviceId} {
+      allow get: if isAuthorizedStaff() || (isAuthenticated() && resource != null && resource.data.active == true);
+      allow list: if isAuthorizedStaff() || (isAuthenticated() && resource.data.active == true);
+      allow create, update: if isOwner()
+        && isValidServiceItem(request.resource.data)
+        && (!('updatedBy' in request.resource.data) || request.resource.data.updatedBy == request.auth.uid);
+      allow delete: if false;
+    }
+
+    function isValidPaymentPromise(data) {
+      return data.keys().hasAll([
+          'customerId', 'customerName', 'promisedDate', 'promisedAmountUsd',
+          'status', 'createdBy', 'createdByEmail', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'customerId', 'customerName', 'promisedDate', 'promisedAmountUsd',
+          'note', 'status', 'createdBy', 'createdByEmail', 'createdAt'
+        ])
+        && isNonEmptyString(data.customerId, 128)
+        && isNonEmptyString(data.customerName, 120)
+        && isNonEmptyString(data.promisedDate, 32)
+        && data.promisedAmountUsd is number && data.promisedAmountUsd > 0 && data.promisedAmountUsd <= 10000
+        && isOptionalString(data, 'note', 300)
+        && data.status in ['pendiente', 'cumplida', 'incumplida']
+        && isNonEmptyString(data.createdBy, 128)
+        && isValidEmail(data.createdByEmail)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    match /payment_promises/{promiseId} {
+      allow get: if isAuthorizedStaff() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
+      allow list: if isAuthorizedStaff() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow create: if isAuthorizedStaff()
+        && isValidPaymentPromise(request.resource.data)
+        && request.resource.data.createdBy == request.auth.uid
+        && hasVerifiedEmail(request.resource.data.createdByEmail)
+        && request.resource.data.status == 'pendiente';
+      allow update: if isAuthorizedStaff()
+        && isValidPaymentPromise(request.resource.data)
+        && resource.data.status == 'pendiente'
+        && areImmutableFieldsUnchanged(['customerId', 'customerName', 'promisedDate', 'promisedAmountUsd', 'note', 'createdBy', 'createdByEmail', 'createdAt'])
+        && request.resource.data.status in ['cumplida', 'incumplida'];
+      allow delete: if false;
+    }
+
+    match /bank_statement_lines/{lineId} {
+      allow get, list: if isOwner();
+      allow create: if false;
+      allow update: if isOwner()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedReportId', 'status'])
+        && (!('linkedReportId' in request.resource.data) || isNullableString(request.resource.data.linkedReportId, 128))
+        && request.resource.data.status in ['pendiente', 'vinculado', 'movimiento_creado'];
+      allow delete: if false;
+    }
   }
 }

@@ -464,4 +464,66 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     const confirmStatuses = [cA.status, cB.status].sort();
     expect(confirmStatuses).toEqual([200, 400]);
   });
+
+  it('soporta pago múltiple / liquidación total (/payments/report-batch), recordatorios programados y carga de extracto CSV sin autoconfirmación', async () => {
+    const unpaid = Array.from(adminDb._store.get('credit_installments')?.values() || []).filter(
+      (i) => i.status !== 'pagada' && Number(i.remainingUsdCents) > 0
+    );
+    expect(unpaid.length).toBeGreaterThanOrEqual(2);
+    const ids = unpaid.slice(0, 2).map((i) => String(i.id));
+    const expectedUsd = unpaid.slice(0, 2).reduce((s, i) => s + Number(i.remainingUsdCents), 0);
+    const expectedVes = Math.round(expectedUsd * 52.5);
+
+    const batchRes = await fetch(`${baseUrl}/payments/report-batch`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installmentIds: ids,
+        bankAccountId: 'bank-1',
+        originBank: 'BDV',
+        referenceNumber: 'BATCH-777000',
+        reportedAmountVesCents: expectedVes,
+        paymentDate: '2026-12-31',
+        receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+        idempotencyKey: 'batch-idem-1',
+      }),
+    });
+    expect(batchRes.status).toBe(201);
+    const batchRep = await batchRes.json();
+    expect(batchRep.installmentIds).toHaveLength(2);
+
+    // Import bank statement CSV line matching BATCH-777000 -> suggests match, NEVER auto-confirms
+    const csvRes = await fetch(`${baseUrl}/bank-reconciliation/import`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rows: [{ date: '2026-12-31', reference: 'BATCH-777000', amountVesCents: expectedVes, description: 'PAGO MOVIL CLIENTE' }],
+      }),
+    });
+    expect(csvRes.status).toBe(201);
+    const csvBody = await csvRes.json();
+    expect(csvBody.importedCount).toBe(1);
+    expect(csvBody.suggestedMatches).toBe(1);
+
+    // Confirm batch report -> marks BOTH installments paid atomically
+    const confRes = await fetch(`${baseUrl}/payments/${batchRep.id}/confirm`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(confRes.status).toBe(200);
+    const confBody = await confRes.json();
+    expect(confBody.installmentsUpdated).toBe(2);
+
+    // Scheduled reminders endpoint returns cleanly and skips paid installments
+    const remRes = await fetch(`${baseUrl}/collections/run-reminders`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(remRes.status).toBe(200);
+    const remBody = await remRes.json();
+    expect(typeof remBody.sentCount).toBe('number');
+    expect(remBody.skippedCount).toBeGreaterThanOrEqual(2);
+  });
 });
