@@ -37,11 +37,11 @@ import {
 } from '../../shared/albaCredit/types';
 import { convertUsdCentsToVesCents, formatUsdCents, formatVesCents } from '../../shared/albaCredit/money';
 import {
-  assignInstallmentMonthAndDays,
   computeInstallmentLateFeeCents,
   computeInstallmentSurchargeBps,
   previewCreditPlan,
 } from '../../shared/albaCredit/installmentEngine';
+import { calcularCalendarioPagos, parseIsoToUtcNoon } from '../../shared/albaCredit/smartCalendarEngine';
 import {
   computeMaxUsableBonusCents,
   getEffectiveBonusBalanceCents,
@@ -337,22 +337,16 @@ export const ClientCreditHub: React.FC = () => {
       ? convertUsdCentsToVesCents(nextInstallment.remainingUsdCents, bcvQuote.rate)
       : null;
 
-  // Rule 1B-C: App assigns month (>=10 days remaining -> current month, else next; shifts if >3/month)
-  const monthAssignment = assignInstallmentMonthAndDays({
-    todayIso: today,
-    installmentCount: simCount,
-    existingActiveInstallments: installments,
-    maxPerCalendarMonth: ruleVersion.maxInstallmentsPerCalendarMonth,
-  });
-
-  const activeSimDates =
-    simSelectedDays.length === simCount
-      ? [...simSelectedDays]
-          .sort((a, b) => a - b)
-          .map((d) => `${monthAssignment.assignedMonth}-${String(d).padStart(2, '0')}`)
-      : monthAssignment.suggestedDates;
-
+  // Motor Inteligente de Calendario de Pagos: anclado a fecha de solicitud (el usuario NO edita fechas)
   const simCashPriceCents = SERVICE_CASH_PRICES_CENTS[simModality];
+  const simSurcharge = computeInstallmentSurchargeBps(simCount, ruleVersion);
+  const smartSimCalendar = calcularCalendarioPagos({
+    fechaSolicitud: parseIsoToUtcNoon(today),
+    cuotas: (simCount <= 1 ? 1 : simCount === 2 ? 2 : 3) as 1 | 2 | 3,
+    montoPrincipal: simCashPriceCents / 100,
+    recargoPorcentaje: simSurcharge.feeBps / 10000,
+  });
+  const activeSimDates = smartSimCalendar.fechasPagoIso;
   const simBonusCap = computeMaxUsableBonusCents({
     amountCents: simCashPriceCents,
     availableBonusCents,
@@ -797,9 +791,9 @@ export const ClientCreditHub: React.FC = () => {
                           <div key={inst.id} className="flex items-center justify-between gap-2">
                             <span className="text-[#94a3b8]">
                               Cuota {inst.installmentNumber}
-                              {inst.installmentNumber === 3 && (
-                                <span className="ml-1 rounded bg-orange-500/20 px-1 py-0.5 text-[9px] font-bold text-orange-300">
-                                  Mes sig.
+                              {c.ajustes_dia_habil?.[inst.installmentNumber - 1] && (
+                                <span className="ml-1 rounded bg-sky-500/20 px-1 py-0.5 text-[9px] font-bold text-sky-300">
+                                  Ajustada a día hábil
                                 </span>
                               )}
                             </span>
@@ -1272,38 +1266,31 @@ export const ClientCreditHub: React.FC = () => {
                 })}
               </div>
 
-              <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-xs space-y-2">
+              <div className="space-y-2.5 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="font-bold text-white">Mes asignado: {monthAssignment.assignedMonth}</span>
-                  <Badge tone="info">{simSelectedDays.length || simCount} / {simCount} día(s)</Badge>
+                  <span className="font-bold text-white">Calendario automático de pagos</span>
+                  <Badge tone="info">Perfil: {smartSimCalendar.perfilSolicitud}</Badge>
                 </div>
                 <p className="text-[11px] text-[#94a3b8]">
-                  {monthAssignment.shiftedForCapacity
-                    ? 'Se asignó el mes siguiente para respetar el máximo de 3 cuotas por mes.'
-                    : 'La app asigna el mes automáticamente. Toca los días que prefieras (o deja los sugeridos).'}
+                  Las fechas se calculan automáticamente según tu fecha de solicitud (si cae fin de semana se adelanta al viernes).
                 </p>
-                <div className="grid grid-cols-7 gap-1.5 pt-1">
-                  {monthAssignment.validDays.map((d) => {
-                    const iso = `${monthAssignment.assignedMonth}-${String(d).padStart(2, '0')}`;
-                    const picked =
-                      simSelectedDays.length > 0
-                        ? simSelectedDays.includes(d)
-                        : activeSimDates.includes(iso);
-                    return (
-                      <button
-                        key={d}
-                        type="button"
-                        onClick={() => toggleSimDay(d)}
-                        className={`press-scale min-h-[38px] rounded-lg border text-xs font-bold tabular-nums ${
-                          picked
-                            ? 'border-[#f97316] bg-[#f97316] text-slate-950'
-                            : 'border-[#1e293b] bg-[#0f172a] text-slate-300 hover:border-[#334155]'
-                        }`}
-                      >
-                        {d}
-                      </button>
-                    );
-                  })}
+                <div className="space-y-1.5 pt-1 tabular-nums">
+                  {smartSimCalendar.fechasPagoIso.map((iso, idx) => (
+                    <div
+                      key={`${iso}_${idx}`}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[#1e293b] bg-[#0f172a] px-3 py-2"
+                    >
+                      <span className="font-bold text-slate-200">
+                        Cuota {idx + 1}
+                        {smartSimCalendar.ajustesDiaHabil[idx] && (
+                          <span className="ml-1.5 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
+                            Ajustada a día hábil
+                          </span>
+                        )}
+                      </span>
+                      <span className="font-extrabold text-white">{formatShortDate(iso)}</span>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>

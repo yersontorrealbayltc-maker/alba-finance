@@ -48,9 +48,9 @@ import { SIMULATION_DEFAULT_RULE_VERSION, type CreditProfile } from '../../share
 import { computeMaxUsableBonusCents, getEffectiveBonusBalanceCents } from '../../shared/albaCredit/levelsEngine';
 import {
   computeInstallmentSurchargeBps,
-  generateQuincenalDueDates,
   previewCreditPlan,
 } from '../../shared/albaCredit/installmentEngine';
+import { calcularCalendarioPagos, parseIsoToUtcNoon } from '../../shared/albaCredit/smartCalendarEngine';
 
 type StaffTab = 'inicio' | 'clientes' | 'registrar' | 'cobros' | 'turno';
 type ClientChip = 'todos' | 'al_dia' | 'por_vencer' | 'vencidos' | 'kyc';
@@ -274,7 +274,14 @@ export const StaffCashierPage: React.FC = () => {
   }).maxUsableCents;
   const regBonusAppliedCents = regUseBonus ? regMaxBonusForServiceCents : 0;
 
-  const regDueDates = generateQuincenalDueDates(today, regInstallments, 15);
+  const regSurcharge = computeInstallmentSurchargeBps(regInstallments, SIMULATION_DEFAULT_RULE_VERSION);
+  const regSmartCalendar = calcularCalendarioPagos({
+    fechaSolicitud: parseIsoToUtcNoon(today),
+    cuotas: (regInstallments <= 1 ? 1 : regInstallments === 2 ? 2 : 3) as 1 | 2 | 3,
+    montoPrincipal: Math.max(0.01, (Math.round(activeService.priceUsd * 100) - regBonusAppliedCents) / 100),
+    recargoPorcentaje: regSurcharge.feeBps / 10000,
+  });
+  const regDueDates = regSmartCalendar.fechasPagoIso;
   const regCreditPreview = previewCreditPlan({
     cashPriceCents: Math.round(activeService.priceUsd * 100),
     bonusAppliedCents: regBonusAppliedCents,
@@ -335,7 +342,7 @@ export const StaffCashierPage: React.FC = () => {
             : `+${sale.pointsEarned} pts acreditados automáticamente.`
         );
       } else if (regMode === 'credito') {
-        const dueDates = generateQuincenalDueDates(today, regInstallments, 15);
+        const dueDates = regSmartCalendar.fechasPagoIso;
         try {
           await albaCreditApi.originateContract({
             customerId: regCustomer.uid,
@@ -720,14 +727,16 @@ export const StaffCashierPage: React.FC = () => {
                           </strong>
                         </div>
                         <div className="space-y-1 border-t border-[#1e293b] pt-2">
-                          <p className="text-[11px] font-bold text-[#94a3b8]">Fechas de vencimiento:</p>
-                          {regCreditPreview.installments.map((inst) => (
+                          <p className="text-[11px] font-bold text-[#94a3b8]">
+                            Fechas calculadas automáticamente (perfil: {regSmartCalendar.perfilSolicitud}):
+                          </p>
+                          {regCreditPreview.installments.map((inst, idx) => (
                             <div key={inst.installmentNumber} className="flex items-center justify-between gap-2 text-[11px]">
                               <span className="text-slate-300">
                                 Cuota {inst.installmentNumber}
-                                {inst.installmentNumber === 3 && (
-                                  <span className="ml-1.5 rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-bold text-orange-300">
-                                    Mes siguiente
+                                {regSmartCalendar.ajustesDiaHabil[idx] && (
+                                  <span className="ml-1.5 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
+                                    Ajustada a día hábil
                                   </span>
                                 )}
                               </span>

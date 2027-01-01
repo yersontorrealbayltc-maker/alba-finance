@@ -260,6 +260,106 @@ function generateQuincenalDueDates(startDateIso, count, intervalDays = 15) {
   return [d1, d2, d3Candidate];
 }
 
+function daysInUtcMonthServer(year, monthIndex0) {
+  return new Date(Date.UTC(year, monthIndex0 + 1, 0)).getUTCDate();
+}
+
+function makeUtcDateServer(year, monthIndex0, day) {
+  const maxDay = daysInUtcMonthServer(year, monthIndex0);
+  const clamped = Math.max(1, Math.min(maxDay, day));
+  return new Date(Date.UTC(year, monthIndex0, clamped, 12, 0, 0));
+}
+
+function addUtcDaysServer(date, days) {
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + days, 12, 0, 0));
+}
+
+function formatUtcIsoDateServer(date) {
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+}
+
+function ajustarADiaHabilServer(fecha) {
+  const dow = fecha.getUTCDay();
+  if (dow === 6) return addUtcDaysServer(fecha, -1);
+  if (dow === 0) return addUtcDaysServer(fecha, -2);
+  return new Date(Date.UTC(fecha.getUTCFullYear(), fecha.getUTCMonth(), fecha.getUTCDate(), 12, 0, 0));
+}
+
+function calcularCalendarioPagosServer({ fechaSolicitud, cuotas, montoPrincipal, recargoPorcentaje }) {
+  const rawRate = Number(recargoPorcentaje || 0);
+  const recargoAplicado = rawRate > 1 ? rawRate / 100 : Math.max(0, rawRate);
+  const y = fechaSolicitud.getUTCFullYear();
+  const m = fechaSolicitud.getUTCMonth();
+  const d = fechaSolicitud.getUTCDate();
+  const lastDayCur = daysInUtcMonthServer(y, m);
+  const perfilSolicitud = d <= 10 ? 'principios' : d <= 20 ? 'mitad' : 'finales';
+  const advertencias = [];
+  const esUltimosDiasMes = d >= lastDayCur - 3;
+
+  let baseDates = [];
+  if (esUltimosDiasMes) {
+    advertencias.push(
+      'Solicitud en los últimos días del mes: las cuotas pasan al mes siguiente con cálculo cada 15 días desde la solicitud.'
+    );
+    const baseAnchor = makeUtcDateServer(y, m, d);
+    const c1 = addUtcDaysServer(baseAnchor, 15);
+    if (cuotas === 1) baseDates = [c1];
+    else if (cuotas === 2) baseDates = [c1, addUtcDaysServer(baseAnchor, 30)];
+    else {
+      const c2 = addUtcDaysServer(baseAnchor, 30);
+      const c3Raw = addUtcDaysServer(baseAnchor, 45);
+      const c3 =
+        c3Raw.getUTCFullYear() === c2.getUTCFullYear() && c3Raw.getUTCMonth() === c2.getUTCMonth()
+          ? makeUtcDateServer(c2.getUTCFullYear(), c2.getUTCMonth() + 1, Math.min(d, 28))
+          : c3Raw;
+      baseDates = [c1, c2, c3];
+    }
+  } else if (perfilSolicitud === 'principios') {
+    const d15 = makeUtcDateServer(y, m, 15);
+    const dFinMes = makeUtcDateServer(y, m, lastDayCur);
+    if (cuotas === 1) baseDates = [d15];
+    else if (cuotas === 2) baseDates = [d15, dFinMes];
+    else baseDates = [d15, dFinMes, makeUtcDateServer(y, m + 1, Math.max(1, Math.min(14, d)))];
+  } else if (perfilSolicitud === 'mitad') {
+    const dFinMes = makeUtcDateServer(y, m, lastDayCur);
+    if (cuotas === 1) baseDates = [dFinMes];
+    else if (cuotas === 2) baseDates = [dFinMes, makeUtcDateServer(y, m + 1, 10)];
+    else baseDates = [dFinMes, makeUtcDateServer(y, m + 1, 7), makeUtcDateServer(y, m + 1, Math.max(14, Math.min(20, d)))];
+  } else {
+    const dPrincipiosNext = makeUtcDateServer(y, m + 1, 7);
+    const dMitadNext = makeUtcDateServer(y, m + 1, 15);
+    if (cuotas === 1) baseDates = [dPrincipiosNext];
+    else if (cuotas === 2) baseDates = [dPrincipiosNext, dMitadNext];
+    else baseDates = [dPrincipiosNext, dMitadNext, makeUtcDateServer(y, m + 1, Math.max(21, d))];
+  }
+
+  const fechasPago = [];
+  const ajustesDiaHabil = [];
+  for (let i = 0; i < baseDates.length; i += 1) {
+    const raw = baseDates[i];
+    const adjusted = ajustarADiaHabilServer(raw);
+    const wasAdjusted = formatUtcIsoDateServer(raw) !== formatUtcIsoDateServer(adjusted);
+    fechasPago.push(adjusted);
+    ajustesDiaHabil.push(wasAdjusted);
+    if (wasAdjusted) {
+      advertencias.push(`Cuota ${i + 1} movida al viernes ${formatUtcIsoDateServer(adjusted)} por caer en fin de semana.`);
+    }
+  }
+
+  const montoTotal = Math.round(montoPrincipal * (1 + recargoAplicado) * 100) / 100;
+  const montoCuota = Math.round((montoTotal / cuotas) * 100) / 100;
+  return {
+    fechasPago,
+    fechasPagoIso: fechasPago.map(formatUtcIsoDateServer),
+    ajustesDiaHabil,
+    perfilSolicitud,
+    montoTotal,
+    montoCuota,
+    recargoAplicado,
+    advertencias,
+  };
+}
+
 function computeInstallmentSurchargeBps(installmentCount, rules = {}) {
   const k = installmentCount <= 1 ? 1 : installmentCount === 2 ? 2 : 3;
   const baseMap = rules.installmentFeeBaseBps || { 1: 630, 2: 1060, 3: 1490 };
@@ -732,11 +832,20 @@ export function createAlbaCreditRouter(options = {}) {
       const count = Number(installmentCount ?? cuotas);
       const principalCents = AUTHORIZED_TARIFFS_CENTS[serviceModality];
       const fechaInicio = caracasTodayIso();
+      const [fy, fm, fd] = fechaInicio.split('-').map(Number);
+      const fechaSolicitudDate = new Date(Date.UTC(fy, fm - 1, fd, 12, 0, 0));
+      const previewSurcharge = computeInstallmentSurchargeBps(count, rules);
+      const smartPlan = calcularCalendarioPagosServer({
+        fechaSolicitud: fechaSolicitudDate,
+        cuotas: count === 1 ? 1 : count === 2 ? 2 : 3,
+        montoPrincipal: principalCents / 100,
+        recargoPorcentaje: previewSurcharge.feeBps / 10000,
+      });
       const intervalDays = Number(rules.installmentIntervalDays || 15);
       const dueDates =
         Array.isArray(rawDueDates) && rawDueDates.length > 0
           ? rawDueDates
-          : generateQuincenalDueDates(fechaInicio, count, intervalDays);
+          : smartPlan.fechasPagoIso;
 
       if (!Number.isInteger(count) || count < 1 || count > 3 || dueDates.length !== count) {
         res.status(400).json({ error: 'Máximo 3 cuotas con fechas explícitas YYYY-MM-DD.' });
@@ -854,6 +963,7 @@ export function createAlbaCreditRouter(options = {}) {
         });
 
         const fechasVencimiento = planned.map((p) => p.dueDate);
+        const fechasPagoIsoTimestamps = fechasVencimiento.map((iso) => `${iso}T12:00:00.000Z`);
         const fechaVencimiento = fechasVencimiento[fechasVencimiento.length - 1] || addDaysIso(fechaInicio, count * intervalDays);
         const recargoPorcentaje = Math.round((feeBps / 100) * 100) / 100;
 
@@ -873,6 +983,10 @@ export function createAlbaCreditRouter(options = {}) {
           fecha_inicio: fechaInicio,
           fecha_vencimiento: fechaVencimiento,
           fechas_vencimiento: fechasVencimiento,
+          fechas_pago: fechasPagoIsoTimestamps,
+          perfil_solicitud: smartPlan.perfilSolicitud,
+          advertencias: smartPlan.advertencias,
+          ajustes_dia_habil: smartPlan.ajustesDiaHabil,
           bcvMonthlyInflationApplied: surchargeInfo.monthlyInflationRate,
           tierId: profile.tierId,
           ruleVersionId: rules.versionId,
@@ -906,12 +1020,15 @@ export function createAlbaCreditRouter(options = {}) {
           fechaInicio,
           fechaVencimiento,
           fechas_vencimiento: fechasVencimiento,
+          fechas_pago: fechasPagoIsoTimestamps,
+          perfil_solicitud: smartPlan.perfilSolicitud,
+          advertencias: smartPlan.advertencias,
           actorUid: req.albaAuth.uid,
           actorEmail: req.albaAuth.email || '',
           createdAt: now,
         });
         console.log(
-          `[AlbaCredit][Recargo] contract=${contractId} principal=${netPrincipalCents}c cuotas=${count} recargo=${recargoPorcentaje}% inflacionBCV=${(surchargeInfo.monthlyInflationRate * 100).toFixed(1)}% total=${totalFinancedCents}c fechas=[${fechasVencimiento.join(',')}]`
+          `[AlbaCredit][Recargo] contract=${contractId} perfil=${smartPlan.perfilSolicitud} principal=${netPrincipalCents}c cuotas=${count} recargo=${recargoPorcentaje}% inflacionBCV=${(surchargeInfo.monthlyInflationRate * 100).toFixed(1)}% total=${totalFinancedCents}c fechas=[${fechasVencimiento.join(',')}]`
         );
         if (bonusAppliedCents > 0) {
           tx.set(adminDb.collection('finance_double_ledger').doc(`LED_BONO_${contractId}`), {

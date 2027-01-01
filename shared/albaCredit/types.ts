@@ -141,7 +141,11 @@ export interface CreditContract {
   installmentCount: number; // 1..3
   fecha_inicio?: string; // YYYY-MM-DD
   fecha_vencimiento?: string; // Última fecha de vencimiento
-  fechas_vencimiento?: string[]; // Array con fecha de vencimiento de cada cuota (3ª en mes siguiente)
+  fechas_vencimiento?: string[]; // Array YYYY-MM-DD de cada cuota
+  fechas_pago?: string[]; // Array ISO timestamps calculados por el Motor Inteligente
+  perfil_solicitud?: 'principios' | 'mitad' | 'finales';
+  advertencias?: string[];
+  ajustes_dia_habil?: boolean[];
   recargo_porcentaje?: number; // e.g. 10, 18, 26
   bcvMonthlyInflationApplied?: number;
   bcvPolicySnapshot: string;

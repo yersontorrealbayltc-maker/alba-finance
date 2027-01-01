@@ -31,6 +31,7 @@ import {
 } from '../../../shared/albaCredit/types';
 import { formatUsdCents, formatVesCents } from '../../../shared/albaCredit/money';
 import { computeInstallmentSurchargeBps, previewCreditPlan } from '../../../shared/albaCredit/installmentEngine';
+import { calcularCalendarioPagos, parseIsoToUtcNoon } from '../../../shared/albaCredit/smartCalendarEngine';
 import { evaluateInflationMonitor } from '../../../shared/albaCredit/inflationMonitor';
 import { summarizeDoubleLedger } from '../../../shared/albaCredit/paymentVerificationEngine';
 import { Client360AndRequestsSection } from './Client360AndRequestsSection';
@@ -226,7 +227,13 @@ export const AlbaCreditAdminPanel: React.FC = () => {
       setErr('Selecciona un cliente para originar el contrato.');
       return;
     }
-    const activeDates = origDueDates.slice(0, origCount);
+    const surcharge = computeInstallmentSurchargeBps(origCount, rules);
+    const activeDates = calcularCalendarioPagos({
+      fechaSolicitud: parseIsoToUtcNoon(todayIsoDate()),
+      cuotas: (origCount <= 1 ? 1 : origCount === 2 ? 2 : 3) as 1 | 2 | 3,
+      montoPrincipal: SERVICE_CASH_PRICES_CENTS[origModality] / 100,
+      recargoPorcentaje: surcharge.feeBps / 10000,
+    }).fechasPagoIso;
     setBusy(true);
     setErr(null);
     setMsg(null);
@@ -845,24 +852,37 @@ export const AlbaCreditAdminPanel: React.FC = () => {
           </select>
         </div>
 
-        <div className="grid gap-2 sm:grid-cols-3">
-          {Array.from({ length: origCount }).map((_, idx) => (
-            <div key={idx}>
-              <label className="mb-1 block text-[11px] text-slate-400">Vencimiento cuota {idx + 1}</label>
-              <input
-                type="date"
-                required
-                value={origDueDates[idx] || todayIsoDate()}
-                onChange={(e) => {
-                  const next = [...origDueDates];
-                  next[idx] = e.target.value;
-                  setOrigDueDates(next);
-                }}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-              />
+        {(() => {
+          const s = computeInstallmentSurchargeBps(origCount, rules);
+          const cal = calcularCalendarioPagos({
+            fechaSolicitud: parseIsoToUtcNoon(todayIsoDate()),
+            cuotas: (origCount <= 1 ? 1 : origCount === 2 ? 2 : 3) as 1 | 2 | 3,
+            montoPrincipal: SERVICE_CASH_PRICES_CENTS[origModality] / 100,
+            recargoPorcentaje: s.feeBps / 10000,
+          });
+          return (
+            <div className="space-y-2 rounded-2xl border border-slate-800 bg-slate-950/70 p-3">
+              <p className="text-[11px] font-bold text-slate-300">
+                Fechas calculadas automáticamente por el Motor Inteligente (perfil: {cal.perfilSolicitud}, no editables):
+              </p>
+              <div className="grid gap-2 sm:grid-cols-3">
+                {cal.fechasPagoIso.map((iso, idx) => (
+                  <div key={`${iso}_${idx}`} className="rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs">
+                    <span className="block text-[10px] text-slate-400">
+                      Cuota {idx + 1}
+                      {cal.ajustesDiaHabil[idx] && (
+                        <span className="ml-1 rounded bg-sky-500/20 px-1 py-0.5 text-[9px] font-bold text-sky-300">
+                          Viernes hábil
+                        </span>
+                      )}
+                    </span>
+                    <strong className="text-white tabular-nums">{formatShortDate(iso)}</strong>
+                  </div>
+                ))}
+              </div>
             </div>
-          ))}
-        </div>
+          );
+        })()}
 
         <button
           type="submit"
