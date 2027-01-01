@@ -185,22 +185,72 @@ export function createAlbaCreditRouter(options = {}) {
     return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(new Date());
   }
 
+  function isValidIsoDate(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const [y, m, d] = value.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+
+  function validatePaymentReportInput({ bankAccount, originBank, referenceNumber, reportedAmountVesCents, paymentDate }) {
+    const isBinance = bankAccount?.accountType === 'binance';
+    const refTrimmed = String(referenceNumber || '').trim();
+    if (isBinance) {
+      if (refTrimmed.length < 4) return 'Ingresa un ID de orden Binance válido (mínimo 4 caracteres).';
+    } else {
+      const refDigits = refTrimmed.replace(/\D/g, '');
+      if (refDigits.length < 4) return 'La referencia debe tener al menos 4 dígitos.';
+    }
+    if (!isBinance && String(originBank || '').trim().length < 2) {
+      return 'Selecciona el banco desde el que realizaste el pago.';
+    }
+    if (!Number.isInteger(Number(reportedAmountVesCents)) || Number(reportedAmountVesCents) <= 0) {
+      return 'El monto pagado debe ser mayor que 0.';
+    }
+    if (!isValidIsoDate(String(paymentDate || '').trim())) {
+      return 'La fecha del pago no es válida (usa formato AAAA-MM-DD).';
+    }
+    return null;
+  }
+
   async function resolveOfficialBcvRates(adminDb, referenceDateIso) {
     const today = String(referenceDateIso || caracasTodayIso()).slice(0, 10);
-    const snap = await adminDb.collection('bcv_rates').orderBy('fetchedAt', 'desc').limit(50).get();
+    // Read all bcv_rates without limit(50) on fetchedAt so repeated failed fetches (INDISPONIBLE)
+    // can never push out the last valid official rate for today, weekends or holidays.
+    const snap = await adminDb.collection('bcv_rates').get();
     if (snap.empty) return { vigente: null, proxima: null };
 
+    const invalidStatuses = new Set(['INDISPONIBLE', 'ERROR', 'FALLIDO']);
     const valid = snap.docs
-      .map((d) => ({ id: d.id, ...d.data() }))
-      .filter((r) => r.verificationStatus !== 'INDISPONIBLE' && Number.isFinite(Number(r.rate)) && Number(r.rate) > 0 && typeof r.effectiveDate === 'string');
+      .map((d) => {
+        const data = d.data() || {};
+        const eff = typeof data.effectiveDate === 'string' ? data.effectiveDate.slice(0, 10) : '';
+        return { id: d.id, ...data, effectiveDate: eff, rate: Number(data.rate) };
+      })
+      .filter(
+        (r) =>
+          !invalidStatuses.has(String(r.verificationStatus || '').toUpperCase()) &&
+          Number.isFinite(r.rate) &&
+          r.rate > 0 &&
+          isValidIsoDate(r.effectiveDate)
+      );
 
+    // Greatest effectiveDate <= today (covers business days, weekends & holidays; future rate never overrides today)
     const pastOrToday = valid
       .filter((r) => r.effectiveDate <= today)
-      .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate) || String(b.fetchedAt || '').localeCompare(String(a.fetchedAt || '')));
+      .sort(
+        (a, b) =>
+          b.effectiveDate.localeCompare(a.effectiveDate) ||
+          String(b.fetchedAt || '').localeCompare(String(a.fetchedAt || ''))
+      );
 
     const future = valid
       .filter((r) => r.effectiveDate > today)
-      .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate) || String(b.fetchedAt || '').localeCompare(String(a.fetchedAt || '')));
+      .sort(
+        (a, b) =>
+          a.effectiveDate.localeCompare(b.effectiveDate) ||
+          String(b.fetchedAt || '').localeCompare(String(a.fetchedAt || ''))
+      );
 
     return {
       vigente: pastOrToday[0] || null,
@@ -689,7 +739,7 @@ export function createAlbaCreditRouter(options = {}) {
         idempotencyKey,
       } = req.body || {};
 
-      if (!installmentId || !bankAccountId || !originBank || !referenceNumber || !idempotencyKey) {
+      if (!installmentId || !bankAccountId || !idempotencyKey) {
         res.status(400).json({ error: 'Faltan datos obligatorios del reporte de pago.' });
         return;
       }
@@ -703,16 +753,36 @@ export function createAlbaCreditRouter(options = {}) {
         res.status(400).json({ error: 'Los datos bancarios receptores aún no han sido configurados por el administrador.' });
         return;
       }
-      if (!bankSnap.docs.some((d) => d.id === bankAccountId)) {
+      const bankDoc = bankSnap.docs.find((d) => d.id === bankAccountId);
+      if (!bankDoc) {
         res.status(400).json({ error: 'Cuenta bancaria receptora inválida o inactiva.' });
         return;
       }
-      if (!latestBcv || latestBcv.verificationStatus === 'INDISPONIBLE' || !latestBcv.rate) {
-        res.status(503).json({ error: 'Tasa oficial BCV no disponible. No se puede calcular el monto en VES.' });
+      const bankAccountData = bankDoc.data() || {};
+      const resolvedOriginBank =
+        bankAccountData.accountType === 'binance'
+          ? String(originBank || 'Binance Pay').trim() || 'Binance Pay'
+          : String(originBank || '').trim();
+      const normalizedPaymentDate = String(paymentDate || caracasTodayIso()).trim();
+
+      const payloadErr = validatePaymentReportInput({
+        bankAccount: bankAccountData,
+        originBank: resolvedOriginBank,
+        referenceNumber,
+        reportedAmountVesCents,
+        paymentDate: normalizedPaymentDate,
+      });
+      if (payloadErr) {
+        res.status(400).json({ error: payloadErr });
         return;
       }
 
-      const fp = refFingerprint(originBank, referenceNumber);
+      if (!latestBcv || latestBcv.verificationStatus === 'INDISPONIBLE' || !latestBcv.rate) {
+        res.status(503).json({ error: 'No hay una tasa oficial BCV vigente disponible. Intenta de nuevo o avisa al gimnasio.' });
+        return;
+      }
+
+      const fp = refFingerprint(resolvedOriginBank, referenceNumber);
       const reportId = `PAY_${crypto.createHash('sha256').update(`${req.albaAuth.uid}:${idempotencyKey}`).digest('hex').slice(0, 16)}`;
       const now = new Date().toISOString();
 
@@ -740,7 +810,7 @@ export function createAlbaCreditRouter(options = {}) {
 
         // Atomic deterministic lock prevents concurrent duplicate references even across different idempotencyKeys
         if (lockSnap.exists && lockSnap.data().status !== 'REJECTED') {
-          throw new Error(`La referencia ${referenceNumber} del banco ${originBank} ya fue reportada o confirmada.`);
+          throw new Error(`La referencia ${referenceNumber} del banco ${resolvedOriginBank} ya fue reportada o confirmada.`);
         }
 
         const expectedVesCents = convertUsdCentsToVesCents(inst.remainingUsdCents, latestBcv.rate);
@@ -751,7 +821,7 @@ export function createAlbaCreditRouter(options = {}) {
           contractId: inst.contractId,
           installmentId,
           bankAccountId,
-          originBank: String(originBank).trim(),
+          originBank: resolvedOriginBank,
           referenceNumber: String(referenceNumber).trim(),
           referenceFingerprint: fp,
           reportedAmountVesCents: Number(reportedAmountVesCents),
@@ -1382,12 +1452,8 @@ export function createAlbaCreditRouter(options = {}) {
         res.status(400).json({ error: 'Selecciona entre 1 y 12 cuotas para reportar.' });
         return;
       }
-      if (!bankAccountId || !originBank || !referenceNumber || !idempotencyKey) {
+      if (!bankAccountId || !idempotencyKey) {
         res.status(400).json({ error: 'Faltan datos obligatorios del reporte de pago.' });
-        return;
-      }
-      if (!Number.isInteger(Number(reportedAmountVesCents)) || Number(reportedAmountVesCents) <= 0) {
-        res.status(400).json({ error: 'El monto reportado en VES debe ser un entero positivo en centavos.' });
         return;
       }
 
@@ -1396,17 +1462,35 @@ export function createAlbaCreditRouter(options = {}) {
         res.status(400).json({ error: 'La cuenta bancaria receptora no está activa.' });
         return;
       }
+      const bankAccountData = bankSnap.data() || {};
+      const resolvedOriginBank =
+        bankAccountData.accountType === 'binance'
+          ? String(originBank || 'Binance Pay').trim() || 'Binance Pay'
+          : String(originBank || '').trim();
+      const normalizedPaymentDate = String(paymentDate || caracasTodayIso()).trim();
+
+      const payloadErr = validatePaymentReportInput({
+        bankAccount: bankAccountData,
+        originBank: resolvedOriginBank,
+        referenceNumber,
+        reportedAmountVesCents,
+        paymentDate: normalizedPaymentDate,
+      });
+      if (payloadErr) {
+        res.status(400).json({ error: payloadErr });
+        return;
+      }
 
       const latestBcv = await getLatestOfficialBcvRate(adminDb);
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayIso = caracasTodayIso();
       if (!latestBcv || latestBcv.verificationStatus === 'INDISPONIBLE' || !latestBcv.rate) {
-        res.status(503).json({ error: 'Tasa oficial BCV no disponible.' });
+        res.status(503).json({ error: 'No hay una tasa oficial BCV vigente disponible. Intenta de nuevo o avisa al gimnasio.' });
         return;
       }
 
       const cleanIds = Array.from(new Set(installmentIds.map(String)));
       const reportId = `REP_${String(idempotencyKey).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48)}`;
-      const fingerprint = refFingerprint(originBank, referenceNumber);
+      const fingerprint = refFingerprint(resolvedOriginBank, referenceNumber);
       const now = new Date().toISOString();
 
       const out = await adminDb.runTransaction(async (tx) => {
@@ -1464,7 +1548,7 @@ export function createAlbaCreditRouter(options = {}) {
           customerId: ownerUid,
           customerName,
           bankAccountId: String(bankAccountId),
-          originBank: String(originBank).trim(),
+          originBank: resolvedOriginBank,
           referenceNumber: String(referenceNumber).trim(),
           referenceFingerprint: fingerprint,
           reportedAmountVesCents: Number(reportedAmountVesCents),
@@ -1473,7 +1557,7 @@ export function createAlbaCreditRouter(options = {}) {
           bonusAppliedCents,
           appliedBcvRate: latestBcv.rate,
           appliedBcvEffectiveDate: latestBcv.effectiveDate,
-          paymentDate: String(paymentDate || todayIso),
+          paymentDate: normalizedPaymentDate,
           receiptImageDataUrl: String(receiptImageDataUrl || ''),
           status: 'IN_REVIEW',
           idempotencyKey: String(idempotencyKey),

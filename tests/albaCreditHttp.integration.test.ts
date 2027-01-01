@@ -419,7 +419,7 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
           installmentId: targetInst!.id,
           bankAccountId: 'bank-1',
           originBank: 'Mercantil',
-          referenceNumber: 'CONC-REF-999',
+          referenceNumber: 'CONC-REF-9999',
           reportedAmountVesCents: 36225,
           paymentDate: '2026-12-31',
           receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
@@ -433,7 +433,7 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
           installmentId: targetInst!.id,
           bankAccountId: 'bank-1',
           originBank: 'Mercantil',
-          referenceNumber: 'CONC-REF-999',
+          referenceNumber: 'CONC-REF-9999',
           reportedAmountVesCents: 36225,
           paymentDate: '2026-12-31',
           receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
@@ -617,5 +617,197 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     expect(cashRes.status).toBe(201);
     const cashBody = await cashRes.json();
     expect(cashBody.pointsEarned).toBe(18);
+  });
+
+  it('BCV en día hábil y feriado: 55 consultas fallidas y la tasa de mañana jamás anulan la tasa vigente', async () => {
+    // Seed valid rates for 2026-12-30, 2026-12-31, and a future rate for 2027-01-04
+    const bcvMap = new Map<string, Record<string, unknown>>();
+    bcvMap.set('bcv-30', {
+      rate: 52.4,
+      effectiveDate: '2026-12-30',
+      fetchedAt: '2026-12-30T14:00:00.000Z',
+      verificationStatus: 'VERIFICADO',
+      source: 'bcv_oficial',
+    });
+    bcvMap.set('bcv-31', {
+      rate: 53.1,
+      effectiveDate: '2026-12-31',
+      fetchedAt: '2026-12-31T14:00:00.000Z',
+      verificationStatus: 'VERIFICADO',
+      source: 'bcv_oficial',
+    });
+    bcvMap.set('bcv-future', {
+      rate: 54.0,
+      effectiveDate: '2027-01-04',
+      fetchedAt: '2026-12-31T21:00:00.000Z',
+      verificationStatus: 'VERIFICADO',
+      source: 'bcv_oficial',
+    });
+    // Add 55 newer failed fetches (INDISPONIBLE) — must NOT push out valid rates!
+    for (let i = 0; i < 55; i += 1) {
+      bcvMap.set(`bcv-fail-${i}`, {
+        rate: null,
+        effectiveDate: '2027-01-01',
+        fetchedAt: `2027-01-01T${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}:00.000Z`,
+        verificationStatus: 'INDISPONIBLE',
+        source: 'bcv_error',
+      });
+    }
+    adminDb._store.set('bcv_rates', bcvMap);
+
+    // 1. Business day (2026-12-31): picks 53.10, exposes 54.00 as nextRate
+    const bizRes = await fetch(`${baseUrl}/bcv/latest?date=2026-12-31&usdCents=500`, {
+      headers: { Authorization: 'Bearer client-token' },
+    });
+    expect(bizRes.status).toBe(200);
+    const biz = await bizRes.json();
+    expect(biz.available).toBe(true);
+    expect(biz.rate).toBe(53.1);
+    expect(biz.effectiveDate).toBe('2026-12-31');
+    expect(biz.nextRate).toBe(54.0);
+    expect(biz.usedWeekendHolidayFallback).toBe(false);
+
+    // 2. Holiday (2027-01-01, Año Nuevo): falls back to latest valid <= today (53.10 on 2026-12-31)
+    const holRes = await fetch(`${baseUrl}/bcv/latest?date=2027-01-01&usdCents=500`, {
+      headers: { Authorization: 'Bearer client-token' },
+    });
+    expect(holRes.status).toBe(200);
+    const hol = await holRes.json();
+    expect(hol.available).toBe(true);
+    expect(hol.rate).toBe(53.1);
+    expect(hol.effectiveDate).toBe('2026-12-31');
+    expect(hol.usedWeekendHolidayFallback).toBe(true);
+  });
+
+  it('reporte de pago funciona con comprobante, sin comprobante y en Binance Pay (sin banco origen); rechaza <4 dígitos', async () => {
+    // Seed active Binance Pay account alongside bank-1
+    const banks = adminDb._store.get('bank_accounts') || new Map();
+    banks.set('bank-binance', {
+      id: 'bank-binance',
+      label: 'Binance Pay Alba Fitness',
+      bankCode: '',
+      bankName: 'Binance Pay',
+      accountHolder: 'Alba Fitness C.A.',
+      taxOrPersonalId: 'N/A',
+      accountNumberOrPhone: 'pagos@albafitness.com',
+      accountType: 'binance',
+      currency: 'USD',
+      order: 2,
+      active: true,
+    });
+    adminDb._store.set('bank_accounts', banks);
+
+    // Ensure at least 3 unpaid installments exist
+    const insts = adminDb._store.get('credit_installments') || new Map();
+    for (let k = 1; k <= 3; k += 1) {
+      insts.set(`inst-pay-test-${k}`, {
+        id: `inst-pay-test-${k}`,
+        contractId: 'CR-PAY-TEST',
+        customerId: 'client-1',
+        installmentNumber: k,
+        totalInstallments: 3,
+        dueDate: `2027-02-0${k}`,
+        amountUsdCents: 500,
+        paidUsdCents: 0,
+        remainingUsdCents: 500,
+        status: 'pendiente',
+      });
+    }
+    adminDb._store.set('credit_installments', insts);
+
+    // 1. Bs reference with < 4 digits is rejected with 400
+    const badRefRes = await fetch(`${baseUrl}/payments/report`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installmentId: 'inst-pay-test-1',
+        bankAccountId: 'bank-1',
+        originBank: 'Banesco',
+        referenceNumber: '123',
+        reportedAmountVesCents: 26550,
+        paymentDate: '2027-01-01',
+        receiptImageDataUrl: '',
+        idempotencyKey: 'idem-bad-ref',
+      }),
+    });
+    expect(badRefRes.status).toBe(400);
+
+    // 2. Bs SIN comprobante -> 201
+    const noReceiptRes = await fetch(`${baseUrl}/payments/report`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installmentId: 'inst-pay-test-1',
+        bankAccountId: 'bank-1',
+        originBank: 'Banesco',
+        referenceNumber: '445566',
+        reportedAmountVesCents: 26550,
+        paymentDate: '2027-01-01',
+        receiptImageDataUrl: '',
+        idempotencyKey: 'idem-no-receipt',
+      }),
+    });
+    expect(noReceiptRes.status).toBe(201);
+    const noReceiptBody = await noReceiptRes.json();
+    expect(noReceiptBody.receiptImageDataUrl).toBe('');
+
+    // 3. Bs CON comprobante -> 201
+    const withReceiptRes = await fetch(`${baseUrl}/payments/report`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installmentId: 'inst-pay-test-2',
+        bankAccountId: 'bank-1',
+        originBank: 'Mercantil',
+        referenceNumber: '778899',
+        reportedAmountVesCents: 26550,
+        paymentDate: '2027-01-01',
+        receiptImageDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+        idempotencyKey: 'idem-with-receipt',
+      }),
+    });
+    expect(withReceiptRes.status).toBe(201);
+    const withReceiptBody = await withReceiptRes.json();
+    expect(withReceiptBody.receiptImageDataUrl).toBe('data:image/jpeg;base64,/9j/4AAQ');
+
+    // 4. Binance Pay SIN banco de origen y SIN comprobante -> 201
+    const binanceRes = await fetch(`${baseUrl}/payments/report`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installmentId: 'inst-pay-test-3',
+        bankAccountId: 'bank-binance',
+        originBank: '',
+        referenceNumber: 'ORD-99112233',
+        reportedAmountVesCents: 26550,
+        paymentDate: '2027-01-01',
+        receiptImageDataUrl: '',
+        idempotencyKey: 'idem-binance-ok',
+      }),
+    });
+    expect(binanceRes.status).toBe(201);
+    const binanceBody = await binanceRes.json();
+    expect(binanceBody.originBank).toBe('Binance Pay');
+    expect(binanceBody.receiptImageDataUrl).toBe('');
+
+    // 5. Truly NO valid BCV rate -> 503 with clear error message
+    adminDb._store.set('bcv_rates', new Map());
+    const noBcvRes = await fetch(`${baseUrl}/payments/report`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installmentId: 'inst-pay-test-3',
+        bankAccountId: 'bank-binance',
+        originBank: '',
+        referenceNumber: 'ORD-99998888',
+        reportedAmountVesCents: 26550,
+        paymentDate: '2027-01-01',
+        receiptImageDataUrl: '',
+        idempotencyKey: 'idem-no-bcv',
+      }),
+    });
+    expect(noBcvRes.status).toBe(503);
+    const noBcvBody = await noBcvRes.json();
+    expect(noBcvBody.error).toMatch(/tasa oficial BCV/i);
   });
 });

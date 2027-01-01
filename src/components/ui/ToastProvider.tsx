@@ -32,7 +32,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setItems((prev) => [...prev.slice(-3), { ...item, id }]);
     setTimeout(() => {
       setItems((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, 3000);
   }, []);
 
   const value: ToastContextValue = {
@@ -48,7 +48,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       {children}
       <div
         aria-live="polite"
-        className="pointer-events-none fixed bottom-20 right-4 z-[70] flex w-full max-w-sm flex-col gap-2 md:bottom-6"
+        className="pointer-events-none fixed left-4 right-4 top-4 z-[70] mx-auto flex w-auto max-w-sm flex-col gap-2 sm:left-auto sm:right-4 sm:w-full"
       >
         {items.map((t) => {
           const styles: Record<ToastTone, string> = {

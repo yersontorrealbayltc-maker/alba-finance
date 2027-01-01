@@ -100,6 +100,7 @@ export const ClientCreditHub: React.FC = () => {
     nextRate?: number | null;
     nextEffectiveDate?: string | null;
     fetchedAt?: string | null;
+    warning?: string;
   } | null>(null);
 
   // Pay wizard pre-selection
@@ -215,7 +216,15 @@ export const ClientCreditHub: React.FC = () => {
     albaCreditApi
       .getLatestBcvQuote()
       .then(setBcvQuote)
-      .catch(() => setBcvQuote({ available: false, verificationStatus: 'INDISPONIBLE', rate: null, effectiveDate: null }));
+      .catch((err) =>
+        setBcvQuote({
+          available: false,
+          verificationStatus: 'INDISPONIBLE',
+          rate: null,
+          effectiveDate: null,
+          warning: err instanceof Error ? err.message : 'No se pudo consultar la tasa oficial BCV.',
+        })
+      );
 
     return () => {
       unsubs.forEach((u) => u());
@@ -227,6 +236,21 @@ export const ClientCreditHub: React.FC = () => {
       setCreditRequests([]);
     };
   }, [uid, hasProfile, effectiveRole, loading]);
+
+  const handleRetryBcv = async () => {
+    try {
+      const fresh = await albaCreditApi.getLatestBcvQuote();
+      setBcvQuote(fresh);
+    } catch (err) {
+      setBcvQuote({
+        available: false,
+        verificationStatus: 'INDISPONIBLE',
+        rate: null,
+        effectiveDate: null,
+        warning: err instanceof Error ? err.message : 'No se pudo consultar la tasa oficial BCV.',
+      });
+    }
+  };
 
   const today = todayIsoDate();
   const unpaidInstallments = useMemo(
@@ -998,6 +1022,7 @@ export const ClientCreditHub: React.FC = () => {
             availableBonusCents={availableBonusCents}
             maxBonusCoveragePct={ruleVersion.bonusMaxCoveragePercent ?? 50}
             legacyFiadoDebtUsd={legacyFiadoCents / 100}
+            onRetryBcv={handleRetryBcv}
             onSuccess={() => setTab('actividad')}
             onGoHome={() => setTab('inicio')}
           />

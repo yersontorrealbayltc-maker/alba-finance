@@ -32,12 +32,21 @@ interface Props {
     rate: number | null;
     effectiveDate: string | null;
     verificationStatus: string;
+    warning?: string;
   } | null;
   availableBonusCents?: number;
   maxBonusCoveragePct?: number;
   legacyFiadoDebtUsd: number;
+  onRetryBcv?: () => Promise<void> | void;
   onSuccess: () => void;
   onGoHome?: () => void;
+}
+
+function isValidIsoDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
 const STORAGE_KEY = 'alba_pay_wizard_v2';
@@ -76,6 +85,7 @@ export const ClientPayWizard: React.FC<Props> = ({
   availableBonusCents = 0,
   maxBonusCoveragePct = 50,
   legacyFiadoDebtUsd,
+  onRetryBcv,
   onSuccess,
   onGoHome,
 }) => {
@@ -319,15 +329,45 @@ export const ClientPayWizard: React.FC<Props> = ({
     }
   };
 
-  const numericAmount = Number(reportedAmount);
-  const isStep4Valid =
-    referenceNumber.trim().length >= 4 &&
-    Number.isFinite(numericAmount) &&
-    numericAmount > 0 &&
-    Boolean(paymentDate) &&
-    (isBinance || originBank.trim().length >= 2) &&
-    Boolean(activeBank) &&
-    selectedList.length > 0;
+  const [retryingBcv, setRetryingBcv] = useState(false);
+
+  const handleRetryBcvClick = async () => {
+    if (!onRetryBcv || retryingBcv) return;
+    setRetryingBcv(true);
+    try {
+      await onRetryBcv();
+    } finally {
+      setRetryingBcv(false);
+    }
+  };
+
+  const normalizedAmountStr = String(reportedAmount || '').replace(',', '.').trim();
+  const numericAmount = Number(normalizedAmountStr);
+  const referenceDigitsCount = referenceNumber.replace(/\D/g, '').length;
+  const hasValidReference = isBinance ? referenceNumber.trim().length >= 4 : referenceDigitsCount >= 4;
+  const hasValidOriginBank = isBinance || originBank.trim().length >= 2;
+  const hasValidAmount = normalizedAmountStr.length > 0 && Number.isFinite(numericAmount) && numericAmount > 0;
+  const hasValidDate = isValidIsoDate(paymentDate.trim());
+  const hasValidBcv = Boolean(bcvQuote?.available && typeof bcvQuote.rate === 'number' && bcvQuote.rate > 0);
+
+  const missingFields: string[] = [];
+  if (!activeBank) missingFields.push('método de pago');
+  if (selectedList.length === 0) missingFields.push('cuota a pagar');
+  if (!hasValidReference) {
+    missingFields.push(isBinance ? 'ID de la orden (mín. 4 caracteres)' : 'referencia (mín. 4 dígitos)');
+  }
+  if (!hasValidOriginBank) missingFields.push('banco de origen');
+  if (!hasValidAmount) missingFields.push('monto mayor que 0');
+  if (!hasValidDate) missingFields.push('fecha válida');
+
+  const isStep4Valid = missingFields.length === 0;
+  const submitBlockedReason = !online
+    ? 'Sin conexión a internet.'
+    : missingFields.length > 0
+      ? `Falta: ${missingFields.join(', ')}`
+      : !hasValidBcv
+        ? 'Falta: tasa oficial BCV vigente (toca Reintentar arriba)'
+        : null;
 
   const handleSubmit = async () => {
     if (submitGuardRef.current || submitting) return;
@@ -340,10 +380,12 @@ export const ClientPayWizard: React.FC<Props> = ({
     // Convert USD input to VES cents using BCV rate if Binance Pay, otherwise use VES directly
     let reportedVesCents = Math.round(numericAmount * 100);
     if (isBinance) {
-      if (bcvQuote?.available && bcvQuote.rate) {
+      if (hasValidBcv && bcvQuote?.rate) {
         reportedVesCents = convertUsdCentsToVesCents(Math.round(numericAmount * 100), bcvQuote.rate);
       } else {
-        setSubmitError('La tasa BCV no está disponible para registrar el equivalente.');
+        setSubmitError(
+          bcvQuote?.warning || 'No hay una tasa oficial BCV vigente disponible. Toca Reintentar o avisa al gimnasio.'
+        );
         return;
       }
     }
@@ -1053,16 +1095,50 @@ export const ClientPayWizard: React.FC<Props> = ({
             </Button>
           )}
           {step === 3 && (
-            <Button
-              type="button"
-              variant="primary"
-              loading={submitting}
-              disabled={!isStep4Valid || submitting || !online || !bcvQuote?.available}
-              onClick={handleSubmit}
-              className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
-            >
-              Enviar para revisión
-            </Button>
+            <div className="space-y-2">
+              {!hasValidBcv && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-rose-500/50 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-200"
+                >
+                  <span className="min-w-0 flex-1 font-semibold">
+                    {bcvQuote?.warning || 'No hay una tasa oficial BCV vigente disponible en este momento.'}
+                  </span>
+                  {onRetryBcv && (
+                    <button
+                      type="button"
+                      disabled={retryingBcv}
+                      onClick={handleRetryBcvClick}
+                      className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl bg-rose-500/25 px-3 text-xs font-extrabold text-white hover:bg-rose-500/35 disabled:opacity-60"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${retryingBcv ? 'animate-spin' : ''}`} />
+                      <span>{retryingBcv ? 'Cargando...' : 'Reintentar'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <Button
+                type="button"
+                variant="primary"
+                loading={submitting}
+                disabled={!isStep4Valid || submitting || !online || !hasValidBcv}
+                onClick={handleSubmit}
+                className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
+              >
+                Enviar para revisión
+              </Button>
+
+              {!submitting && submitBlockedReason && (
+                <p
+                  role="status"
+                  aria-live="polite"
+                  className="text-center text-xs font-semibold text-amber-300"
+                >
+                  {submitBlockedReason}
+                </p>
+              )}
+            </div>
           )}
         </div>
       </div>
