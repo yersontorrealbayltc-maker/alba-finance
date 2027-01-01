@@ -47,10 +47,12 @@ interface BankStatementLine {
 }
 
 export type PayTab = 'revisar' | 'historial' | 'conciliacion' | 'cuentas';
+export type ReviewKindFilter = 'todos' | 'cuotas' | 'contado';
 type WizardMethodKind = 'pago_movil' | 'transferencia' | 'binance';
 
 interface Props {
   initialSubTab?: PayTab;
+  initialReviewFilter?: ReviewKindFilter;
 }
 
 function getMethodTypeLabel(b: Pick<BankAccountConfig, 'accountType'>): string {
@@ -93,11 +95,12 @@ function buildClientPreviewRows(method: {
   ];
 }
 
-export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab }) => {
+export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab, initialReviewFilter }) => {
   const { firebaseUser } = useAuth();
   const toast = useToast();
 
   const [subTab, setSubTab] = useState<PayTab>(initialSubTab || 'revisar');
+  const [reviewKindFilter, setReviewKindFilter] = useState<ReviewKindFilter>(initialReviewFilter || 'todos');
   const [reports, setReports] = useState<PaymentReport[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccountConfig[]>([]);
   const [statementLines, setStatementLines] = useState<BankStatementLine[]>([]);
@@ -105,15 +108,22 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab }) =>
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  // Sync subTab when parent changes initialSubTab (e.g. from "Más" -> Métodos de pago or Config -> Ir a Cuentas)
+  // Sync subTab & filter when parent changes initialSubTab / initialReviewFilter
   useEffect(() => {
     if (initialSubTab) {
       setSubTab(initialSubTab);
     }
   }, [initialSubTab]);
 
-  // Side-by-side review cursor
-  const [reviewIdx, setReviewIdx] = useState(0);
+  useEffect(() => {
+    if (initialReviewFilter) {
+      setReviewKindFilter(initialReviewFilter);
+    }
+  }, [initialReviewFilter]);
+
+  // Review detail modal & confirmation state
+  const [selectedReviewReport, setSelectedReviewReport] = useState<PaymentReport | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'approve' | 'reject' | null>(null);
   const [partialUsd, setPartialUsd] = useState('');
   const [rejectReason, setRejectReason] = useState('');
   const [busy, setBusy] = useState(false);
@@ -210,7 +220,13 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab }) =>
   }, [bankAccounts]);
 
   const pending = reports.filter((r) => r.status === 'PENDING' || r.status === 'IN_REVIEW');
-  const currentReview = pending[reviewIdx] || pending[0] || null;
+  const pendingContadoCount = pending.filter((r) => r.paymentKind === 'contado').length;
+  const pendingCuotasCount = pending.length - pendingContadoCount;
+  const filteredPending = pending.filter((r) => {
+    if (reviewKindFilter === 'contado') return r.paymentKind === 'contado';
+    if (reviewKindFilter === 'cuotas') return r.paymentKind !== 'contado';
+    return true;
+  });
   const histList = reports.filter((r) => r.status === histFilter);
 
   const resolvedAccountType: 'pago_movil' | 'corriente' | 'ahorro' | 'binance' =
@@ -384,10 +400,20 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab }) =>
   const handleConfirm = async (rep: PaymentReport) => {
     setBusy(true);
     try {
-      const customCents = partialUsd.trim() ? Math.round(Number(partialUsd) * 100) : undefined;
+      const customCents =
+        rep.paymentKind !== 'contado' && partialUsd.trim()
+          ? Math.round(Number(partialUsd) * 100)
+          : undefined;
       await albaCreditApi.confirmPaymentReport(rep.id, customCents);
       setPartialUsd('');
-      toast.success('Pago aprobado', `Ref. ${rep.referenceNumber} acreditada. Deuda actualizada y puntos sumados.`);
+      setConfirmAction(null);
+      setSelectedReviewReport(null);
+      toast.success(
+        'Pago aprobado',
+        rep.paymentKind === 'contado'
+          ? `Pago de contado Ref. ${rep.referenceNumber} aprobado. Ingreso registrado, período activo y puntos sumados.`
+          : `Ref. ${rep.referenceNumber} acreditada. Deuda actualizada y puntos sumados.`
+      );
     } catch (err) {
       toast.error('No se pudo aprobar', err instanceof Error ? err.message : '');
     } finally {
@@ -404,6 +430,8 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab }) =>
     try {
       await albaCreditApi.rejectPaymentReport(rep.id, rejectReason.trim());
       setRejectReason('');
+      setConfirmAction(null);
+      setSelectedReviewReport(null);
       toast.info('Reporte rechazado', 'El cliente verá el motivo y podrá reportar de nuevo.');
     } catch (err) {
       toast.error('Error rechazando reporte', err instanceof Error ? err.message : '');
@@ -548,123 +576,301 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab }) =>
 
       {/* TAB 1: POR REVISAR */}
       {!loadingData && !loadError && subTab === 'revisar' && (
-        !currentReview ? (
-          <EmptyState
-            icon={<CheckCircle2 className="h-8 w-8 text-emerald-400" />}
-            title="No hay pagos por revisar"
-            description="Todos los reportes de tus clientes están al día."
-          />
-        ) : (
-          <Card className="grid gap-5 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 lg:grid-cols-12">
-            <div className="lg:col-span-6">
-              {currentReview.receiptImageDataUrl ? (
-                <img
-                  src={currentReview.receiptImageDataUrl}
-                  alt="Comprobante bancario"
-                  className="max-h-[420px] w-full rounded-[16px] border border-[#1e293b] bg-[#090b10] object-contain"
-                />
-              ) : (
-                <div className="flex h-52 flex-col items-center justify-center gap-2 rounded-[16px] border border-[#1e293b] bg-[#090b10] text-xs text-[#94a3b8]">
-                  <Building2 className="h-6 w-6 text-slate-600" />
-                  <span>Sin comprobante adjunto (opcional)</span>
-                </div>
-              )}
+        <div className="space-y-4">
+          {/* Filter pills: Todos | Cuotas | Contado */}
+          <div className="grid grid-cols-3 gap-1.5 rounded-[16px] border border-[#1e293b] bg-[#0f172a] p-1">
+            {(
+              [
+                { id: 'todos' as const, label: 'Todos', count: pending.length },
+                { id: 'cuotas' as const, label: 'Cuotas', count: pendingCuotasCount },
+                { id: 'contado' as const, label: 'Contado', count: pendingContadoCount },
+              ]
+            ).map((f) => {
+              const active = reviewKindFilter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setReviewKindFilter(f.id)}
+                  className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-[12px] px-2 text-xs font-extrabold transition ${
+                    active ? 'bg-[#f97316] text-slate-950 shadow-sm' : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+                  }`}
+                >
+                  <span>{f.label}</span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${
+                      active ? 'bg-slate-950/20 text-slate-950' : 'bg-[#1e293b] text-[#f1f5f9]'
+                    }`}
+                  >
+                    {f.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {filteredPending.length === 0 ? (
+            <EmptyState
+              icon={<CheckCircle2 className="h-8 w-8 text-emerald-400" />}
+              title={
+                reviewKindFilter === 'contado'
+                  ? 'No hay pagos de contado por revisar'
+                  : reviewKindFilter === 'cuotas'
+                    ? 'No hay pagos de cuotas por revisar'
+                    : 'No hay pagos por revisar'
+              }
+              description="Todos los reportes en esta categoría están al día."
+            />
+          ) : (
+            <div className="space-y-3">
+              {filteredPending.map((rep) => {
+                const isContado = rep.paymentKind === 'contado';
+                const methodLabel =
+                  bankById[rep.bankAccountId]?.label ||
+                  bankById[rep.bankAccountId]?.bankName ||
+                  rep.originBank;
+                const modLabel =
+                  rep.serviceModality === 'mensualidad'
+                    ? 'Mensualidad'
+                    : rep.serviceModality === 'semana'
+                      ? 'Semana'
+                      : 'Sesión';
+                return (
+                  <button
+                    key={rep.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedReviewReport(rep);
+                      setConfirmAction(null);
+                      setPartialUsd('');
+                      setRejectReason('');
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-[16px] border border-[#1e293b] bg-[#0f172a] p-4 text-left transition hover:border-[#f97316]"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="truncate text-sm font-extrabold text-[#f1f5f9]">{rep.customerName}</p>
+                        <Badge tone={isContado ? 'info' : 'neutral'}>
+                          {isContado ? 'Contado' : 'Cuota'}
+                        </Badge>
+                        {rep.receiptImageDataUrl && <Badge tone="success">Comprobante</Badge>}
+                      </div>
+                      {isContado && rep.serviceModality && (
+                        <p className="text-xs font-semibold text-orange-300">
+                          {modLabel} {rep.servicePeriodKey ? `· ${rep.servicePeriodKey}` : ''}
+                        </p>
+                      )}
+                      <p className="truncate text-xs text-[#94a3b8]">
+                        {methodLabel} · Ref. <strong className="text-[#f1f5f9]">{rep.referenceNumber}</strong>
+                      </p>
+                      <p className="text-[11px] text-[#94a3b8]">{formatShortDate(rep.paymentDate)}</p>
+                    </div>
+                    <div className="shrink-0 text-right tabular-nums">
+                      <p className="text-sm font-extrabold text-[#f1f5f9]">
+                        {formatUsdCents(rep.expectedAmountUsdCents)}
+                      </p>
+                      <p className="text-xs text-[#f97316]">{formatVesCents(rep.reportedAmountVesCents)}</p>
+                      <span className="mt-1 inline-flex items-center gap-1 text-[11px] font-bold text-[#94a3b8]">
+                        <span>Revisar</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
-            <div className="flex flex-col justify-between space-y-4 lg:col-span-6">
-              <div className="space-y-3 text-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <Badge tone="warning">
-                    Pendiente {reviewIdx + 1} de {pending.length}
-                  </Badge>
-                  {pending.length > 1 && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setReviewIdx((i) => (i + 1) % pending.length)}
-                    >
-                      <span>Siguiente</span>
-                      <ArrowRight className="h-4 w-4" />
-                    </Button>
+          )}
+
+          {/* Review Detail Modal with Confirmation */}
+          <Modal
+            open={selectedReviewReport !== null}
+            onClose={() => {
+              if (!busy) {
+                setSelectedReviewReport(null);
+                setConfirmAction(null);
+              }
+            }}
+            title={
+              selectedReviewReport
+                ? selectedReviewReport.paymentKind === 'contado'
+                  ? 'Revisar pago de contado'
+                  : 'Revisar pago de cuota'
+                : ''
+            }
+          >
+            {selectedReviewReport && (() => {
+              const rep = selectedReviewReport;
+              const isContado = rep.paymentKind === 'contado';
+              const modLabel =
+                rep.serviceModality === 'mensualidad'
+                  ? 'Mensualidad'
+                  : rep.serviceModality === 'semana'
+                    ? 'Semana'
+                    : 'Sesión';
+              return (
+                <div className="space-y-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-base font-extrabold text-[#f1f5f9]">{rep.customerName}</h3>
+                    <Badge tone={isContado ? 'info' : 'warning'}>
+                      {isContado ? 'Contado' : 'Cuota'}
+                    </Badge>
+                  </div>
+
+                  {rep.receiptImageDataUrl ? (
+                    <img
+                      src={rep.receiptImageDataUrl}
+                      alt="Comprobante bancario"
+                      className="max-h-60 w-full rounded-[16px] border border-[#1e293b] bg-[#090b10] object-contain"
+                    />
+                  ) : (
+                    <div className="flex h-24 flex-col items-center justify-center gap-1 rounded-[16px] border border-[#1e293b] bg-[#090b10] text-[#94a3b8]">
+                      <Building2 className="h-5 w-5 text-slate-600" />
+                      <span>Sin comprobante adjunto (opcional)</span>
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 rounded-[16px] border border-[#1e293b] bg-[#090b10] p-4 tabular-nums">
+                    {isContado && rep.serviceModality && (
+                      <>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-[#94a3b8]">Servicio</span>
+                          <strong className="text-right text-[#f1f5f9]">{modLabel}</strong>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-[#94a3b8]">Período</span>
+                          <strong className="text-right text-[#f1f5f9]">{rep.servicePeriodKey || '—'}</strong>
+                        </div>
+                      </>
+                    )}
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#94a3b8]">Método receptor</span>
+                      <strong className="text-right text-[#f1f5f9]">
+                        {bankById[rep.bankAccountId]?.label ||
+                          bankById[rep.bankAccountId]?.bankName ||
+                          rep.originBank}
+                      </strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#94a3b8]">Banco origen</span>
+                      <strong className="text-right text-[#f1f5f9]">{rep.originBank}</strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#94a3b8]">Referencia</span>
+                      <strong className="text-right text-[#f97316]">{rep.referenceNumber}</strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#94a3b8]">Fecha de pago</span>
+                      <strong className="text-right text-[#f1f5f9]">{formatShortDate(rep.paymentDate)}</strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#94a3b8]">Monto reportado</span>
+                      <strong className="text-right text-[#f1f5f9]">{formatVesCents(rep.reportedAmountVesCents)}</strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#94a3b8]">Esperado</span>
+                      <strong className="text-right text-[#f1f5f9]">
+                        {formatVesCents(rep.expectedAmountVesCents)} ({formatUsdCents(rep.expectedAmountUsdCents)})
+                      </strong>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#94a3b8]">Tasa BCV</span>
+                      <strong className="text-right text-[#94a3b8]">
+                        Bs. {rep.appliedBcvRate.toFixed(4)} ({formatShortDate(rep.appliedBcvEffectiveDate)})
+                      </strong>
+                    </div>
+                    {typeof rep.bonusAppliedCents === 'number' && rep.bonusAppliedCents > 0 && (
+                      <div className="flex justify-between gap-2 text-emerald-300">
+                        <span>🎁 Bono reservado</span>
+                        <strong>-{formatUsdCents(rep.bonusAppliedCents)}</strong>
+                      </div>
+                    )}
+                  </div>
+
+                  {!isContado && (
+                    <Input
+                      label="Aprobar monto parcial en USD (opcional)"
+                      type="number"
+                      step="0.01"
+                      value={partialUsd}
+                      onChange={(e) => setPartialUsd(e.target.value)}
+                      placeholder={`Total: ${(rep.expectedAmountUsdCents / 100).toFixed(2)}`}
+                    />
+                  )}
+
+                  <Input
+                    label="Motivo obligatorio si rechazas"
+                    value={rejectReason}
+                    onChange={(e) => setRejectReason(e.target.value)}
+                    placeholder="Ej. Referencia no aparece en extracto"
+                  />
+
+                  {confirmAction === 'approve' ? (
+                    <div className="space-y-3 rounded-[16px] border border-emerald-500/40 bg-emerald-500/10 p-3.5">
+                      <p className="font-bold text-emerald-200">
+                        ¿Confirmas aprobar este pago ({formatUsdCents(rep.expectedAmountUsdCents)})?
+                      </p>
+                      <p className="text-[11px] text-emerald-200/80">
+                        {isContado
+                          ? 'Se registrará el ingreso en caja, se marcará el período como pagado, se consumirá el bono (si aplica) y se acreditarán los puntos.'
+                          : 'Se descontará la deuda del cliente, se registrará el ingreso y se acreditarán los puntos.'}
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <Button variant="secondary" disabled={busy} onClick={() => setConfirmAction(null)}>
+                          Cancelar
+                        </Button>
+                        <Button variant="primary" loading={busy} onClick={() => handleConfirm(rep)}>
+                          Sí, aprobar
+                        </Button>
+                      </div>
+                    </div>
+                  ) : confirmAction === 'reject' ? (
+                    <div className="space-y-3 rounded-[16px] border border-rose-500/40 bg-rose-500/10 p-3.5">
+                      <p className="font-bold text-rose-200">¿Confirmas rechazar este reporte?</p>
+                      <p className="text-[11px] text-rose-200/80">
+                        Motivo: &ldquo;{rejectReason.trim()}&rdquo;. El cliente recibirá una notificación y podrá reportar de nuevo.
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <Button variant="secondary" disabled={busy} onClick={() => setConfirmAction(null)}>
+                          Cancelar
+                        </Button>
+                        <Button variant="danger" loading={busy} onClick={() => handleReject(rep)}>
+                          Sí, rechazar
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-3">
+                      <Button
+                        variant="danger"
+                        disabled={busy}
+                        onClick={() => {
+                          if (rejectReason.trim().length < 5) {
+                            toast.warning('Escribe el motivo del rechazo (mínimo 5 caracteres)');
+                            return;
+                          }
+                          setConfirmAction('reject');
+                        }}
+                        className="min-h-[52px] rounded-[16px]"
+                      >
+                        <XCircle className="h-4 w-4" />
+                        <span>Rechazar</span>
+                      </Button>
+                      <Button
+                        variant="primary"
+                        disabled={busy}
+                        onClick={() => setConfirmAction('approve')}
+                        className="min-h-[52px] rounded-[16px]"
+                      >
+                        <CheckCircle2 className="h-4 w-4" />
+                        <span>Aprobar</span>
+                      </Button>
+                    </div>
                   )}
                 </div>
-                <h3 className="text-lg font-extrabold text-[#f1f5f9]">{currentReview.customerName}</h3>
-                <div className="space-y-1.5 rounded-[16px] border border-[#1e293b] bg-[#090b10] p-4 text-xs tabular-nums">
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#94a3b8]">Método receptor</span>
-                    <strong className="text-right text-[#f1f5f9]">
-                      {bankById[currentReview.bankAccountId]?.label ||
-                        bankById[currentReview.bankAccountId]?.bankName ||
-                        currentReview.originBank}
-                    </strong>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#94a3b8]">Banco origen</span>
-                    <strong className="text-right text-[#f1f5f9]">{currentReview.originBank}</strong>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#94a3b8]">Referencia</span>
-                    <strong className="text-right text-[#f97316]">{currentReview.referenceNumber}</strong>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#94a3b8]">Fecha de pago</span>
-                    <strong className="text-right text-[#f1f5f9]">{formatShortDate(currentReview.paymentDate)}</strong>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#94a3b8]">Monto reportado</span>
-                    <strong className="text-right text-[#f1f5f9]">{formatVesCents(currentReview.reportedAmountVesCents)}</strong>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#94a3b8]">Esperado</span>
-                    <strong className="text-right text-[#f1f5f9]">
-                      {formatVesCents(currentReview.expectedAmountVesCents)} ({formatUsdCents(currentReview.expectedAmountUsdCents)})
-                    </strong>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#94a3b8]">Tasa BCV</span>
-                    <strong className="text-right text-[#94a3b8]">
-                      Bs. {currentReview.appliedBcvRate.toFixed(4)} ({formatShortDate(currentReview.appliedBcvEffectiveDate)})
-                    </strong>
-                  </div>
-                </div>
-                <Input
-                  label="Aprobar monto parcial en USD (opcional)"
-                  type="number"
-                  step="0.01"
-                  value={partialUsd}
-                  onChange={(e) => setPartialUsd(e.target.value)}
-                  placeholder={`Total: ${(currentReview.expectedAmountUsdCents / 100).toFixed(2)}`}
-                />
-                <Input
-                  label="Motivo obligatorio si rechazas"
-                  value={rejectReason}
-                  onChange={(e) => setRejectReason(e.target.value)}
-                  placeholder="Ej. Referencia no aparece en extracto"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <Button
-                  variant="danger"
-                  loading={busy}
-                  onClick={() => handleReject(currentReview)}
-                  className="min-h-[52px] rounded-[16px]"
-                >
-                  <XCircle className="h-4 w-4" />
-                  <span>Rechazar</span>
-                </Button>
-                <Button
-                  variant="primary"
-                  loading={busy}
-                  onClick={() => handleConfirm(currentReview)}
-                  className="min-h-[52px] rounded-[16px]"
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  <span>Aprobar</span>
-                </Button>
-              </div>
-            </div>
-          </Card>
-        )
+              );
+            })()}
+          </Modal>
+        </div>
       )}
 
       {/* TAB 2: HISTORIAL */}

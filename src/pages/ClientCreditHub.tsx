@@ -4,12 +4,14 @@ import { addDoc, collection, doc, onSnapshot, query, where } from 'firebase/fire
 import {
   Activity,
   Award,
+  Banknote,
   Calculator,
   Calendar,
   CreditCard,
   Download,
   FileText,
   Home,
+  Plus,
   Receipt,
   Search,
   User,
@@ -108,7 +110,16 @@ export const ClientCreditHub: React.FC = () => {
     warning?: string;
   } | null>(null);
 
-  // Pay wizard pre-selection
+  // Pay wizard pre-selection & Contado mode
+  const [payMode, setPayMode] = useState<'cuotas' | 'contado'>('cuotas');
+  const [contadoWizardOpen, setContadoWizardOpen] = useState<boolean>(() => {
+    try {
+      return Boolean(sessionStorage.getItem('alba_pay_contado_v1'));
+    } catch {
+      return false;
+    }
+  });
+  const [contadoPrefill, setContadoPrefill] = useState<{ service?: ServiceModality; period?: string }>({});
   const [paySelectedIds, setPaySelectedIds] = useState<string[]>([]);
 
   // 3-step Simulator Sheet (Rule 1B-A, 1B-B, 1B-C)
@@ -121,8 +132,9 @@ export const ClientCreditHub: React.FC = () => {
   const [simAcceptedTerms, setSimAcceptedTerms] = useState(false);
   const [simSubmitting, setSimSubmitting] = useState(false);
 
-  // Contract detail sheet
+  // Contract & payment detail sheets
   const [detailContract, setDetailContract] = useState<CreditContract | null>(null);
+  const [detailReport, setDetailReport] = useState<PaymentReport | null>(null);
 
   // Extension request modal
   const [extOpen, setExtOpen] = useState(false);
@@ -131,7 +143,7 @@ export const ClientCreditHub: React.FC = () => {
   const [extSending, setExtSending] = useState(false);
 
   // Activity filters
-  const [activityChip, setActivityChip] = useState<'todo' | 'pago' | 'credito' | 'ajuste'>('todo');
+  const [activityChip, setActivityChip] = useState<'todo' | 'pago' | 'contado' | 'credito' | 'ajuste'>('todo');
   const [activitySearch, setActivitySearch] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -268,11 +280,19 @@ export const ClientCreditHub: React.FC = () => {
   );
   const nextInstallment = unpaidInstallments[0] || null;
 
+  const contadoReports = useMemo(
+    () => reports.filter((r) => r.paymentKind === 'contado'),
+    [reports]
+  );
+
   const timelineItems = useMemo(() => {
+    const getModalityLabel = (mod?: ServiceModality) =>
+      mod === 'mensualidad' ? 'Mensualidad' : mod === 'semana' ? 'Semana' : 'Sesión';
     const list = [
       ...contracts.map((c) => ({
         id: c.id,
         kind: 'credito' as const,
+        isContado: false,
         title: `Plan ${c.serviceModality.toUpperCase()} (${c.installmentCount} cuota/s)`,
         subtitle: `Período ${c.servicePeriodKey} · ${c.status}`,
         amountLabel: formatUsdCents(c.totalFinancedCents),
@@ -280,20 +300,37 @@ export const ClientCreditHub: React.FC = () => {
         status: c.status,
         report: null as PaymentReport | null,
       })),
-      ...reports.map((r) => ({
-        id: r.id,
-        kind: (r.rejectionReason?.startsWith('REVERSADO') ? 'ajuste' : 'pago') as 'pago' | 'ajuste',
-        title: `Pago Ref. ${r.referenceNumber} (${r.originBank})`,
-        subtitle: r.rejectionReason ? r.rejectionReason : `BCV Bs. ${r.appliedBcvRate.toFixed(4)}`,
-        amountLabel: formatVesCents(r.reportedAmountVesCents),
-        date: r.createdAt,
-        status: r.status,
-        report: r as PaymentReport | null,
-      })),
+      ...reports.map((r) => {
+        const isContadoRep = r.paymentKind === 'contado';
+        return {
+          id: r.id,
+          kind: (r.rejectionReason?.startsWith('REVERSADO') ? 'ajuste' : isContadoRep ? 'contado' : 'pago') as
+            | 'pago'
+            | 'contado'
+            | 'ajuste',
+          isContado: isContadoRep,
+          title: isContadoRep
+            ? `Contado · ${getModalityLabel(r.serviceModality)}${r.servicePeriodKey ? ` (${r.servicePeriodKey})` : ''}`
+            : `Pago Ref. ${r.referenceNumber} (${r.originBank})`,
+          subtitle: r.rejectionReason
+            ? r.rejectionReason
+            : isContadoRep
+              ? `Ref. ${r.referenceNumber} · ${r.originBank}`
+              : `BCV Bs. ${r.appliedBcvRate.toFixed(4)}`,
+          amountLabel: formatVesCents(r.reportedAmountVesCents),
+          date: r.createdAt,
+          status: r.status,
+          report: r as PaymentReport | null,
+        };
+      }),
     ];
     list.sort((a, b) => b.date.localeCompare(a.date));
     return list.filter((it) => {
-      if (activityChip !== 'todo' && it.kind !== activityChip) return false;
+      if (activityChip === 'pago') {
+        if (it.kind !== 'pago' && it.kind !== 'contado') return false;
+      } else if (activityChip !== 'todo' && it.kind !== activityChip) {
+        return false;
+      }
       const d = it.date.slice(0, 10);
       if (dateFrom && d < dateFrom) return false;
       if (dateTo && d > dateTo) return false;
@@ -422,7 +459,32 @@ export const ClientCreditHub: React.FC = () => {
 
   const openPayWith = (ids: string[]) => {
     setPaySelectedIds(ids);
+    setPayMode('cuotas');
     setTab('pagar');
+  };
+
+  const openContadoPay = (prefill?: { service?: ServiceModality; period?: string }, resetDraft = false) => {
+    if (resetDraft) {
+      try {
+        sessionStorage.removeItem('alba_pay_contado_v1');
+      } catch {
+        // ignore
+      }
+    }
+    setContadoPrefill(prefill || {});
+    setPayMode('contado');
+    setContadoWizardOpen(true);
+    setTab('pagar');
+  };
+
+  const getReportStatusDisplay = (status: PaymentReport['status']) => {
+    if (status === 'CONFIRMED' || status === 'PARTIAL') {
+      return { label: 'Aprobado', tone: 'success' as const };
+    }
+    if (status === 'REJECTED') {
+      return { label: 'Rechazado', tone: 'danger' as const };
+    }
+    return { label: 'En revisión', tone: 'warning' as const };
   };
 
   const toggleSimDay = (day: number) => {
@@ -642,6 +704,16 @@ export const ClientCreditHub: React.FC = () => {
               </div>
             )}
           </Card>
+
+          {/* 1B. Pago de contado entry point (Inicio -> Pagar en modo Contado) */}
+          <button
+            type="button"
+            onClick={() => openContadoPay(undefined, false)}
+            className="press-scale flex min-h-[52px] w-full items-center justify-center gap-2 rounded-[16px] border border-[#f97316] bg-[#0f172a] px-4 text-sm font-extrabold text-[#f1f5f9] transition hover:bg-orange-500/10"
+          >
+            <Banknote className="h-5 w-5 text-[#f97316]" />
+            <span>+ Agregar pago de contado</span>
+          </button>
 
           {/* 2. Tarjeta 🎁 Bono de regalo (discount ONLY, never credit limit) */}
           <Card onClick={() => setTab('credito')} className="bg-gradient-to-br from-[#0f172a] via-[#0f172a] to-[#090b10]">
@@ -1062,21 +1134,132 @@ export const ClientCreditHub: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 3: PAGAR (5-screen Binance-style wizard) */}
+      {/* TAB 3: PAGAR (Cuotas | Contado) */}
       {tab === 'pagar' && (
-        <div className="animate-alba-tab">
-          <ClientPayWizard
-            unpaidInstallments={unpaidInstallments}
-            initialSelectedIds={paySelectedIds}
-            bankAccounts={bankAccounts}
-            bcvQuote={bcvQuote}
-            availableBonusCents={availableBonusCents}
-            maxBonusCoveragePct={ruleVersion.bonusMaxCoveragePercent ?? 50}
-            legacyFiadoDebtUsd={legacyFiadoCents / 100}
-            onRetryBcv={handleRetryBcv}
-            onSuccess={() => setTab('actividad')}
-            onGoHome={() => setTab('inicio')}
-          />
+        <div className="animate-alba-tab space-y-4">
+          <div className="grid grid-cols-2 gap-1.5 rounded-full border border-[#1e293b] bg-[#0f172a] p-1">
+            <button
+              type="button"
+              onClick={() => setPayMode('cuotas')}
+              className={`min-h-[44px] rounded-full text-sm font-extrabold transition duration-200 ${
+                payMode === 'cuotas' ? 'bg-[#f97316] text-slate-950 shadow' : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+              }`}
+            >
+              Cuotas
+            </button>
+            <button
+              type="button"
+              onClick={() => setPayMode('contado')}
+              className={`min-h-[44px] rounded-full text-sm font-extrabold transition duration-200 ${
+                payMode === 'contado' ? 'bg-[#f97316] text-slate-950 shadow' : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+              }`}
+            >
+              Contado
+            </button>
+          </div>
+
+          {payMode === 'cuotas' ? (
+            <ClientPayWizard
+              key="cuotas"
+              mode="cuotas"
+              unpaidInstallments={unpaidInstallments}
+              initialSelectedIds={paySelectedIds}
+              bankAccounts={bankAccounts}
+              bcvQuote={bcvQuote}
+              availableBonusCents={availableBonusCents}
+              maxBonusCoveragePct={ruleVersion.bonusMaxCoveragePercent ?? 50}
+              legacyFiadoDebtUsd={legacyFiadoCents / 100}
+              onRetryBcv={handleRetryBcv}
+              onSuccess={() => {
+                setActivityChip('pago');
+                setTab('actividad');
+              }}
+              onGoHome={() => setTab('inicio')}
+            />
+          ) : contadoWizardOpen ? (
+            <ClientPayWizard
+              key="contado"
+              mode="contado"
+              unpaidInstallments={unpaidInstallments}
+              initialSelectedIds={[]}
+              initialContadoService={contadoPrefill.service}
+              initialContadoPeriod={contadoPrefill.period}
+              bankAccounts={bankAccounts}
+              bcvQuote={bcvQuote}
+              availableBonusCents={availableBonusCents}
+              maxBonusCoveragePct={ruleVersion.bonusMaxCoveragePercent ?? 50}
+              legacyFiadoDebtUsd={0}
+              onRetryBcv={handleRetryBcv}
+              onSuccess={() => {
+                setContadoWizardOpen(false);
+                setActivityChip('contado');
+                setTab('actividad');
+              }}
+              onGoHome={() => {
+                setContadoWizardOpen(false);
+                setTab('inicio');
+              }}
+              onCancelContado={() => setContadoWizardOpen(false)}
+            />
+          ) : (
+            <div className="space-y-4">
+              <button
+                type="button"
+                onClick={() => openContadoPay(undefined, true)}
+                className="press-scale flex min-h-[56px] w-full items-center justify-center gap-2 rounded-[16px] bg-[#f97316] px-4 text-base font-extrabold text-slate-950 shadow-md shadow-orange-500/20 transition hover:bg-orange-400"
+              >
+                <Plus className="h-5 w-5 stroke-[2.5]" />
+                <span>Agregar pago de contado</span>
+              </button>
+
+              <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-extrabold text-white">Mis pagos de contado recientes</h2>
+                  <Badge tone="neutral">{contadoReports.length}</Badge>
+                </div>
+                {contadoReports.length === 0 ? (
+                  <p className="text-xs text-[#94a3b8]">
+                    Aún no has reportado pagos de contado. Toca el botón naranja para pagar Mensualidad, Semana o Sesión sin recargo.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {contadoReports.slice(0, 8).map((r) => {
+                      const statusMeta = getReportStatusDisplay(r.status);
+                      const modLabel =
+                        r.serviceModality === 'mensualidad'
+                          ? 'Mensualidad'
+                          : r.serviceModality === 'semana'
+                            ? 'Semana'
+                            : 'Sesión';
+                      return (
+                        <button
+                          key={r.id}
+                          type="button"
+                          onClick={() => setDetailReport(r)}
+                          className="flex w-full items-center justify-between gap-3 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-left text-xs transition hover:border-[#334155]"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate font-bold text-white">
+                              {modLabel} {r.servicePeriodKey ? `· ${r.servicePeriodKey}` : ''}
+                            </p>
+                            <p className="text-[11px] text-[#94a3b8]">
+                              {formatShortDate(r.createdAt)} · Ref. {r.referenceNumber}
+                            </p>
+                          </div>
+                          <div className="shrink-0 text-right tabular-nums">
+                            <p className="font-extrabold text-white">{formatUsdCents(r.expectedAmountUsdCents)}</p>
+                            <Badge tone={statusMeta.tone} className="mt-1">
+                              {statusMeta.label}
+                            </Badge>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </Card>
+            </div>
+          )}
         </div>
       )}
 
@@ -1103,6 +1286,7 @@ export const ClientCreditHub: React.FC = () => {
                 [
                   { id: 'todo', label: 'Todo' },
                   { id: 'pago', label: 'Pagos' },
+                  { id: 'contado', label: 'Contado' },
                   { id: 'credito', label: 'Créditos' },
                   { id: 'ajuste', label: 'Ajustes' },
                 ] as const
@@ -1138,49 +1322,84 @@ export const ClientCreditHub: React.FC = () => {
               <EmptyState title="Sin movimientos" description="No encontramos movimientos con estos filtros." />
             ) : (
               <div className="space-y-2.5">
-                {timelineItems.map((it) => (
-                  <div
-                    key={it.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 text-xs"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="font-bold text-white">{it.title}</p>
-                      <p className="text-[11px] text-[#94a3b8]">{formatShortDate(it.date)} · {it.subtitle}</p>
-                      {it.report?.status === 'REJECTED' && it.report.rejectionReason && (
-                        <p className="mt-1 text-[11px] font-semibold text-rose-300">
-                          Motivo de rechazo: {it.report.rejectionReason}
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2.5">
-                      {it.report && (it.report.status === 'CONFIRMED' || it.report.status === 'PARTIAL') && (
-                        <Button size="sm" variant="secondary" onClick={() => handlePrintReceipt(it.report!)}>
-                          Recibo
-                        </Button>
-                      )}
-                      {it.report?.status === 'REJECTED' && (
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          onClick={() => {
-                            try {
-                              sessionStorage.removeItem('alba_pay_wizard_v2');
-                            } catch {
-                              // ignore
-                            }
-                            openPayWith(it.report?.installmentId ? [it.report.installmentId] : []);
-                          }}
-                        >
-                          Reportar de nuevo
-                        </Button>
-                      )}
-                      <div className="text-right tabular-nums">
-                        <p className="font-extrabold text-white">{it.amountLabel}</p>
-                        <span className="text-[10px] font-bold uppercase text-orange-300">{it.status}</span>
+                {timelineItems.map((it) => {
+                  const statusMeta = it.report ? getReportStatusDisplay(it.report.status) : null;
+                  return (
+                    <div
+                      key={it.id}
+                      onClick={() => {
+                        if (it.report) setDetailReport(it.report);
+                      }}
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 text-xs ${
+                        it.report ? 'cursor-pointer transition hover:border-[#334155]' : ''
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-bold text-white">{it.title}</p>
+                          {it.isContado && <Badge tone="info">Contado</Badge>}
+                        </div>
+                        <p className="text-[11px] text-[#94a3b8]">{formatShortDate(it.date)} · {it.subtitle}</p>
+                        {it.report?.status === 'REJECTED' && it.report.rejectionReason && (
+                          <p className="mt-1 text-[11px] font-semibold text-rose-300">
+                            Motivo de rechazo: {it.report.rejectionReason}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        {it.report && (it.report.status === 'CONFIRMED' || it.report.status === 'PARTIAL') && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handlePrintReceipt(it.report!);
+                            }}
+                          >
+                            Recibo
+                          </Button>
+                        )}
+                        {it.report?.status === 'REJECTED' && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (it.report?.paymentKind === 'contado') {
+                                openContadoPay(
+                                  {
+                                    service: it.report.serviceModality,
+                                    period: it.report.servicePeriodKey,
+                                  },
+                                  true
+                                );
+                              } else {
+                                try {
+                                  sessionStorage.removeItem('alba_pay_wizard_v2');
+                                } catch {
+                                  // ignore
+                                }
+                                openPayWith(it.report?.installmentId ? [it.report.installmentId] : []);
+                              }
+                            }}
+                          >
+                            Reportar de nuevo
+                          </Button>
+                        )}
+                        <div className="text-right tabular-nums">
+                          <p className="font-extrabold text-white">{it.amountLabel}</p>
+                          {statusMeta ? (
+                            <Badge tone={statusMeta.tone} className="mt-1">
+                              {statusMeta.label}
+                            </Badge>
+                          ) : (
+                            <span className="text-[10px] font-bold uppercase text-orange-300">{it.status}</span>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -1513,6 +1732,134 @@ export const ClientCreditHub: React.FC = () => {
             ¡Entendido!
           </Button>
         </div>
+      </Modal>
+
+      {/* Payment Detail Modal (Contado & Cuotas) */}
+      <Modal
+        open={detailReport !== null}
+        onClose={() => setDetailReport(null)}
+        title={
+          detailReport
+            ? detailReport.paymentKind === 'contado'
+              ? 'Detalle · Pago de contado'
+              : 'Detalle de pago'
+            : ''
+        }
+      >
+        {detailReport && (() => {
+          const statusMeta = getReportStatusDisplay(detailReport.status);
+          const bankLabel =
+            bankAccounts.find((b) => b.id === detailReport.bankAccountId)?.label ||
+            detailReport.originBank;
+          const modLabel =
+            detailReport.serviceModality === 'mensualidad'
+              ? 'Mensualidad'
+              : detailReport.serviceModality === 'semana'
+                ? 'Semana'
+                : 'Sesión';
+          return (
+            <div className="space-y-4 text-xs">
+              <div className="flex items-center justify-between">
+                <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+                {detailReport.paymentKind === 'contado' && <Badge tone="info">Contado</Badge>}
+              </div>
+
+              <div className="space-y-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 tabular-nums">
+                {detailReport.paymentKind === 'contado' && detailReport.serviceModality && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-[#94a3b8]">Servicio / Período</span>
+                    <strong className="text-white">
+                      {modLabel} {detailReport.servicePeriodKey ? `· ${detailReport.servicePeriodKey}` : ''}
+                    </strong>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#94a3b8]">Referencia</span>
+                  <strong className="text-[#f97316]">{detailReport.referenceNumber}</strong>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#94a3b8]">Método / Banco</span>
+                  <strong className="text-white">{bankLabel}</strong>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#94a3b8]">Fecha del pago</span>
+                  <strong className="text-white">{formatShortDate(detailReport.paymentDate)}</strong>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#94a3b8]">Monto reportado</span>
+                  <strong className="text-white">
+                    {formatVesCents(detailReport.reportedAmountVesCents)} ({formatUsdCents(detailReport.expectedAmountUsdCents)})
+                  </strong>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#94a3b8]">Tasa BCV</span>
+                  <strong className="text-white">Bs. {detailReport.appliedBcvRate.toFixed(4)}</strong>
+                </div>
+                {typeof detailReport.bonusAppliedCents === 'number' && detailReport.bonusAppliedCents > 0 && (
+                  <div className="flex justify-between gap-2 text-emerald-300">
+                    <span>🎁 Bono aplicado</span>
+                    <strong>-{formatUsdCents(detailReport.bonusAppliedCents)}</strong>
+                  </div>
+                )}
+              </div>
+
+              {detailReport.receiptImageDataUrl && (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-semibold text-[#94a3b8]">Comprobante adjunto</p>
+                  <img
+                    src={detailReport.receiptImageDataUrl}
+                    alt="Comprobante de pago"
+                    className="max-h-56 w-full rounded-2xl border border-[#1e293b] object-contain bg-[#090b10]"
+                  />
+                </div>
+              )}
+
+              {detailReport.status === 'REJECTED' && (
+                <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-rose-200">
+                  <p className="font-bold">Motivo de rechazo</p>
+                  <p className="mt-0.5">{detailReport.rejectionReason || 'El administrador rechazó este reporte.'}</p>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                {(detailReport.status === 'CONFIRMED' || detailReport.status === 'PARTIAL') && (
+                  <Button
+                    variant="secondary"
+                    className="flex-1"
+                    onClick={() => handlePrintReceipt(detailReport)}
+                  >
+                    Descargar recibo
+                  </Button>
+                )}
+                {detailReport.status === 'REJECTED' && (
+                  <Button
+                    variant="primary"
+                    className="flex-1"
+                    onClick={() => {
+                      const rep = detailReport;
+                      setDetailReport(null);
+                      if (rep.paymentKind === 'contado') {
+                        openContadoPay(
+                          { service: rep.serviceModality, period: rep.servicePeriodKey },
+                          true
+                        );
+                      } else {
+                        try {
+                          sessionStorage.removeItem('alba_pay_wizard_v2');
+                        } catch {
+                          // ignore
+                        }
+                        openPayWith(rep.installmentId ? [rep.installmentId] : []);
+                      }
+                    }}
+                  >
+                    Reportar de nuevo
+                  </Button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </Modal>
 
       <CoachMark open={coachOpen} steps={CLIENT_COACH_STEPS} onFinish={finishCoach} />

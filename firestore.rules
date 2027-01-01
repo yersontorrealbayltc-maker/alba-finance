@@ -444,7 +444,10 @@ service cloud.firestore {
               && resource.data.role == 'client'
               && areImmutableFieldsUnchanged(['role', 'fullName', 'phone', 'idNumber', 'termsAccepted'])
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['verificationStatus', 'updatedAt']))
-          || (isSelf(userId) && areImmutableFieldsUnchanged(['role', 'verificationStatus', 'termsAccepted']))
+          || (isSelf(userId)
+              && areImmutableFieldsUnchanged(['role', 'verificationStatus', 'termsAccepted'])
+              && (resource.data.verificationStatus != 'aprobado'
+                  || areImmutableFieldsUnchanged(['fullName', 'idNumber'])))
         );
       allow delete: if false;
     }

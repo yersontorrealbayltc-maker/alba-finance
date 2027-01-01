@@ -359,12 +359,32 @@ export const Client360AndRequestsSection: React.FC<Props> = ({ clients, contract
               {selectedReports.length === 0 ? (
                 <p className="text-slate-400">Sin pagos bancarios reportados.</p>
               ) : (
-                selectedReports.slice(0, 6).map((r) => (
-                  <div key={r.id} className="flex justify-between rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2">
-                    <span>Ref. {r.referenceNumber} ({r.originBank}) · {r.status}</span>
-                    <span className="font-bold text-white tabular-nums">{formatVesCents(r.reportedAmountVesCents)}</span>
-                  </div>
-                ))
+                selectedReports.slice(0, 10).map((r) => {
+                  const isContado = r.paymentKind === 'contado';
+                  const modLabel =
+                    r.serviceModality === 'mensualidad'
+                      ? 'Mensualidad'
+                      : r.serviceModality === 'semana'
+                        ? 'Semana'
+                        : 'Sesión';
+                  return (
+                    <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2">
+                      <div>
+                        <span className="font-semibold text-white">
+                          {isContado
+                            ? `Contado · ${modLabel}${r.servicePeriodKey ? ` (${r.servicePeriodKey})` : ''}`
+                            : `Cuota · Ref. ${r.referenceNumber}`}
+                        </span>
+                        <span className="ml-1.5 text-[11px] text-slate-400">
+                          {isContado ? `Ref. ${r.referenceNumber} · ` : ''}({r.originBank}) · {r.status}
+                        </span>
+                      </div>
+                      <span className="font-bold text-white tabular-nums">
+                        {formatVesCents(r.reportedAmountVesCents)} ({formatUsdCents(r.expectedAmountUsdCents)})
+                      </span>
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>

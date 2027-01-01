@@ -52,6 +52,31 @@ export const albaCreditApi = {
     });
   },
 
+  approveBcvRate(rateId: string) {
+    return apiRequest(`/bcv/${encodeURIComponent(rateId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  submitCashPaymentReport(payload: {
+    serviceModality: 'sesion' | 'semana' | 'mensualidad';
+    servicePeriodKey: string;
+    bankAccountId: string;
+    originBank: string;
+    referenceNumber: string;
+    reportedAmountVesCents: number;
+    bonusAppliedCents?: number;
+    paymentDate: string;
+    receiptImageDataUrl: string;
+    idempotencyKey: string;
+  }) {
+    return apiRequest('/payments/report-cash', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   originateContract(payload: {
     customerId?: string;
     serviceModality: 'sesion' | 'semana' | 'mensualidad';

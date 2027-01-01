@@ -64,7 +64,7 @@ function fetchBcvOfficialHtml(targetUrl = 'https://www.bcv.org.ve/', redirectsLe
         port: parsedUrl.port || 443,
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method: 'GET',
-        rejectUnauthorized: false,
+        rejectUnauthorized: true,
         timeout: 15000,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -227,7 +227,8 @@ async function fetchBcvWithFallback(fallbackDateIso) {
       source: fb.source,
       sourceUrl: fb.sourceUrl,
       rawEvidence: JSON.stringify(fb),
-      verificationStatus: 'VERIFICADO',
+      verificationStatus: 'PENDIENTE_APROBACION',
+      requiresOwnerApproval: true,
     };
   }
 }
@@ -562,7 +563,7 @@ export function createAlbaCreditRouter(options = {}) {
     // can never push out the last valid official rate for today, weekends or holidays.
     const snap = await adminDb.collection('bcv_rates').get();
 
-    const invalidStatuses = new Set(['INDISPONIBLE', 'ERROR', 'FALLIDO']);
+    const invalidStatuses = new Set(['INDISPONIBLE', 'ERROR', 'FALLIDO', 'PENDIENTE_APROBACION']);
     let valid = snap.empty
       ? []
       : snap.docs
@@ -607,11 +608,16 @@ export function createAlbaCreditRouter(options = {}) {
           publishedAt: nowIso,
           fetchedAt: nowIso,
           verificationStatus: fetched.verificationStatus || 'VERIFICADO',
+          requiresOwnerApproval: Boolean(fetched.requiresOwnerApproval),
           payloadHash,
-          metadata: 'Captura automática oficial BCV (con respaldo de API)',
+          metadata: fetched.requiresOwnerApproval
+            ? 'Tasa de terceros capturada: requiere aprobación del dueño antes de activarse.'
+            : 'Captura automática oficial BCV (TLS verificado)',
         };
         await adminDb.collection('bcv_rates').doc(docId).set(liveRecord);
-        valid = [liveRecord, ...valid.filter((v) => v.id !== docId)];
+        if (!fetched.requiresOwnerApproval && liveRecord.verificationStatus !== 'PENDIENTE_APROBACION') {
+          valid = [liveRecord, ...valid.filter((v) => v.id !== docId)];
+        }
       } catch (liveErr) {
         console.warn(
           '[BCV] Captura en vivo falló (usando caché si existe):',
@@ -1317,6 +1323,223 @@ export function createAlbaCreditRouter(options = {}) {
     }
   });
 
+  // 4b. Owner approval for pending third-party BCV rates
+  router.post('/bcv/:rateId/approve', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede aprobar una tasa BCV de terceros.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { rateId } = req.params;
+      const ref = adminDb.collection('bcv_rates').doc(rateId);
+      const snap = await ref.get();
+      if (!snap.exists) {
+        res.status(404).json({ error: 'Registro de tasa BCV no encontrado.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      await ref.update({
+        verificationStatus: 'VERIFICADO',
+        requiresOwnerApproval: false,
+        approvedBy: req.albaAuth.uid,
+        approvedAt: now,
+      });
+      res.json({ id: rateId, ...snap.data(), verificationStatus: 'VERIFICADO', requiresOwnerApproval: false, approvedAt: now });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo aprobar la tasa BCV.' });
+    }
+  });
+
+  // 4c. Client/Staff Pago de Contado report (NO debt created, server calculates price & total, blocks dup ref & paid/financed/in-review period)
+  router.post('/payments/report-cash', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const {
+        serviceModality,
+        servicePeriodKey,
+        bankAccountId,
+        originBank,
+        referenceNumber,
+        reportedAmountVesCents,
+        bonusAppliedCents: rawBonusReq,
+        paymentDate,
+        receiptImageDataUrl,
+        idempotencyKey,
+      } = req.body || {};
+
+      const AUTHORIZED_TARIFFS_CENTS = {
+        sesion: 150,
+        semana: 500,
+        mensualidad: 1800,
+      };
+      if (!Object.prototype.hasOwnProperty.call(AUTHORIZED_TARIFFS_CENTS, serviceModality)) {
+        res.status(400).json({ error: 'Servicio inválido (use sesion, semana o mensualidad).' });
+        return;
+      }
+      if (!bankAccountId || !idempotencyKey) {
+        res.status(400).json({ error: 'Faltan datos obligatorios del pago de contado.' });
+        return;
+      }
+      const periodKey =
+        serviceModality === 'sesion'
+          ? String(servicePeriodKey || `SES-${caracasTodayIso()}`).trim()
+          : String(servicePeriodKey || '').trim();
+      if (serviceModality !== 'sesion' && periodKey.length < 4) {
+        res.status(400).json({ error: 'Debes indicar el período para Mensualidad o Semana.' });
+        return;
+      }
+
+      const [bankSnap, latestBcv, rules] = await Promise.all([
+        adminDb.collection('bank_accounts').where('active', '==', true).get(),
+        getLatestOfficialBcvRate(adminDb),
+        getActiveRuleVersion(adminDb),
+      ]);
+      const bankDoc = bankSnap.docs.find((d) => d.id === bankAccountId);
+      if (!bankDoc) {
+        res.status(400).json({ error: 'Método de pago receptor inválido o inactivo.' });
+        return;
+      }
+      const bankAccountData = bankDoc.data() || {};
+      const resolvedOriginBank =
+        bankAccountData.accountType === 'binance'
+          ? String(originBank || 'Binance Pay').trim() || 'Binance Pay'
+          : String(originBank || '').trim();
+      const normalizedPaymentDate = String(paymentDate || caracasTodayIso()).trim();
+
+      const payloadErr = validatePaymentReportInput({
+        bankAccount: bankAccountData,
+        originBank: resolvedOriginBank,
+        referenceNumber,
+        reportedAmountVesCents,
+        paymentDate: normalizedPaymentDate,
+      });
+      if (payloadErr) {
+        res.status(400).json({ error: payloadErr });
+        return;
+      }
+      if (!latestBcv || latestBcv.verificationStatus === 'INDISPONIBLE' || !latestBcv.rate) {
+        res.status(503).json({ error: 'No hay una tasa oficial BCV vigente disponible. Intenta de nuevo o avisa al gimnasio.' });
+        return;
+      }
+
+      const customerId = req.albaAuth.uid;
+      const fp = refFingerprint(resolvedOriginBank, referenceNumber);
+      const reportId = `CASH_${crypto.createHash('sha256').update(`${customerId}:${idempotencyKey}`).digest('hex').slice(0, 16)}`;
+      const now = new Date().toISOString();
+      const cashPriceUsdCents = AUTHORIZED_TARIFFS_CENTS[serviceModality];
+      const periodLockId = `${customerId}_${periodKey.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+
+      const report = await adminDb.runTransaction(async (tx) => {
+        const reportRef = adminDb.collection('payment_reports').doc(reportId);
+        const lockRef = adminDb.collection('payment_reference_locks').doc(fp);
+        const periodLockRef = adminDb.collection('cash_period_locks').doc(periodLockId);
+        const profileRef = adminDb.collection('credit_profiles').doc(customerId);
+        const userRef = adminDb.collection('users').doc(customerId);
+        const curYm = caracasTodayIso().slice(0, 7);
+        const budgetRef = adminDb.collection('bonus_monthly_budgets').doc(curYm);
+
+        const [existingIdem, lockSnap, periodLockSnap, contractsSnap, profileSnap, userSnap, budgetSnap] = await Promise.all([
+          tx.get(reportRef),
+          tx.get(lockRef),
+          tx.get(periodLockRef),
+          tx.get(adminDb.collection('credit_contracts').where('customerId', '==', customerId)),
+          tx.get(profileRef),
+          tx.get(userRef),
+          tx.get(budgetRef),
+        ]);
+
+        if (existingIdem.exists) return existingIdem.data();
+
+        if (lockSnap.exists && lockSnap.data().status !== 'REJECTED') {
+          throw new Error(`La referencia ${referenceNumber} (${resolvedOriginBank}) ya fue reportada o aprobada.`);
+        }
+
+        if (serviceModality !== 'sesion') {
+          if (periodLockSnap.exists && periodLockSnap.data().status !== 'REJECTED') {
+            const st = periodLockSnap.data().status === 'PAID' ? 'ya fue pagado' : 'ya tiene un pago en revisión';
+            throw new Error(`El período ${periodKey} ${st}.`);
+          }
+          if (contractsSnap.docs.some((d) => d.data().servicePeriodKey === periodKey && d.data().status !== 'cancelado')) {
+            throw new Error(`El período ${periodKey} ya está financiado en un crédito activo.`);
+          }
+        }
+
+        const user = userSnap.exists ? userSnap.data() : {};
+        const profile = profileSnap.exists ? profileSnap.data() : null;
+        const curBonus = profile ? Number(profile.bonusBalanceCents ?? profile.creditLimitCents ?? 0) : 0;
+        const curReserved = profile ? Number(profile.bonusReservedCents || 0) : 0;
+        const availBonus = Math.max(0, curBonus - curReserved);
+        const maxBy50 = Math.floor((cashPriceUsdCents * (rules.bonusMaxCoveragePercent ?? 50)) / 100);
+        const prevB = budgetSnap.exists
+          ? budgetSnap.data()
+          : { month: curYm, budgetCents: rules.initialMonthlyBonusBudgetCents ?? 3600, reservedCents: 0, usedCents: 0 };
+        const budgetRem = Math.max(0, Number(prevB.budgetCents || 0) - Number(prevB.usedCents || 0) - Number(prevB.reservedCents || 0));
+        const bonusAppliedCents = Math.min(Math.max(0, Math.round(Number(rawBonusReq || 0))), availBonus, maxBy50, budgetRem);
+
+        const netPayableUsdCents = Math.max(1, cashPriceUsdCents - bonusAppliedCents);
+        const expectedVesCents = convertUsdCentsToVesCents(netPayableUsdCents, latestBcv.rate);
+
+        const docData = {
+          id: reportId,
+          paymentKind: 'contado',
+          customerId,
+          customerName: user.fullName || req.albaAuth.email || 'Cliente',
+          contractId: 'CONTADO',
+          installmentId: 'CONTADO',
+          serviceModality,
+          servicePeriodKey: periodKey,
+          cashPriceUsdCents,
+          bonusAppliedCents,
+          bankAccountId,
+          originBank: resolvedOriginBank,
+          referenceNumber: String(referenceNumber).trim(),
+          referenceFingerprint: fp,
+          reportedAmountVesCents: Number(reportedAmountVesCents),
+          expectedAmountVesCents: expectedVesCents,
+          expectedAmountUsdCents: netPayableUsdCents,
+          appliedBcvRate: latestBcv.rate,
+          appliedBcvEffectiveDate: latestBcv.effectiveDate,
+          paymentDate: normalizedPaymentDate,
+          receiptImageDataUrl: String(receiptImageDataUrl || '').slice(0, 350000),
+          status: 'PENDING',
+          idempotencyKey: String(idempotencyKey),
+          createdAt: now,
+        };
+
+        tx.set(reportRef, docData);
+        tx.set(lockRef, { fingerprint: fp, reportId, status: 'PENDING', createdAt: now });
+        if (serviceModality !== 'sesion') {
+          tx.set(periodLockRef, {
+            customerId,
+            serviceModality,
+            servicePeriodKey: periodKey,
+            reportId,
+            status: 'IN_REVIEW',
+            updatedAt: now,
+          });
+        }
+        if (bonusAppliedCents > 0 && profile) {
+          tx.update(profileRef, { bonusReservedCents: curReserved + bonusAppliedCents, lastReviewedAt: now });
+          tx.set(budgetRef, {
+            ...prevB,
+            month: curYm,
+            reservedCents: Number(prevB.reservedCents || 0) + bonusAppliedCents,
+            updatedAt: now,
+          });
+        }
+
+        return docData;
+      });
+
+      res.status(201).json(report);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo registrar el pago de contado.';
+      const status = /ya fue|ya tiene|ya está/i.test(msg) ? 409 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
   // 5. Admin/Staff payment confirmation (atomic, idempotent, tier progression, balanced double-entry)
   router.post('/payments/:reportId/confirm', async (req, res) => {
     if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
@@ -1341,6 +1564,215 @@ export function createAlbaCreditRouter(options = {}) {
         }
         if (report.status === 'REJECTED') {
           throw new Error('No se puede confirmar un pago rechazado.');
+        }
+
+        // Branch for Pago de Contado: NO debt reduction; registers income, marks period paid, consumes bonus, awards 0.5 pt/$1 real
+        if (report.paymentKind === 'contado') {
+          const profileRef = adminDb.collection('credit_profiles').doc(report.customerId);
+          const userRef = adminDb.collection('users').doc(report.customerId);
+          const lockRef = adminDb.collection('payment_reference_locks').doc(
+            report.referenceFingerprint || refFingerprint(report.originBank, report.referenceNumber)
+          );
+          const curYm = caracasTodayIso().slice(0, 7);
+          const budgetRef = adminDb.collection('bonus_monthly_budgets').doc(curYm);
+          const periodKey = String(report.servicePeriodKey || '');
+          const periodLockRef =
+            report.serviceModality && report.serviceModality !== 'sesion' && periodKey
+              ? adminDb.collection('cash_period_locks').doc(`${report.customerId}_${periodKey.replace(/[^A-Za-z0-9_-]/g, '_')}`)
+              : null;
+
+          const [profileSnap, userSnap, budgetSnap] = await Promise.all([
+            tx.get(profileRef),
+            tx.get(userRef),
+            tx.get(budgetRef),
+          ]);
+
+          const realPaidCents = Number.isInteger(Number(confirmedUsdCents))
+            ? Number(confirmedUsdCents)
+            : Number(report.expectedAmountUsdCents || 0);
+          if (realPaidCents <= 0) throw new Error('Monto confirmado inválido.');
+
+          const bonusUsedCents = Math.max(0, Number(report.bonusAppliedCents || 0));
+          const ptsEarned = Math.round((realPaidCents / 100) * 0.5 * 100) / 100; // 0.5 pts por $1 real, conserva decimales
+
+          const user = userSnap.exists ? userSnap.data() : {};
+          const baseBonus = rules.tiers.bronce.creditLimitCents;
+          const profile = profileSnap.exists
+            ? profileSnap.data()
+            : {
+                customerId: report.customerId,
+                customerName: user.fullName || report.customerName || '',
+                customerEmail: user.email || '',
+                tierId: 'bronce',
+                points: 0,
+                creditLimitCents: baseBonus,
+                usedCreditCents: 0,
+                availableCreditCents: baseBonus,
+                bonusBalanceCents: baseBonus,
+                bonusReservedCents: 0,
+                paidSinceDepletedCents: 0,
+                grantedTiers: ['bronce'],
+                status: 'activo',
+                punctualPayments: 0,
+                latePayments: 0,
+                completedCredits: 0,
+                pointsHistory: [],
+                lastReviewedAt: now,
+              };
+
+          const prevTier = profile.tierId || 'bronce';
+          const curBonus =
+            typeof profile.bonusBalanceCents === 'number'
+              ? profile.bonusBalanceCents
+              : profile.creditLimitCents ?? rules.tiers[prevTier]?.creditLimitCents ?? baseBonus;
+          const nextBonusAfterUse = Math.max(0, curBonus - bonusUsedCents);
+          const nextReservedAfterUse = Math.max(0, Number(profile.bonusReservedCents || 0) - bonusUsedCents);
+          const nextPoints = Math.round(Math.max(0, Number(profile.points || 0) + ptsEarned) * 100) / 100;
+          const prevGranted = Array.isArray(profile.grantedTiers) ? [...profile.grantedTiers] : [prevTier];
+          let nextPaidSinceDepleted = Math.max(0, Number(profile.paidSinceDepletedCents || 0));
+          let nextDepletedAt = profile.bonusDepletedAt || null;
+          if (nextBonusAfterUse === 0 && !nextDepletedAt) {
+            nextDepletedAt = now;
+            nextPaidSinceDepleted = 0;
+          } else if (curBonus === 0 && nextDepletedAt && realPaidCents > 0) {
+            nextPaidSinceDepleted += realPaidCents;
+          }
+
+          const draftProfile = {
+            ...profile,
+            points: nextPoints,
+            punctualPayments: Number(profile.punctualPayments || 0) + 1,
+            bonusBalanceCents: nextBonusAfterUse,
+            bonusReservedCents: nextReservedAfterUse,
+            bonusDepletedAt: nextDepletedAt,
+            paidSinceDepletedCents: nextPaidSinceDepleted,
+            grantedTiers: prevGranted,
+            lastReviewedAt: now,
+          };
+          const nextTier = evaluateTierProgression(draftProfile, rules);
+          const TIER_SEQ = ['bronce', 'plata', 'oro', 'platino'];
+          const upgraded = TIER_SEQ.indexOf(nextTier) > TIER_SEQ.indexOf(prevTier);
+          let finalBonus = nextBonusAfterUse;
+          const nextGranted = [...prevGranted];
+          if (upgraded && !nextGranted.includes(nextTier)) {
+            finalBonus = Math.max(nextBonusAfterUse, rules.tiers[nextTier]?.creditLimitCents ?? nextBonusAfterUse);
+            nextGranted.push(nextTier);
+          }
+
+          tx.set(profileRef, {
+            ...draftProfile,
+            tierId: nextTier,
+            bonusBalanceCents: finalBonus,
+            availableCreditCents: Math.max(0, finalBonus - nextReservedAfterUse),
+            grantedTiers: nextGranted,
+            pointsHistory: [
+              ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-39) : []),
+              {
+                delta: ptsEarned,
+                reason: `Pago de contado (${report.serviceModality || 'servicio'}) · $${(realPaidCents / 100).toFixed(2)}`,
+                createdAt: now,
+              },
+            ],
+          });
+
+          if (bonusUsedCents > 0) {
+            const prevB = budgetSnap.exists
+              ? budgetSnap.data()
+              : { month: curYm, budgetCents: rules.initialMonthlyBonusBudgetCents ?? 3600, reservedCents: 0, usedCents: 0 };
+            tx.set(budgetRef, {
+              ...prevB,
+              month: curYm,
+              reservedCents: Math.max(0, Number(prevB.reservedCents || 0) - bonusUsedCents),
+              usedCents: Number(prevB.usedCents || 0) + bonusUsedCents,
+              updatedAt: now,
+            });
+            tx.set(adminDb.collection('bonus_events').doc(), {
+              customerId: report.customerId,
+              type: 'USE',
+              amountCents: bonusUsedCents,
+              paymentReportId: reportId,
+              description: `Uso de bono en pago de contado (${report.servicePeriodKey || report.serviceModality})`,
+              actorUid: req.albaAuth.uid,
+              createdAt: now,
+            });
+          }
+
+          tx.update(reportRef, {
+            status: 'CONFIRMED',
+            confirmedUsdCents: realPaidCents,
+            reviewedBy: req.albaAuth.uid,
+            reviewedAt: now,
+          });
+          tx.set(lockRef, {
+            fingerprint: report.referenceFingerprint || refFingerprint(report.originBank, report.referenceNumber),
+            reportId,
+            status: 'CONFIRMED',
+            updatedAt: now,
+          });
+          if (periodLockRef) {
+            tx.set(periodLockRef, {
+              customerId: report.customerId,
+              serviceModality: report.serviceModality,
+              servicePeriodKey: periodKey,
+              reportId,
+              status: 'PAID',
+              paidAt: now,
+              updatedAt: now,
+            });
+          }
+
+          // Record real income in Alba Finance ledger + double-entry ledger
+          const catLabel =
+            report.serviceModality === 'mensualidad'
+              ? 'Mensualidades'
+              : report.serviceModality === 'semana'
+                ? 'Pagos semanales'
+                : 'Sesiones individuales';
+          tx.set(adminDb.collection('alba_finance_ledger').doc(`INC_CASH_${reportId}`), {
+            kind: 'ingreso',
+            category: catLabel,
+            amount: Number((realPaidCents / 100).toFixed(2)),
+            status: 'pagado',
+            description: `Pago de contado ${report.serviceModality} (${periodKey}) · ${report.customerName} · Ref. ${report.referenceNumber}`,
+            date: report.paymentDate || caracasTodayIso(),
+            createdBy: req.albaAuth.uid,
+            createdAt: now,
+          });
+          tx.set(adminDb.collection('finance_double_ledger').doc(`LED_CASH_${reportId}`), {
+            id: `LED_CASH_${reportId}`,
+            eventId: `EVT_CASH_${reportId}`,
+            eventType: 'CASH_PAYMENT_CONFIRMED',
+            customerId: report.customerId,
+            contractId: 'CONTADO',
+            installmentId: 'CONTADO',
+            paymentReportId: reportId,
+            debitAccount: 'EFECTIVO_RECIBIDO_CONFIRMADO',
+            creditAccount: 'SERVICIO_VENDIDO_CONTADO',
+            amountUsdCents: realPaidCents,
+            amountVesCents: report.reportedAmountVesCents,
+            bcvRateSnapshot: report.appliedBcvRate,
+            description: `Pago de contado aprobado (${report.serviceModality} ${periodKey}) · Ref. ${report.referenceNumber}`,
+            actorUid: req.albaAuth.uid,
+            createdAt: now,
+          });
+          tx.set(adminDb.collection('notifications').doc(), {
+            recipientUid: report.customerId,
+            title: '¡Pago de contado aprobado!',
+            body: `Tu pago de contado ref. ${report.referenceNumber} (${report.serviceModality} · ${periodKey}) fue aprobado. Sumaste +${ptsEarned} pts.`,
+            category: 'pago_aprobado',
+            read: false,
+            createdAt: now,
+          });
+
+          return {
+            reportId,
+            status: 'CONFIRMED',
+            paymentKind: 'contado',
+            confirmedUsdCents: realPaidCents,
+            pointsEarned: ptsEarned,
+            tierId: nextTier,
+            upgraded,
+          };
         }
 
         const targetIds =
@@ -1698,6 +2130,22 @@ export function createAlbaCreditRouter(options = {}) {
           throw new Error('No se puede rechazar un pago ya confirmado; use un reverso autorizado.');
         }
 
+        const isContado = rep.paymentKind === 'contado';
+        const periodKey = String(rep.servicePeriodKey || '');
+        const periodLockRef =
+          isContado && rep.serviceModality && rep.serviceModality !== 'sesion' && periodKey
+            ? adminDb.collection('cash_period_locks').doc(`${rep.customerId}_${periodKey.replace(/[^A-Za-z0-9_-]/g, '_')}`)
+            : null;
+        const bonusReserved = isContado ? Math.max(0, Number(rep.bonusAppliedCents || 0)) : 0;
+        const profileRef = bonusReserved > 0 ? adminDb.collection('credit_profiles').doc(rep.customerId) : null;
+        const curYm = caracasTodayIso().slice(0, 7);
+        const budgetRef = bonusReserved > 0 ? adminDb.collection('bonus_monthly_budgets').doc(curYm) : null;
+
+        const [profileSnap, budgetSnap] = await Promise.all([
+          profileRef ? tx.get(profileRef) : Promise.resolve(null),
+          budgetRef ? tx.get(budgetRef) : Promise.resolve(null),
+        ]);
+
         const lockRef = adminDb.collection('payment_reference_locks').doc(
           rep.referenceFingerprint || refFingerprint(rep.originBank, rep.referenceNumber)
         );
@@ -1713,9 +2161,36 @@ export function createAlbaCreditRouter(options = {}) {
           status: 'REJECTED',
           updatedAt: now,
         });
-        tx.update(adminDb.collection('credit_installments').doc(rep.installmentId), {
-          status: 'pendiente',
-        });
+        if (periodLockRef) {
+          tx.set(periodLockRef, {
+            customerId: rep.customerId,
+            serviceModality: rep.serviceModality,
+            servicePeriodKey: periodKey,
+            reportId,
+            status: 'REJECTED',
+            updatedAt: now,
+          });
+        }
+        if (bonusReserved > 0 && profileSnap?.exists && profileRef) {
+          const p = profileSnap.data();
+          tx.update(profileRef, {
+            bonusReservedCents: Math.max(0, Number(p.bonusReservedCents || 0) - bonusReserved),
+            lastReviewedAt: now,
+          });
+          if (budgetSnap?.exists && budgetRef) {
+            const b = budgetSnap.data();
+            tx.set(budgetRef, {
+              ...b,
+              reservedCents: Math.max(0, Number(b.reservedCents || 0) - bonusReserved),
+              updatedAt: now,
+            });
+          }
+        }
+        if (!isContado && rep.installmentId && rep.installmentId !== 'CONTADO') {
+          tx.update(adminDb.collection('credit_installments').doc(rep.installmentId), {
+            status: 'pendiente',
+          });
+        }
         tx.set(adminDb.collection('finance_double_ledger').doc(`LED_REJ_${reportId}`), {
           id: `LED_REJ_${reportId}`,
           eventId: `EVT_REJ_${reportId}`,
@@ -2511,7 +2986,7 @@ export function createAlbaCreditRouter(options = {}) {
               lastReviewedAt: now,
             };
 
-        const ptsEarned = Math.floor(cents / 100) * (rules.pointsPerDollarPaid ?? 1);
+        const ptsEarned = Math.round((cents / 100) * 0.5 * 100) / 100; // Contado: 0.5 pts por $1 real, conserva decimales
         const prevTier = profile.tierId || 'bronce';
         const curBonus =
           typeof profile.bonusBalanceCents === 'number'
@@ -2526,7 +3001,7 @@ export function createAlbaCreditRouter(options = {}) {
 
         const draftProfile = {
           ...profile,
-          points: Math.max(0, Number(profile.points || 0) + ptsEarned),
+          points: Math.round(Math.max(0, Number(profile.points || 0) + ptsEarned) * 100) / 100,
           punctualPayments: Number(profile.punctualPayments || 0) + 1,
           paidSinceDepletedCents: nextPaidSinceDepleted,
           grantedTiers: prevGranted,

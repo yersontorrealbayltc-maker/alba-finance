@@ -610,7 +610,7 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     const profileAfterReject = adminDb._store.get('credit_profiles')?.get('client-1');
     expect(profileAfterReject?.bonusReservedCents).toBe(0);
 
-    // 4. Cash sale ("venta de contado") awards 1 pt per $1 real cash paid
+    // 4. Cash sale ("venta de contado") awards 0.5 pt per $1 real cash paid ($18 -> 9 pts)
     const cashRes = await fetch(`${baseUrl}/sales/cash`, {
       method: 'POST',
       headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
@@ -623,7 +623,7 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     });
     expect(cashRes.status).toBe(201);
     const cashBody = await cashRes.json();
-    expect(cashBody.pointsEarned).toBe(18);
+    expect(cashBody.pointsEarned).toBe(9);
   });
 
   it('BCV en día hábil y feriado: 55 consultas fallidas y la tasa de mañana jamás anulan la tasa vigente', async () => {
@@ -839,5 +839,190 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     expect(noBcvRes.status).toBe(503);
     const noBcvBody = await noBcvRes.json();
     expect(noBcvBody.error).toMatch(/tasa oficial BCV/i);
+  });
+
+  it('Pago de contado: sin deuda, bloquea período/referencia repetidos, 0.5 pts/$1 con decimales y bono atómico', async () => {
+    // Seed valid BCV rate, active bank account, & clean client-1 profile with $6 bonus
+    const banks = adminDb._store.get('bank_accounts') || new Map();
+    banks.set('bank-bs', {
+      label: 'BDV Pago Móvil',
+      bankCode: '0102',
+      bankName: 'Banco de Venezuela',
+      accountType: 'pago_movil',
+      accountNumberOrPhone: '04121234567',
+      accountHolder: 'Alba Fitness',
+      taxOrPersonalId: 'J-123456789',
+      active: true,
+    });
+    adminDb._store.set('bank_accounts', banks);
+
+    const bcvMap = new Map<string, Record<string, unknown>>();
+    bcvMap.set('bcv-contado', {
+      rate: 53.1,
+      effectiveDate: '2026-12-31',
+      fetchedAt: '2026-12-31T14:00:00.000Z',
+      verificationStatus: 'VERIFICADO',
+      source: 'bcv_oficial',
+    });
+    adminDb._store.set('bcv_rates', bcvMap);
+
+    const profiles = adminDb._store.get('credit_profiles') || new Map();
+    const existingProfile = profiles.get('client-1') || {};
+    const initialDebt = Number(existingProfile.usedCreditCents || 0);
+    profiles.set('client-1', {
+      ...existingProfile,
+      customerId: 'client-1',
+      tierId: 'bronce',
+      creditLimitCents: 600,
+      bonusBalanceCents: 600,
+      bonusReservedCents: 0,
+      points: 10,
+      usedCreditCents: initialDebt,
+    });
+    adminDb._store.set('credit_profiles', profiles);
+
+    // 1. Submit Contado "semana" ($5.00) with $1.00 bonus -> net $4.00 real cash -> 2.0 pts on approval
+    const submitRes = await fetch(`${baseUrl}/payments/report-cash`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceModality: 'semana',
+        servicePeriodKey: '2027-W05',
+        bankAccountId: 'bank-bs',
+        originBank: 'Banesco',
+        referenceNumber: '55443322',
+        reportedAmountVesCents: 21240, // $4 * 53.10
+        bonusAppliedCents: 100,
+        paymentDate: '2027-01-01',
+        receiptImageDataUrl: '',
+        idempotencyKey: 'idem-contado-w05-1',
+      }),
+    });
+    expect(submitRes.status).toBe(201);
+    const created = await submitRes.json();
+    expect(created.paymentKind).toBe('contado');
+    expect(created.expectedAmountUsdCents).toBe(400);
+    expect(created.bonusAppliedCents).toBe(100);
+    // Debt MUST NOT increase
+    expect(adminDb._store.get('credit_profiles')?.get('client-1')?.usedCreditCents).toBe(initialDebt);
+    // Bonus reserved while in review
+    expect(adminDb._store.get('credit_profiles')?.get('client-1')?.bonusReservedCents).toBe(100);
+
+    // 2. Duplicate period while IN_REVIEW -> 409 blocked
+    const dupPeriodRes = await fetch(`${baseUrl}/payments/report-cash`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceModality: 'semana',
+        servicePeriodKey: '2027-W05',
+        bankAccountId: 'bank-bs',
+        originBank: 'Banesco',
+        referenceNumber: '55443399',
+        reportedAmountVesCents: 26550,
+        bonusAppliedCents: 0,
+        paymentDate: '2027-01-01',
+        idempotencyKey: 'idem-contado-w05-dup-period',
+      }),
+    });
+    expect(dupPeriodRes.status).toBe(409);
+
+    // 3. Reject -> releases period lock & returns reserved bonus
+    const rejRes = await fetch(`${baseUrl}/payments/${created.id}/reject`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Referencia no coincide con extracto' }),
+    });
+    expect(rejRes.status).toBe(200);
+    expect(adminDb._store.get('credit_profiles')?.get('client-1')?.bonusReservedCents).toBe(0);
+
+    // 4. Re-report same period with new reference and NO bonus ($5.00 -> 2.5 pts preserving decimals!)
+    const submit2Res = await fetch(`${baseUrl}/payments/report-cash`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceModality: 'semana',
+        servicePeriodKey: '2027-W05',
+        bankAccountId: 'bank-bs',
+        originBank: 'Banesco',
+        referenceNumber: '55448877',
+        reportedAmountVesCents: 26550, // $5 * 53.10
+        bonusAppliedCents: 0,
+        paymentDate: '2027-01-01',
+        idempotencyKey: 'idem-contado-w05-2',
+      }),
+    });
+    expect(submit2Res.status).toBe(201);
+    const created2 = await submit2Res.json();
+
+    // 5. Duplicate reference -> 409 blocked
+    const dupRefRes = await fetch(`${baseUrl}/payments/report-cash`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceModality: 'sesion',
+        servicePeriodKey: '2027-01-01',
+        bankAccountId: 'bank-bs',
+        originBank: 'Banesco',
+        referenceNumber: '55448877',
+        reportedAmountVesCents: 7965,
+        paymentDate: '2027-01-01',
+        idempotencyKey: 'idem-contado-dup-ref',
+      }),
+    });
+    expect(dupRefRes.status).toBe(409);
+
+    // 6. Owner confirms -> records income, locks period as PAID, awards 2.5 decimal pts (10 + 2.5 = 12.5)
+    const confirmRes = await fetch(`${baseUrl}/payments/${created2.id}/confirm`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(confirmRes.status).toBe(200);
+    const confirmedBody = await confirmRes.json();
+    expect(confirmedBody.paymentKind).toBe('contado');
+    expect(confirmedBody.pointsEarned).toBe(2.5);
+    expect(adminDb._store.get('credit_profiles')?.get('client-1')?.points).toBe(12.5);
+    expect(adminDb._store.get('credit_profiles')?.get('client-1')?.usedCreditCents).toBe(initialDebt);
+  });
+
+  it('BCV tasa de terceros requiere aprobación del dueño antes de activarse', async () => {
+    const bcvMap = new Map<string, Record<string, unknown>>();
+    bcvMap.set('bcv-third-party', {
+      rate: 55.25,
+      effectiveDate: '2027-01-01',
+      fetchedAt: '2027-01-01T15:00:00.000Z',
+      verificationStatus: 'PENDIENTE_APROBACION',
+      requiresOwnerApproval: true,
+      source: 've_dolarapi_oficial_pendiente',
+    });
+    adminDb._store.set('bcv_rates', bcvMap);
+
+    // Before owner approval, /bcv/latest must NOT use PENDIENTE_APROBACION rate
+    const beforeRes = await fetch(`${baseUrl}/bcv/latest?date=2027-01-01`, {
+      headers: { Authorization: 'Bearer client-token' },
+    });
+    const beforeBody = await beforeRes.json();
+    expect(beforeBody.available).toBe(false);
+
+    // Client cannot approve -> 403
+    const clientApproveRes = await fetch(`${baseUrl}/bcv/bcv-third-party/approve`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token' },
+    });
+    expect(clientApproveRes.status).toBe(403);
+
+    // Owner approves -> 200 and rate becomes active VERIFICADO
+    const ownerApproveRes = await fetch(`${baseUrl}/bcv/bcv-third-party/approve`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    expect(ownerApproveRes.status).toBe(200);
+
+    const afterRes = await fetch(`${baseUrl}/bcv/latest?date=2027-01-01`, {
+      headers: { Authorization: 'Bearer client-token' },
+    });
+    const afterBody = await afterRes.json();
+    expect(afterBody.available).toBe(true);
+    expect(afterBody.rate).toBe(55.25);
   });
 });

@@ -531,13 +531,37 @@ export const AlbaCreditAdminPanel: React.FC = () => {
 
           <div className="max-h-40 space-y-1.5 overflow-y-auto text-xs">
             {bcvRates.slice(0, 8).map((r) => (
-              <div key={r.id} className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2">
+              <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2">
                 <span className="font-bold text-white tabular-nums">
                   {r.rate > 0 ? `Bs. ${r.rate.toFixed(4)}` : 'INDISPONIBLE'}
                 </span>
-                <span className="text-slate-400">
-                  {formatShortDate(r.effectiveDate)} · {r.verificationStatus}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className={r.verificationStatus === 'PENDIENTE_APROBACION' ? 'font-bold text-amber-300' : 'text-slate-400'}>
+                    {formatShortDate(r.effectiveDate)} · {r.verificationStatus}
+                  </span>
+                  {r.verificationStatus === 'PENDIENTE_APROBACION' && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        setErr(null);
+                        setMsg(null);
+                        try {
+                          await albaCreditApi.approveBcvRate(r.id);
+                          setMsg(`Tasa de terceros Bs. ${r.rate.toFixed(4)} aprobada como oficial.`);
+                        } catch (err) {
+                          setErr(err instanceof Error ? err.message : 'Error aprobando tasa');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-60"
+                    >
+                      Aprobar
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

@@ -15,6 +15,7 @@ export type PaymentReportStatus =
 export type BcvVerificationStatus =
   | 'VERIFICADO'
   | 'REGISTRO_MANUAL'
+  | 'PENDIENTE_APROBACION'
   | 'DESACTUALIZADO'
   | 'INDISPONIBLE'
   | 'DISCREPANCIA';
@@ -202,11 +203,15 @@ export interface BankAccountConfig {
 
 export interface PaymentReport {
   id: string;
+  paymentKind?: 'cuota' | 'contado';
   customerId: string;
   customerName: string;
   contractId: string;
   installmentId: string;
   installmentIds?: string[];
+  serviceModality?: ServiceModality;
+  servicePeriodKey?: string;
+  cashPriceUsdCents?: number;
   bankAccountId: string;
   originBank: string;
   referenceNumber: string;

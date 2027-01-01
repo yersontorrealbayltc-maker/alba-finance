@@ -343,29 +343,18 @@ export const StaffCashierPage: React.FC = () => {
         );
       } else if (regMode === 'credito') {
         const dueDates = regSmartCalendar.fechasPagoIso;
-        try {
-          await albaCreditApi.originateContract({
-            customerId: regCustomer.uid,
-            serviceModality: activeService.modality,
-            servicePeriodKey: computePeriodKey(activeService.modality),
-            cashPriceCents: Math.round(activeService.priceUsd * 100),
-            installmentCount: regInstallments,
-            dueDates,
-            bonusAppliedCents: regBonusAppliedCents,
-            acceptedByCustomerAt: new Date().toISOString(),
-            idempotencyKey: `POS_CR_${regCustomer.uid}_${Date.now()}`,
-          });
-        } catch {
-          // Fallback to legacy atomic fiado if customer doesn't have Alba Credit profile yet
-          if (!regAccount) throw new Error('El cliente no tiene cuenta de crédito activa.');
-          await registerFiadoAtomic({
-            customerId: regAccount.customerId,
-            modality: activeService.modality,
-            config,
-            actorUid: firebaseUser.uid,
-            actorEmail: firebaseUser.email || '',
-          });
-        }
+        const idemKey = `POS_CR_${regCustomer.uid}_${activeService.modality}_${regInstallments}_${today}_${regBonusAppliedCents}`;
+        await albaCreditApi.originateContract({
+          customerId: regCustomer.uid,
+          serviceModality: activeService.modality,
+          servicePeriodKey: computePeriodKey(activeService.modality),
+          cashPriceCents: Math.round(activeService.priceUsd * 100),
+          installmentCount: regInstallments,
+          dueDates,
+          bonusAppliedCents: regBonusAppliedCents,
+          acceptedByCustomerAt: new Date().toISOString(),
+          idempotencyKey: idemKey,
+        });
         const totalUsd = regCreditPreview.totalFinancedCents / 100;
         setRegUseBonus(false);
         setTodayOps((prev) => [{ id: String(Date.now()), label: `Crédito · ${regCustomer.fullName} (${activeService.name})`, amount: totalUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);

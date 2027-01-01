@@ -12,11 +12,12 @@ import {
   Store,
   Upload,
 } from 'lucide-react';
-import type { BankAccountConfig, CreditInstallment } from '../../../shared/albaCredit/types';
+import type { BankAccountConfig, CreditInstallment, ServiceModality } from '../../../shared/albaCredit/types';
+import { SERVICE_CASH_PRICES_CENTS } from '../../../shared/albaCredit/types';
 import { VE_BANKS } from '../../../shared/albaCredit/bankCatalog';
 import { convertUsdCentsToVesCents, formatUsdCents, formatVesCents } from '../../../shared/albaCredit/money';
 import { albaCreditApi } from '../../services/albaCreditClient';
-import { compressImageToDataUrl, formatShortDate, todayIsoDate } from '../../utils/financeEngine';
+import { addDaysIso, compressImageToDataUrl, computePeriodKey, formatShortDate, todayIsoDate } from '../../utils/financeEngine';
 import { Badge, Button, Card, Input, MoneyInput } from '../ui/Primitives';
 import { Modal } from '../ui/Overlays';
 import { BankLogo } from '../ui/BankLogo';
@@ -24,8 +25,11 @@ import { useToast } from '../ui/ToastProvider';
 import { useOnlineStatus } from '../OfflineBanner';
 
 interface Props {
+  mode?: 'cuotas' | 'contado';
   unpaidInstallments: CreditInstallment[];
   initialSelectedIds: string[];
+  initialContadoService?: ServiceModality;
+  initialContadoPeriod?: string;
   bankAccounts: BankAccountConfig[];
   bcvQuote: {
     available: boolean;
@@ -40,6 +44,24 @@ interface Props {
   onRetryBcv?: () => Promise<void> | void;
   onSuccess: () => void;
   onGoHome?: () => void;
+  onCancelContado?: () => void;
+}
+
+const CONTADO_SERVICE_OPTIONS: { id: ServiceModality; label: string; desc: string }[] = [
+  { id: 'mensualidad', label: 'Mensualidad', desc: 'Acceso completo durante el mes elegido' },
+  { id: 'semana', label: 'Semana', desc: 'Acceso completo durante la semana elegida' },
+  { id: 'sesion', label: 'Sesión', desc: 'Entrada individual de entrenamiento' },
+];
+
+function getServiceDisplayLabel(mod: ServiceModality): string {
+  if (mod === 'mensualidad') return 'Mensualidad';
+  if (mod === 'semana') return 'Semana';
+  return 'Sesión';
+}
+
+function formatPointsLabel(usdCents: number): string {
+  const pts = Math.round((usdCents / 100) * 0.5 * 100) / 100;
+  return `+${pts} pts`;
 }
 
 function isValidIsoDate(value: string): boolean {
@@ -49,12 +71,17 @@ function isValidIsoDate(value: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
-const STORAGE_KEY = 'alba_pay_wizard_v2';
+const STORAGE_KEY_CUOTAS = 'alba_pay_wizard_v2';
+const STORAGE_KEY_CONTADO = 'alba_pay_contado_v1';
 const LAST_BANK_KEY = 'alba_last_bank_account_id';
 
+type WizardStep = 0 | 1 | 2 | 3 | 4 | 5;
+
 interface PersistedPayState {
-  step: 0 | 1 | 2 | 3;
+  step: WizardStep;
   selectedIds: string[];
+  contadoService?: ServiceModality;
+  contadoPeriod?: string;
   useBonus: boolean;
   payChannel: 'bs' | 'binance';
   selectedBankId: string;
@@ -78,8 +105,11 @@ function sanitizeCopyValue(value: string, kind: 'numeric' | 'id' | 'text'): stri
 }
 
 export const ClientPayWizard: React.FC<Props> = ({
+  mode = 'cuotas',
   unpaidInstallments,
   initialSelectedIds,
+  initialContadoService,
+  initialContadoPeriod,
   bankAccounts,
   bcvQuote,
   availableBonusCents = 0,
@@ -88,7 +118,10 @@ export const ClientPayWizard: React.FC<Props> = ({
   onRetryBcv,
   onSuccess,
   onGoHome,
+  onCancelContado,
 }) => {
+  const isContado = mode === 'contado';
+  const storageKey = isContado ? STORAGE_KEY_CONTADO : STORAGE_KEY_CUOTAS;
   const toast = useToast();
   const online = useOnlineStatus();
   const today = todayIsoDate();
@@ -117,20 +150,33 @@ export const ClientPayWizard: React.FC<Props> = ({
   // Restore saved state so leaving to banking app and returning keeps step & method
   const restored = useMemo<Partial<PersistedPayState>>(() => {
     try {
-      const raw = sessionStorage.getItem(STORAGE_KEY);
+      const raw = sessionStorage.getItem(storageKey);
       if (!raw) return {};
       const parsed = JSON.parse(raw) as Partial<PersistedPayState>;
       return parsed && typeof parsed === 'object' ? parsed : {};
     } catch {
       return {};
     }
-  }, []);
+  }, [storageKey]);
 
-  const [step, setStep] = useState<0 | 1 | 2 | 3 | 4>(() => {
-    if (typeof restored.step === 'number' && restored.step >= 0 && restored.step <= 3) {
-      return restored.step as 0 | 1 | 2 | 3;
+  const [step, setStep] = useState<WizardStep>(() => {
+    if (typeof restored.step === 'number' && restored.step >= 0 && restored.step <= 4) {
+      if (!isContado && restored.step === 1) return 2;
+      return restored.step as WizardStep;
     }
     return 0;
+  });
+
+  const [contadoService, setContadoService] = useState<ServiceModality>(() => {
+    if (initialContadoService) return initialContadoService;
+    if (restored.contadoService) return restored.contadoService;
+    return 'mensualidad';
+  });
+
+  const [contadoPeriod, setContadoPeriod] = useState<string>(() => {
+    if (initialContadoPeriod) return initialContadoPeriod;
+    if (restored.contadoPeriod) return restored.contadoPeriod;
+    return computePeriodKey(initialContadoService || restored.contadoService || 'mensualidad');
   });
 
   const [selectedIds, setSelectedIds] = useState<string[]>(() => {
@@ -179,6 +225,8 @@ export const ClientPayWizard: React.FC<Props> = ({
   const [doneResult, setDoneResult] = useState<{
     ref: string;
     count: number;
+    serviceLabel?: string;
+    periodKey?: string;
     usdCents: number;
     vesCents: number;
     methodName: string;
@@ -192,8 +240,22 @@ export const ClientPayWizard: React.FC<Props> = ({
     }
   }, [initialSelectedIds]);
 
+  useEffect(() => {
+    if (initialContadoService) {
+      setContadoService(initialContadoService);
+      setContadoPeriod(initialContadoPeriod || computePeriodKey(initialContadoService));
+    }
+  }, [initialContadoService, initialContadoPeriod]);
+
+  const handleSelectContadoService = (mod: ServiceModality) => {
+    setContadoService(mod);
+    setContadoPeriod(computePeriodKey(mod));
+  };
+
   const selectedList = sortedInstallments.filter((i) => selectedIds.includes(i.id));
-  const rawTotalUsdCents = selectedList.reduce((s, i) => s + i.remainingUsdCents, 0);
+  const rawTotalUsdCents = isContado
+    ? SERVICE_CASH_PRICES_CENTS[contadoService]
+    : selectedList.reduce((s, i) => s + i.remainingUsdCents, 0);
   const maxBonusCents = Math.min(availableBonusCents, Math.floor((rawTotalUsdCents * maxBonusCoveragePct) / 100));
   const appliedBonusCents = useBonus ? maxBonusCents : 0;
   const totalUsdCents = Math.max(0, rawTotalUsdCents - appliedBonusCents);
@@ -209,13 +271,15 @@ export const ClientPayWizard: React.FC<Props> = ({
     filteredBanks.find((b) => b.id === selectedBankId) || filteredBanks[0] || null;
   const isBinance = activeBank?.accountType === 'binance';
 
-  // Persist wizard state across app switches (steps 0..3)
+  // Persist wizard state across app switches (steps 0..4)
   useEffect(() => {
-    if (step === 4 || doneResult) return;
+    if (step === 5 || doneResult) return;
     try {
       const payload: PersistedPayState = {
-        step: step as 0 | 1 | 2 | 3,
+        step,
         selectedIds,
+        contadoService,
+        contadoPeriod,
         useBonus,
         payChannel,
         selectedBankId: activeBank?.id || selectedBankId,
@@ -224,14 +288,17 @@ export const ClientPayWizard: React.FC<Props> = ({
         paymentDate,
         reportedAmount,
       };
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      sessionStorage.setItem(storageKey, JSON.stringify(payload));
     } catch {
       // ignore storage errors
     }
   }, [
+    storageKey,
     step,
     doneResult,
     selectedIds,
+    contadoService,
+    contadoPeriod,
     useBonus,
     payChannel,
     activeBank?.id,
@@ -242,7 +309,7 @@ export const ClientPayWizard: React.FC<Props> = ({
     reportedAmount,
   ]);
 
-  // Pre-fill reported amount when entering Step 4 (Screen 4: Referencia)
+  // Pre-fill reported amount when entering Reference Step (step 4)
   const enterReferenceStep = () => {
     if (isBinance) {
       setOriginBank('Binance Pay');
@@ -254,7 +321,7 @@ export const ClientPayWizard: React.FC<Props> = ({
       }
     }
     setSubmitError(null);
-    setStep(3);
+    setStep(4);
   };
 
   const toggleId = (id: string) => {
@@ -352,7 +419,8 @@ export const ClientPayWizard: React.FC<Props> = ({
 
   const missingFields: string[] = [];
   if (!activeBank) missingFields.push('método de pago');
-  if (selectedList.length === 0) missingFields.push('cuota a pagar');
+  if (!isContado && selectedList.length === 0) missingFields.push('cuota a pagar');
+  if (isContado && !contadoPeriod.trim()) missingFields.push('período');
   if (!hasValidReference) {
     missingFields.push(isBinance ? 'ID de la orden (mín. 4 caracteres)' : 'referencia (mín. 4 dígitos)');
   }
@@ -375,7 +443,7 @@ export const ClientPayWizard: React.FC<Props> = ({
       setSubmitError('Sin conexión a internet. Conéctate e intenta de nuevo.');
       return;
     }
-    if (!activeBank || selectedList.length === 0 || !isStep4Valid) return;
+    if (!activeBank || (!isContado && selectedList.length === 0) || !isStep4Valid) return;
 
     // Convert USD input to VES cents using BCV rate if Binance Pay, otherwise use VES directly
     let reportedVesCents = Math.round(numericAmount * 100);
@@ -395,10 +463,12 @@ export const ClientPayWizard: React.FC<Props> = ({
     setSubmitError(null);
     try {
       const finalOrigin = isBinance ? 'Binance Pay' : originBank.trim();
-      const idemKey = `${selectedList.map((i) => i.id).join('_').slice(0, 24)}_${referenceNumber.trim()}_${Date.now()}`;
-      if (selectedList.length === 1) {
-        await albaCreditApi.submitPaymentReport({
-          installmentId: selectedList[0].id,
+      if (isContado) {
+        const periodKey = contadoPeriod.trim() || computePeriodKey(contadoService);
+        const idemKey = `CASH_${contadoService}_${periodKey}_${referenceNumber.trim()}`;
+        await albaCreditApi.submitCashPaymentReport({
+          serviceModality: contadoService,
+          servicePeriodKey: periodKey,
           bankAccountId: activeBank.id,
           originBank: finalOrigin,
           referenceNumber: referenceNumber.trim(),
@@ -409,36 +479,53 @@ export const ClientPayWizard: React.FC<Props> = ({
           idempotencyKey: idemKey,
         });
       } else {
-        await albaCreditApi.submitBatchPaymentReport({
-          installmentIds: selectedList.map((i) => i.id),
-          bankAccountId: activeBank.id,
-          originBank: finalOrigin,
-          referenceNumber: referenceNumber.trim(),
-          reportedAmountVesCents: reportedVesCents,
-          bonusAppliedCents: appliedBonusCents,
-          paymentDate,
-          receiptImageDataUrl: receiptImage,
-          idempotencyKey: idemKey,
-        });
+        const idemKey = `${selectedList.map((i) => i.id).join('_').slice(0, 24)}_${referenceNumber.trim()}_${Date.now()}`;
+        if (selectedList.length === 1) {
+          await albaCreditApi.submitPaymentReport({
+            installmentId: selectedList[0].id,
+            bankAccountId: activeBank.id,
+            originBank: finalOrigin,
+            referenceNumber: referenceNumber.trim(),
+            reportedAmountVesCents: reportedVesCents,
+            bonusAppliedCents: appliedBonusCents,
+            paymentDate,
+            receiptImageDataUrl: receiptImage,
+            idempotencyKey: idemKey,
+          });
+        } else {
+          await albaCreditApi.submitBatchPaymentReport({
+            installmentIds: selectedList.map((i) => i.id),
+            bankAccountId: activeBank.id,
+            originBank: finalOrigin,
+            referenceNumber: referenceNumber.trim(),
+            reportedAmountVesCents: reportedVesCents,
+            bonusAppliedCents: appliedBonusCents,
+            paymentDate,
+            receiptImageDataUrl: receiptImage,
+            idempotencyKey: idemKey,
+          });
+        }
       }
 
       try {
         localStorage.setItem(LAST_BANK_KEY, activeBank.id);
         setLastUsedBankId(activeBank.id);
-        sessionStorage.removeItem(STORAGE_KEY);
+        sessionStorage.removeItem(storageKey);
       } catch {
         // ignore
       }
 
       setDoneResult({
         ref: referenceNumber.trim(),
-        count: selectedList.length,
+        count: isContado ? 1 : selectedList.length,
+        serviceLabel: isContado ? getServiceDisplayLabel(contadoService) : undefined,
+        periodKey: isContado ? (contadoPeriod.trim() || computePeriodKey(contadoService)) : undefined,
         usdCents: totalUsdCents,
         vesCents: reportedVesCents,
         methodName: activeBank.label || activeBank.bankName,
         isBinance,
       });
-      setStep(4);
+      setStep(5);
       toast.success('Pago enviado', 'Tu reporte quedó En revisión.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error de red al enviar el pago';
@@ -450,16 +537,28 @@ export const ClientPayWizard: React.FC<Props> = ({
     }
   };
 
-  const screenMeta = [
-    { title: '¿Qué deseas pagar?', help: 'Marca una o varias cuotas pendientes. Si tienes bono disponible, puedes aplicarlo aquí.' },
-    { title: 'Selecciona un método de pago', help: 'Elige si pagarás en Bolívares (Bs) o Binance Pay y toca la cuenta que prefieras.' },
-    { title: 'Realiza tu pago', help: 'Copia los datos exactos, haz el pago en tu banco y al volver toca "Ya pagué".' },
-    { title: 'Confirma tu pago', help: 'Escribe la referencia o ID de la orden. El comprobante es opcional.' },
-    { title: 'Pago en revisión', help: 'El administrador verificará tu referencia para bajar tu deuda y sumar tus puntos.' },
-  ][step];
+  const screenMeta = (
+    isContado
+      ? [
+          { title: '¿Qué vas a pagar?', help: 'Elige Mensualidad, Semana o Sesión. Este pago es de contado (sin recargo ni deuda).' },
+          { title: 'Resumen de tu pago', help: 'Verifica el servicio, período y si deseas descontar parte del monto con tu bono de regalo.' },
+          { title: 'Selecciona un método de pago', help: 'Elige si pagarás en Bolívares (Bs) o Binance Pay y toca la cuenta que prefieras.' },
+          { title: 'Realiza tu pago', help: 'Copia los datos exactos, haz el pago en tu banco y al volver toca "Ya pagué".' },
+          { title: 'Registra tu transacción', help: 'Escribe la referencia o ID de la orden. El comprobante es opcional.' },
+          { title: 'Pago en revisión', help: 'Al aprobarse se registrará tu período pagado y se sumarán tus puntos automáticamente.' },
+        ]
+      : [
+          { title: '¿Qué deseas pagar?', help: 'Marca una o varias cuotas pendientes. Si tienes bono disponible, puedes aplicarlo aquí.' },
+          { title: 'Resumen', help: 'Verifica el total a pagar.' },
+          { title: 'Selecciona un método de pago', help: 'Elige si pagarás en Bolívares (Bs) o Binance Pay y toca la cuenta que prefieras.' },
+          { title: 'Realiza tu pago', help: 'Copia los datos exactos, haz el pago en tu banco y al volver toca "Ya pagué".' },
+          { title: 'Confirma tu pago', help: 'Escribe la referencia o ID de la orden. El comprobante es opcional.' },
+          { title: 'Pago en revisión', help: 'El administrador verificará tu referencia para bajar tu deuda y sumar tus puntos.' },
+        ]
+  )[step];
 
-  // Screen 5: ESTADO
-  if (step === 4 && doneResult) {
+  // Done Screen (step 5)
+  if (step === 5 && doneResult) {
     return (
       <div className="space-y-4 pb-8 transition-all duration-300">
         <Card className="space-y-5 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-6 text-center">
@@ -470,11 +569,21 @@ export const ClientPayWizard: React.FC<Props> = ({
             <Badge tone="warning">En revisión</Badge>
             <h2 className="pt-1 text-[24px] font-extrabold leading-tight text-[#f1f5f9]">Pago en revisión</h2>
             <p className="text-xs text-[#94a3b8]">
-              Tu deuda bajará y tus puntos se sumarán apenas el administrador confirme el pago.
+              {isContado
+                ? 'Apenas el administrador confirme tu pago, tu período quedará activo y se sumarán tus puntos.'
+                : 'Tu deuda bajará y tus puntos se sumarán apenas el administrador confirme el pago.'}
             </p>
           </div>
 
           <div className="space-y-2 rounded-[16px] border border-[#1e293b] bg-[#090b10] p-4 text-left text-xs tabular-nums">
+            {isContado && doneResult.serviceLabel && (
+              <div className="flex justify-between gap-2">
+                <span className="text-[#94a3b8]">Servicio</span>
+                <strong className="text-[#f1f5f9]">
+                  {doneResult.serviceLabel} · {doneResult.periodKey}
+                </strong>
+              </div>
+            )}
             <div className="flex justify-between gap-2">
               <span className="text-[#94a3b8]">Método</span>
               <strong className="text-[#f1f5f9]">{doneResult.methodName}</strong>
@@ -483,10 +592,12 @@ export const ClientPayWizard: React.FC<Props> = ({
               <span className="text-[#94a3b8]">{doneResult.isBinance ? 'ID de orden' : 'Referencia'}</span>
               <strong className="text-[#f97316]">{doneResult.ref}</strong>
             </div>
-            <div className="flex justify-between gap-2">
-              <span className="text-[#94a3b8]">Cuotas</span>
-              <strong className="text-[#f1f5f9]">{doneResult.count}</strong>
-            </div>
+            {!isContado && (
+              <div className="flex justify-between gap-2">
+                <span className="text-[#94a3b8]">Cuotas</span>
+                <strong className="text-[#f1f5f9]">{doneResult.count}</strong>
+              </div>
+            )}
             <div className="flex justify-between gap-2">
               <span className="text-[#94a3b8]">Monto</span>
               <strong className="text-[#f1f5f9]">
@@ -504,7 +615,7 @@ export const ClientPayWizard: React.FC<Props> = ({
               onClick={onSuccess}
               className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
             >
-              Ver mi actividad
+              {isContado ? 'Ver en Actividad' : 'Ver mi actividad'}
             </Button>
             {onGoHome && (
               <Button
@@ -594,7 +705,13 @@ export const ClientPayWizard: React.FC<Props> = ({
             aria-label="Atrás"
             onClick={() => {
               if (step > 0) {
-                setStep((s) => (s > 0 ? ((s - 1) as 0 | 1 | 2 | 3) : 0));
+                if (!isContado && step === 2) {
+                  setStep(0);
+                } else {
+                  setStep((s) => (s > 0 ? ((s - 1) as WizardStep) : 0));
+                }
+              } else if (isContado && onCancelContado) {
+                onCancelContado();
               } else if (onGoHome) {
                 onGoHome();
               }
@@ -604,9 +721,9 @@ export const ClientPayWizard: React.FC<Props> = ({
             <ArrowLeft className="h-5 w-5" />
           </button>
 
-          {/* Compact progress bars (4 active steps before Estado) */}
+          {/* Compact progress bars */}
           <div className="flex flex-1 items-center justify-center gap-1.5 px-3">
-            {[0, 1, 2, 3].map((i) => (
+            {(isContado ? [0, 1, 2, 3, 4] : [0, 2, 3, 4]).map((i) => (
               <span
                 key={i}
                 className={`h-1.5 flex-1 rounded-full transition-all duration-200 ${
@@ -635,8 +752,153 @@ export const ClientPayWizard: React.FC<Props> = ({
         )}
       </div>
 
-      {/* SCREEN 1: QUÉ PAGAR */}
-      {step === 0 && (
+      {/* CONTADO SCREEN 1: ¿QUÉ VAS A PAGAR? */}
+      {isContado && step === 0 && (
+        <div className="space-y-4 transition-all duration-200">
+          <div className="space-y-3">
+            {CONTADO_SERVICE_OPTIONS.map((opt) => {
+              const selected = contadoService === opt.id;
+              const priceCents = SERVICE_CASH_PRICES_CENTS[opt.id];
+              const vesCents =
+                bcvQuote?.available && bcvQuote.rate
+                  ? convertUsdCentsToVesCents(priceCents, bcvQuote.rate)
+                  : null;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleSelectContadoService(opt.id)}
+                  className={`flex w-full items-center justify-between gap-3 rounded-[16px] border p-4 text-left transition duration-200 ${
+                    selected
+                      ? 'border-[#f97316] bg-orange-500/10 shadow-md shadow-orange-500/10'
+                      : 'border-[#1e293b] bg-[#0f172a] hover:border-[#334155]'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-base font-extrabold text-[#f1f5f9]">{opt.label}</p>
+                      <Badge tone="success">{formatPointsLabel(priceCents)}</Badge>
+                    </div>
+                    <p className="mt-0.5 text-xs text-[#94a3b8]">{opt.desc}</p>
+                  </div>
+                  <div className="shrink-0 text-right tabular-nums">
+                    <p className="text-base font-extrabold text-[#f1f5f9]">{formatUsdCents(priceCents)}</p>
+                    {vesCents !== null && <p className="text-xs text-[#f97316]">{formatVesCents(vesCents)}</p>}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Period picker for Mensualidad & Semana */}
+          {contadoService === 'mensualidad' && (
+            <Card className="space-y-2 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4">
+              <label className="block text-xs font-semibold text-[#94a3b8]">
+                Período de la mensualidad *
+              </label>
+              <input
+                type="month"
+                value={/^\d{4}-\d{2}$/.test(contadoPeriod) ? contadoPeriod : computePeriodKey('mensualidad')}
+                onChange={(e) => setContadoPeriod(e.target.value)}
+                className="min-h-[48px] w-full rounded-[14px] border border-[#334155] bg-[#090b10] px-3.5 text-sm font-bold text-[#f1f5f9] focus:border-[#f97316] focus:outline-none"
+              />
+              <p className="text-[11px] text-[#94a3b8]">
+                Se bloqueará automáticamente si este mes ya está pagado, financiado o en revisión.
+              </p>
+            </Card>
+          )}
+
+          {contadoService === 'semana' && (
+            <Card className="space-y-2.5 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4">
+              <p className="text-xs font-semibold text-[#94a3b8]">Período de la semana *</p>
+              <div className="grid grid-cols-2 gap-2">
+                {[
+                  { label: 'Semana actual', key: computePeriodKey('semana') },
+                  { label: 'Próxima semana', key: computePeriodKey('semana', new Date(`${addDaysIso(today, 7)}T12:00:00Z`)) },
+                ].map((wk) => (
+                  <button
+                    key={wk.key}
+                    type="button"
+                    onClick={() => setContadoPeriod(wk.key)}
+                    className={`min-h-[48px] rounded-[14px] border px-3 py-2 text-left text-xs transition ${
+                      contadoPeriod === wk.key
+                        ? 'border-[#f97316] bg-orange-500/15 text-white'
+                        : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                    }`}
+                  >
+                    <span className="block font-extrabold">{wk.label}</span>
+                    <span className="block text-[11px] text-[#94a3b8] tabular-nums">{wk.key}</span>
+                  </button>
+                ))}
+              </div>
+            </Card>
+          )}
+        </div>
+      )}
+
+      {/* CONTADO SCREEN 2: RESUMEN */}
+      {isContado && step === 1 && (
+        <div className="space-y-4 transition-all duration-200">
+          <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 text-xs tabular-nums">
+            <div className="flex items-center justify-between">
+              <span className="text-[#94a3b8]">Servicio</span>
+              <strong className="text-sm text-[#f1f5f9]">{getServiceDisplayLabel(contadoService)}</strong>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-[#94a3b8]">Período</span>
+              <strong className="text-[#f1f5f9]">{contadoPeriod || computePeriodKey(contadoService)}</strong>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-[#94a3b8]">Precio oficial</span>
+              <strong className="text-[#f1f5f9]">{formatUsdCents(rawTotalUsdCents)}</strong>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-[#94a3b8]">Recargo</span>
+              <Badge tone="success">Sin recargo ($0.00)</Badge>
+            </div>
+            {appliedBonusCents > 0 && (
+              <div className="flex items-center justify-between text-emerald-300">
+                <span>🎁 Bono aplicado</span>
+                <strong>-{formatUsdCents(appliedBonusCents)}</strong>
+              </div>
+            )}
+            <div className="border-t border-[#1e293b] pt-3">
+              <div className="flex items-baseline justify-between">
+                <span className="text-sm font-bold text-[#f1f5f9]">Total a pagar</span>
+                <span className="text-2xl font-extrabold text-[#f1f5f9]">{formatUsdCents(totalUsdCents)}</span>
+              </div>
+              <p className="mt-1 text-right text-xs font-semibold text-[#f97316]">
+                {totalVesCents !== null && bcvQuote?.rate
+                  ? `${formatVesCents(totalVesCents)} · Tasa BCV Bs. ${bcvQuote.rate.toFixed(4)}`
+                  : 'Tasa BCV no disponible en este momento'}
+              </p>
+              <p className="mt-1 text-right text-[11px] text-emerald-300">
+                Ganarás {formatPointsLabel(totalUsdCents)} al aprobarse (0,5 pts por cada $1 real)
+              </p>
+            </div>
+          </Card>
+
+          {rawTotalUsdCents > 0 && maxBonusCents > 0 && (
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-[16px] border border-emerald-500/35 bg-emerald-500/10 p-4 text-xs">
+              <div>
+                <p className="font-bold text-emerald-200">🎁 Usar mi bono (opcional)</p>
+                <p className="text-[11px] text-emerald-200/80">
+                  Descuenta {formatUsdCents(maxBonusCents)} (máx. {maxBonusCoveragePct}% del pago)
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={useBonus}
+                onChange={(e) => setUseBonus(e.target.checked)}
+                className="h-5 w-5 accent-emerald-500"
+              />
+            </label>
+          )}
+        </div>
+      )}
+
+      {/* CUOTAS SCREEN 1: QUÉ PAGAR */}
+      {!isContado && step === 0 && (
         <div className="space-y-3 transition-all duration-200">
           {sortedInstallments.length > 1 && (
             <div className="flex justify-end">
@@ -754,8 +1016,8 @@ export const ClientPayWizard: React.FC<Props> = ({
         </div>
       )}
 
-      {/* SCREEN 2: MÉTODO */}
-      {step === 1 && (
+      {/* SHARED SCREEN: MÉTODO (step 2) */}
+      {step === 2 && (
         <div className="space-y-4 transition-all duration-200">
           {/* Pill Selector: Bs | Binance */}
           <div className="grid grid-cols-2 gap-1.5 rounded-full border border-[#1e293b] bg-[#0f172a] p-1">
@@ -843,8 +1105,8 @@ export const ClientPayWizard: React.FC<Props> = ({
         </div>
       )}
 
-      {/* SCREEN 3: DATOS (Binance Deposit Style) */}
-      {step === 2 && activeBank && (
+      {/* SHARED SCREEN: DATOS (step 3) */}
+      {step === 3 && activeBank && (
         <div className="space-y-3 transition-all duration-200">
           {/* Large Total Header */}
           <Card className="space-y-1 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 text-center tabular-nums">
@@ -876,7 +1138,7 @@ export const ClientPayWizard: React.FC<Props> = ({
             </div>
             <button
               type="button"
-              onClick={() => setStep(1)}
+              onClick={() => setStep(2)}
               className="shrink-0 rounded-xl border border-[#1e293b] bg-[#090b10] px-3 py-2 text-xs font-bold text-[#f97316] hover:border-[#f97316]"
             >
               Cambiar método
@@ -942,8 +1204,8 @@ export const ClientPayWizard: React.FC<Props> = ({
         </div>
       )}
 
-      {/* SCREEN 4: REFERENCIA (slides in 260ms) */}
-      {step === 3 && activeBank && (
+      {/* SHARED SCREEN: REFERENCIA (step 4, slides in 260ms) */}
+      {step === 4 && activeBank && (
         <div className="animate-alba-drawer space-y-4">
           <Card className="space-y-4 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4">
             {/* Reference / Order ID + Paste Button */}
@@ -1065,25 +1327,35 @@ export const ClientPayWizard: React.FC<Props> = ({
             <Button
               type="button"
               variant="primary"
-              disabled={selectedList.length === 0}
-              onClick={() => setStep(1)}
+              disabled={isContado ? !contadoPeriod.trim() : selectedList.length === 0}
+              onClick={() => setStep(isContado ? 1 : 2)}
               className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
             >
               Continuar
             </Button>
           )}
-          {step === 1 && (
+          {isContado && step === 1 && (
+            <Button
+              type="button"
+              variant="primary"
+              onClick={() => setStep(2)}
+              className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
+            >
+              Elegir método de pago
+            </Button>
+          )}
+          {step === 2 && (
             <Button
               type="button"
               variant="primary"
               disabled={!activeBank}
-              onClick={() => setStep(2)}
+              onClick={() => setStep(3)}
               className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
             >
               Continuar
             </Button>
           )}
-          {step === 2 && (
+          {step === 3 && (
             <Button
               type="button"
               variant="primary"
@@ -1094,7 +1366,7 @@ export const ClientPayWizard: React.FC<Props> = ({
               Ya pagué
             </Button>
           )}
-          {step === 3 && (
+          {step === 4 && (
             <div className="space-y-2">
               {!hasValidBcv && (
                 <div

@@ -82,6 +82,7 @@ export const AdminFinancePage: React.FC = () => {
 
   const [activeMod, setActiveMod] = useState<AdminModuleId>('resumen');
   const [pagosInitialTab, setPagosInitialTab] = useState<'revisar' | 'cuentas'>('revisar');
+  const [pagosReviewFilter, setPagosReviewFilter] = useState<'todos' | 'cuotas' | 'contado'>('todos');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [period, setPeriod] = useState<PeriodKey>('mes');
   const [customFrom, setCustomFrom] = useState(todayIsoDate().slice(0, 8) + '01');
@@ -307,6 +308,9 @@ export const AdminFinancePage: React.FC = () => {
   if (effectiveRole !== 'owner') return <Navigate to="/mi-credito" replace />;
 
   const pendingReportsCount = paymentReports.filter((r) => r.status === 'PENDING' || r.status === 'IN_REVIEW').length;
+  const pendingContadoCount = paymentReports.filter(
+    (r) => (r.status === 'PENDING' || r.status === 'IN_REVIEW') && r.paymentKind === 'contado'
+  ).length;
   const pendingKycCount = users.filter((u) => u.role === 'client' && u.verificationStatus === 'pendiente').length;
   const pendingExtCount = extensions.filter((e) => e.status === 'pendiente').length;
   const totalApprovalsBadge = pendingCreditReqCount + pendingKycCount + pendingExtCount;
@@ -541,14 +545,43 @@ export const AdminFinancePage: React.FC = () => {
                 </h2>
                 <div className="space-y-2 text-xs">
                   {[
-                    { label: `Pagos bancarios por verificar (${pendingReportsCount})`, mod: 'pagos' as const, active: pendingReportsCount > 0 },
-                    { label: `Solicitudes de crédito, KYC y prórrogas (${totalApprovalsBadge})`, mod: 'aprobaciones' as const, active: totalApprovalsBadge > 0 },
-                    { label: `Cuotas que vencen hoy (${dueTodayInstCount})`, mod: 'cobranza' as const, active: dueTodayInstCount > 0 },
-                    { label: hasBcvRate ? 'Tasa BCV sincronizada' : 'Falta registrar tasa oficial BCV', mod: 'creditos' as const, active: !hasBcvRate },
+                    {
+                      label: `Pagos de contado por revisar (${pendingContadoCount})`,
+                      active: pendingContadoCount > 0,
+                      onOpen: () => {
+                        setPagosInitialTab('revisar');
+                        setPagosReviewFilter('contado');
+                        setActiveMod('pagos');
+                      },
+                    },
+                    {
+                      label: `Pagos bancarios por verificar (${pendingReportsCount})`,
+                      active: pendingReportsCount > 0,
+                      onOpen: () => {
+                        setPagosInitialTab('revisar');
+                        setPagosReviewFilter('todos');
+                        setActiveMod('pagos');
+                      },
+                    },
+                    {
+                      label: `Solicitudes de crédito, KYC y prórrogas (${totalApprovalsBadge})`,
+                      active: totalApprovalsBadge > 0,
+                      onOpen: () => setActiveMod('aprobaciones'),
+                    },
+                    {
+                      label: `Cuotas que vencen hoy (${dueTodayInstCount})`,
+                      active: dueTodayInstCount > 0,
+                      onOpen: () => setActiveMod('cobranza'),
+                    },
+                    {
+                      label: hasBcvRate ? 'Tasa BCV sincronizada' : 'Falta registrar tasa oficial BCV',
+                      active: !hasBcvRate,
+                      onOpen: () => setActiveMod('creditos'),
+                    },
                   ].map((row) => (
                     <div key={row.label} className="flex items-center justify-between rounded-xl border border-[#1e293b] bg-[#090b10] px-3.5 py-2.5">
                       <span className={row.active ? 'font-bold text-amber-200' : 'text-[#94a3b8]'}>{row.label}</span>
-                      <Button size="sm" variant={row.active ? 'primary' : 'ghost'} onClick={() => setActiveMod(row.mod)}>
+                      <Button size="sm" variant={row.active ? 'primary' : 'ghost'} onClick={row.onOpen}>
                         Revisar
                       </Button>
                     </div>
@@ -662,7 +695,10 @@ export const AdminFinancePage: React.FC = () => {
         {/* MODULE 5: PAGOS Y CONCILIACIÓN */}
         {(activeMod === 'pagos' || activeMod === 'metodos_pago') && (
           <div className="animate-alba-tab">
-            <OwnerReconciliationModule initialSubTab={activeMod === 'metodos_pago' ? 'cuentas' : pagosInitialTab} />
+            <OwnerReconciliationModule
+              initialSubTab={activeMod === 'metodos_pago' ? 'cuentas' : pagosInitialTab}
+              initialReviewFilter={pagosReviewFilter}
+            />
           </div>
         )}
 
