@@ -201,6 +201,7 @@ export const albaCreditApi = {
     serviceName: string;
     amountUsdCents: number;
     paymentMethod: string;
+    idempotencyKey?: string;
   }) {
     return apiRequest<{
       receiptId: string;
@@ -212,5 +213,109 @@ export const albaCreditApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  createExpense(payload: {
+    amountUsdCents: number;
+    category: string;
+    method: string;
+    date: string;
+    description?: string;
+    receiptImageDataUrl?: string;
+    recurringMonthly?: boolean;
+    idempotencyKey?: string;
+  }) {
+    return apiRequest<{ id: string; amountUsdCents: number; status: string }>('/finance/expenses', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  reverseLedgerEntry(entryId: string, reason: string) {
+    return apiRequest<{ id: string; reversedEntryId: string; amountUsdCents: number }>(
+      `/finance/ledger/${encodeURIComponent(entryId)}/reverse`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      }
+    );
+  },
+
+  getFinanceSummary(from?: string, to?: string) {
+    const qs = new URLSearchParams();
+    if (from) qs.set('from', from);
+    if (to) qs.set('to', to);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{
+      date: string;
+      cashInBoxCents: number;
+      pendingConfirmCents: number;
+      periodIncomeCents: number;
+      periodExpenseCents: number;
+      periodReversalCents: number;
+      periodNetCents: number;
+      monthlyRecurringCents: number;
+      updatedAt: string;
+    }>(`/finance/summary${suffix}`);
+  },
+
+  previewBackfill() {
+    return apiRequest<{
+      dryRun: boolean;
+      missingCount: number;
+      totalMissingUsdCents: number;
+      items: Array<{
+        id: string;
+        origin: string;
+        category: string;
+        customerName: string;
+        amountUsdCents: number;
+        date: string;
+        description: string;
+      }>;
+    }>('/finance/backfill-preview', { method: 'POST' });
+  },
+
+  applyBackfill() {
+    return apiRequest<{ applied: boolean; writtenCount: number; skippedCount: number }>(
+      '/finance/backfill-apply',
+      { method: 'POST' }
+    );
+  },
+
+  checkReconcile() {
+    return apiRequest<{
+      checkedAt: string;
+      balanced: boolean;
+      differenceCount: number;
+      differences: Array<{
+        code: string;
+        severity: 'alta' | 'media';
+        title: string;
+        detail: string;
+        expectedCents?: number;
+        actualCents?: number;
+        targetId?: string;
+      }>;
+    }>('/finance/reconcile-check');
+  },
+
+  runDailyCron() {
+    return apiRequest<{
+      ok: boolean;
+      date: string;
+      markedOverdue: number;
+      recurringCreated: number;
+      bcvStatus: string;
+    }>('/finance/cron/daily', { method: 'POST' });
+  },
+
+  getCashierExpected(date?: string) {
+    const suffix = date ? `?date=${encodeURIComponent(date)}` : '';
+    return apiRequest<{
+      date: string;
+      totalExpectedCents: number;
+      byMethod: Record<string, number>;
+    }>(`/cashier/expected${suffix}`);
   },
 };

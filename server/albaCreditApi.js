@@ -1529,6 +1529,38 @@ export function createAlbaCreditRouter(options = {}) {
           });
         }
 
+        const catLabel =
+          serviceModality === 'mensualidad'
+            ? 'Mensualidades'
+            : serviceModality === 'semana'
+              ? 'Pagos semanales'
+              : 'Sesiones individuales';
+        tx.set(adminDb.collection('alba_finance_ledger').doc(`MOV_REP_${reportId}`), {
+          id: `MOV_REP_${reportId}`,
+          kind: 'ingreso',
+          origin: 'contado_app',
+          category: catLabel,
+          serviceModality,
+          customerId,
+          customerName: docData.customerName,
+          contractId: 'CONTADO',
+          paymentReportId: reportId,
+          method: resolvedOriginBank,
+          amount: Number((netPayableUsdCents / 100).toFixed(2)),
+          amountUsdCents: netPayableUsdCents,
+          amountVesCents: Number(reportedAmountVesCents),
+          bcvRate: latestBcv.rate,
+          capitalUsdCents: netPayableUsdCents,
+          surchargeUsdCents: 0,
+          lateFeeUsdCents: 0,
+          bonusDiscountUsdCents: bonusAppliedCents,
+          status: 'por_confirmar',
+          date: normalizedPaymentDate,
+          description: `Pago de contado ${serviceModality} (${periodKey}) · ${docData.customerName} · Ref. ${String(referenceNumber).trim()}`,
+          createdBy: req.albaAuth.uid,
+          createdAt: now,
+        });
+
         return docData;
       });
 
@@ -1728,13 +1760,28 @@ export function createAlbaCreditRouter(options = {}) {
               : report.serviceModality === 'semana'
                 ? 'Pagos semanales'
                 : 'Sesiones individuales';
-          tx.set(adminDb.collection('alba_finance_ledger').doc(`INC_CASH_${reportId}`), {
+          tx.set(adminDb.collection('alba_finance_ledger').doc(`MOV_REP_${reportId}`), {
+            id: `MOV_REP_${reportId}`,
             kind: 'ingreso',
+            origin: 'contado_app',
             category: catLabel,
+            serviceModality: report.serviceModality || null,
+            customerId: report.customerId,
+            customerName: report.customerName || 'Cliente',
+            contractId: 'CONTADO',
+            paymentReportId: reportId,
+            method: report.originBank || 'Banco',
             amount: Number((realPaidCents / 100).toFixed(2)),
+            amountUsdCents: realPaidCents,
+            amountVesCents: Number(report.reportedAmountVesCents || 0),
+            bcvRate: Number(report.appliedBcvRate || 0) || null,
+            capitalUsdCents: realPaidCents,
+            surchargeUsdCents: 0,
+            lateFeeUsdCents: 0,
+            bonusDiscountUsdCents: Number(report.bonusAppliedCents || 0),
             status: 'pagado',
-            description: `Pago de contado ${report.serviceModality} (${periodKey}) · ${report.customerName} · Ref. ${report.referenceNumber}`,
             date: report.paymentDate || caracasTodayIso(),
+            description: `Pago de contado ${report.serviceModality} (${periodKey}) · ${report.customerName} · Ref. ${report.referenceNumber}`,
             createdBy: req.albaAuth.uid,
             createdAt: now,
           });
@@ -2078,6 +2125,41 @@ export function createAlbaCreditRouter(options = {}) {
           createdAt: now,
         });
 
+        // 3) Unified financial ledger entry (atomic with payment confirmation; splits capital vs surcharge vs mora)
+        const primaryContract = contractMap.get(instList[0]?.contractId);
+        const contractTotal = Math.max(1, Number(primaryContract?.totalFinancedCents || realCashPaidCents || 1));
+        const contractFee = Math.max(0, Number(primaryContract?.financingFeeCents || 0));
+        const surchargePartCents =
+          contractFee > 0 ? Math.min(realCashPaidCents, Math.round((realCashPaidCents * contractFee) / contractTotal)) : 0;
+        const lateFeePartCents = 0;
+        const capitalPartCents = Math.max(0, realCashPaidCents - surchargePartCents - lateFeePartCents);
+
+        tx.set(adminDb.collection('alba_finance_ledger').doc(`MOV_REP_${reportId}`), {
+          id: `MOV_REP_${reportId}`,
+          kind: 'ingreso',
+          origin: 'cuota',
+          category: 'Cuota Alba Credit',
+          serviceModality: primaryContract?.serviceModality || null,
+          customerId: report.customerId,
+          customerName: report.customerName || 'Cliente',
+          contractId: report.contractId || instList[0]?.contractId || null,
+          paymentReportId: reportId,
+          method: report.originBank || 'Banco',
+          amount: Number((realCashPaidCents / 100).toFixed(2)),
+          amountUsdCents: realCashPaidCents,
+          amountVesCents: Number(report.reportedAmountVesCents || 0),
+          bcvRate: Number(report.appliedBcvRate || 0) || null,
+          capitalUsdCents: capitalPartCents,
+          surchargeUsdCents: surchargePartCents,
+          lateFeeUsdCents: lateFeePartCents,
+          bonusDiscountUsdCents: reportBonusUsed,
+          status: 'pagado',
+          date: report.paymentDate || caracasTodayIso(),
+          description: `Cuota Alba Credit (${instList.length} cuota/s) · ${report.customerName} · Ref. ${report.referenceNumber}`,
+          createdBy: req.albaAuth.uid,
+          createdAt: now,
+        });
+
         tx.set(adminDb.collection('audit_logs').doc(), {
           actorUid: req.albaAuth.uid,
           actorEmail: req.albaAuth.email,
@@ -2252,7 +2334,97 @@ export function createAlbaCreditRouter(options = {}) {
           throw new Error('Este pago ya fue reversado anteriormente.');
         }
 
-        const amountToReverse = Number(rep.confirmedUsdCents || rep.expectedAmountUsdCents);
+        const amountToReverse = Math.max(
+          0,
+          Number(rep.confirmedUsdCents ?? rep.expectedAmountUsdCents ?? 0) -
+            (rep.paymentKind === 'contado' ? 0 : Number(rep.bonusAppliedCents || 0))
+        );
+        const totalAppliedCents = Number(rep.confirmedUsdCents || rep.expectedAmountUsdCents || 0);
+        const isContado = rep.paymentKind === 'contado' || rep.contractId === 'CONTADO';
+
+        if (isContado) {
+          const periodKey = String(rep.servicePeriodKey || '').trim();
+          const periodLockRef =
+            rep.serviceModality && rep.serviceModality !== 'sesion' && periodKey
+              ? adminDb.collection('cash_period_locks').doc(`${rep.customerId}_${periodKey.replace(/[^A-Za-z0-9_-]/g, '_')}`)
+              : null;
+
+          tx.update(reportRef, {
+            status: 'REJECTED',
+            rejectionReason: `REVERSADO: ${String(reason).trim()}`,
+            reversedAt: now,
+            reversedBy: req.albaAuth.uid,
+          });
+          if (periodLockRef) {
+            tx.set(periodLockRef, {
+              customerId: rep.customerId,
+              serviceModality: rep.serviceModality,
+              servicePeriodKey: periodKey,
+              reportId,
+              status: 'REJECTED',
+              updatedAt: now,
+            });
+          }
+          tx.set(adminDb.collection('finance_double_ledger').doc(`LED_COMP_REV_${reportId}`), {
+            id: `LED_COMP_REV_${reportId}`,
+            eventId: `EVT_COMP_REV_${reportId}`,
+            eventType: 'AUTHORIZED_ADJUSTMENT',
+            customerId: rep.customerId,
+            contractId: 'CONTADO',
+            installmentId: 'CONTADO',
+            paymentReportId: reportId,
+            debitAccount: 'SERVICIO_VENDIDO_CONTADO',
+            creditAccount: 'EFECTIVO_RECIBIDO_CONFIRMADO',
+            amountUsdCents: amountToReverse,
+            amountVesCents: rep.reportedAmountVesCents,
+            bcvRateSnapshot: rep.appliedBcvRate,
+            description: `Reverso pago de contado ref. ${rep.referenceNumber}: ${String(reason).trim()}`,
+            actorUid: req.albaAuth.uid,
+            createdAt: now,
+          });
+          tx.set(adminDb.collection('alba_finance_ledger').doc(`MOV_REV_${reportId}`), {
+            id: `MOV_REV_${reportId}`,
+            kind: 'reverso',
+            origin: 'reverso',
+            category: 'Reverso contable',
+            serviceModality: rep.serviceModality || null,
+            customerId: rep.customerId,
+            customerName: rep.customerName || 'Cliente',
+            contractId: 'CONTADO',
+            paymentReportId: reportId,
+            method: rep.originBank || 'Banco',
+            amount: Number((amountToReverse / 100).toFixed(2)),
+            amountUsdCents: amountToReverse,
+            amountVesCents: Number(rep.reportedAmountVesCents || 0),
+            bcvRate: Number(rep.appliedBcvRate || 0) || null,
+            status: 'pagado',
+            date: caracasTodayIso(),
+            description: `Reverso pago de contado · ${rep.customerName} · Ref. ${rep.referenceNumber}: ${String(reason).trim()}`,
+            reversedEntryId: `MOV_REP_${reportId}`,
+            reversedKind: 'ingreso',
+            reversalReason: String(reason).trim(),
+            createdBy: req.albaAuth.uid,
+            createdAt: now,
+          });
+          tx.set(adminDb.collection('audit_logs').doc(), {
+            actorUid: req.albaAuth.uid,
+            actorEmail: req.albaAuth.email,
+            action: 'REVERSE_PAYMENT_REPORT',
+            targetId: reportId,
+            details: `Reverso contado $${(amountToReverse / 100).toFixed(2)} USD · Motivo: ${String(reason).trim()}`,
+            createdAt: now,
+          });
+          tx.set(adminDb.collection('notifications').doc(), {
+            recipientUid: rep.customerId,
+            title: 'Ajuste / Reverso en pago de contado',
+            body: `Tu pago de contado ref. ${rep.referenceNumber} fue reversado. Motivo: ${String(reason).trim()}`,
+            category: 'pago_reversado',
+            read: false,
+            createdAt: now,
+          });
+          return { reversed: true, reportId, paymentKind: 'contado', amountReversedUsdCents: amountToReverse };
+        }
+
         const instRef = adminDb.collection('credit_installments').doc(rep.installmentId);
         const contractRef = adminDb.collection('credit_contracts').doc(rep.contractId);
         const profileRef = adminDb.collection('credit_profiles').doc(rep.customerId);
@@ -2278,19 +2450,19 @@ export function createAlbaCreditRouter(options = {}) {
         });
 
         tx.update(instRef, {
-          paidUsdCents: Math.max(0, inst.paidUsdCents - amountToReverse),
-          remainingUsdCents: inst.remainingUsdCents + amountToReverse,
+          paidUsdCents: Math.max(0, inst.paidUsdCents - totalAppliedCents),
+          remainingUsdCents: inst.remainingUsdCents + totalAppliedCents,
           status: 'pendiente',
           paidAt: null,
         });
 
         tx.update(contractRef, {
-          paidUsdCents: Math.max(0, contract.paidUsdCents - amountToReverse),
-          remainingUsdCents: contract.remainingUsdCents + amountToReverse,
+          paidUsdCents: Math.max(0, contract.paidUsdCents - totalAppliedCents),
+          remainingUsdCents: contract.remainingUsdCents + totalAppliedCents,
           status: 'activo',
         });
 
-        const nextUsed = profile.usedCreditCents + amountToReverse;
+        const nextUsed = profile.usedCreditCents + totalAppliedCents;
         tx.update(profileRef, {
           usedCreditCents: nextUsed,
           availableCreditCents: Math.max(0, profile.creditLimitCents - nextUsed),
@@ -2298,7 +2470,7 @@ export function createAlbaCreditRouter(options = {}) {
         });
 
         tx.set(exposureRef, {
-          totalUsedCreditCents: curExposure + amountToReverse,
+          totalUsedCreditCents: curExposure + totalAppliedCents,
           updatedAt: now,
         });
 
@@ -2313,11 +2485,37 @@ export function createAlbaCreditRouter(options = {}) {
           paymentReportId: reportId,
           debitAccount: 'CUENTA_POR_COBRAR',
           creditAccount: 'EFECTIVO_RECIBIDO_CONFIRMADO',
-          amountUsdCents: amountToReverse,
+          amountUsdCents: totalAppliedCents,
           amountVesCents: rep.reportedAmountVesCents,
           bcvRateSnapshot: rep.appliedBcvRate,
           description: `Asiento compensatorio / Reverso ref. ${rep.referenceNumber}: ${String(reason).trim()}`,
           actorUid: req.albaAuth.uid,
+          createdAt: now,
+        });
+
+        // Immutable compensating reverso in alba_finance_ledger (never edits/deletes original)
+        tx.set(adminDb.collection('alba_finance_ledger').doc(`MOV_REV_${reportId}`), {
+          id: `MOV_REV_${reportId}`,
+          kind: 'reverso',
+          origin: 'reverso',
+          category: 'Reverso contable',
+          serviceModality: contract?.serviceModality || null,
+          customerId: rep.customerId,
+          customerName: rep.customerName || 'Cliente',
+          contractId: rep.contractId,
+          paymentReportId: reportId,
+          method: rep.originBank || 'Banco',
+          amount: Number((amountToReverse / 100).toFixed(2)),
+          amountUsdCents: amountToReverse,
+          amountVesCents: Number(rep.reportedAmountVesCents || 0),
+          bcvRate: Number(rep.appliedBcvRate || 0) || null,
+          status: 'pagado',
+          date: caracasTodayIso(),
+          description: `Reverso cuota · ${rep.customerName} · Ref. ${rep.referenceNumber}: ${String(reason).trim()}`,
+          reversedEntryId: `MOV_REP_${reportId}`,
+          reversedKind: 'ingreso',
+          reversalReason: String(reason).trim(),
+          createdBy: req.albaAuth.uid,
           createdAt: now,
         });
 
@@ -3058,8 +3256,42 @@ export function createAlbaCreditRouter(options = {}) {
             : []),
         ];
 
-        const receiptId = `POS-${Date.now().toString(36).toUpperCase()}`;
-        tx.set(adminDb.collection('fiado_payments').doc(), {
+        const rawIdem = req.body?.idempotencyKey ? String(req.body.idempotencyKey).trim() : '';
+        const saleId = rawIdem
+          ? `POS_${crypto.createHash('sha256').update(`${customerId}:${rawIdem}`).digest('hex').slice(0, 12).toUpperCase()}`
+          : `POS-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+        const receiptId = saleId;
+        const ledgerRef = adminDb.collection('alba_finance_ledger').doc(`MOV_CAJA_${saleId}`);
+        const existingLedger = rawIdem ? await tx.get(ledgerRef) : null;
+        if (existingLedger?.exists) {
+          return {
+            receiptId,
+            pointsEarned: ptsEarned,
+            tierId: nextTier,
+            upgraded: false,
+            bonusBalanceCents: curBonus,
+            idempotent: true,
+          };
+        }
+
+        const svcLower = String(serviceName || '').toLowerCase();
+        const inferredModality = svcLower.includes('mensual')
+          ? 'mensualidad'
+          : svcLower.includes('seman')
+            ? 'semana'
+            : svcLower.includes('sesi')
+              ? 'sesion'
+              : null;
+        const catLabel =
+          inferredModality === 'mensualidad'
+            ? 'Mensualidades'
+            : inferredModality === 'semana'
+              ? 'Pagos semanales'
+              : inferredModality === 'sesion'
+                ? 'Sesiones individuales'
+                : 'Venta de contado';
+
+        tx.set(adminDb.collection('fiado_payments').doc(saleId), {
           customerId,
           customerName: user.fullName || '',
           amount: Number((cents / 100).toFixed(2)),
@@ -3068,6 +3300,32 @@ export function createAlbaCreditRouter(options = {}) {
           receivedByEmail: req.albaAuth.email,
           receiptId,
           notes: `Venta de contado: ${serviceName || 'Servicio'}`,
+          createdAt: now,
+        });
+
+        tx.set(ledgerRef, {
+          id: `MOV_CAJA_${saleId}`,
+          kind: 'ingreso',
+          origin: 'contado_caja',
+          category: catLabel,
+          serviceModality: inferredModality,
+          customerId,
+          customerName: user.fullName || 'Cliente',
+          contractId: 'CONTADO',
+          paymentReportId: null,
+          method: String(paymentMethod || 'efectivo'),
+          amount: Number((cents / 100).toFixed(2)),
+          amountUsdCents: cents,
+          amountVesCents: null,
+          bcvRate: null,
+          capitalUsdCents: cents,
+          surchargeUsdCents: 0,
+          lateFeeUsdCents: 0,
+          bonusDiscountUsdCents: 0,
+          status: 'pagado',
+          date: caracasTodayIso(),
+          description: `Venta contado caja · ${serviceName || 'Servicio'} · ${user.fullName || ''} (${receiptId})`,
+          createdBy: req.albaAuth.uid,
           createdAt: now,
         });
 
@@ -3100,6 +3358,681 @@ export function createAlbaCreditRouter(options = {}) {
       res.status(201).json(out);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Error registrando venta de contado.' });
+    }
+  });
+
+  // 15. Motor Financiero: Immutable expense registration (+ optional monthly recurring template)
+  router.post('/finance/expenses', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede registrar gastos.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const {
+        amountUsdCents,
+        category,
+        method = 'Efectivo USD',
+        date,
+        description = '',
+        receiptImageDataUrl = '',
+        recurringMonthly = false,
+        idempotencyKey = '',
+      } = req.body || {};
+      const cents = Math.round(Number(amountUsdCents || 0));
+      if (!Number.isFinite(cents) || cents <= 0) {
+        res.status(400).json({ error: 'El monto del gasto debe ser mayor a $0.' });
+        return;
+      }
+      if (!category || String(category).trim().length < 2) {
+        res.status(400).json({ error: 'Selecciona o escribe una categoría de gasto.' });
+        return;
+      }
+      const expDate = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ? String(date) : caracasTodayIso();
+      const now = new Date().toISOString();
+      const expId = idempotencyKey
+        ? `MOV_GASTO_${crypto.createHash('sha256').update(String(idempotencyKey)).digest('hex').slice(0, 14)}`
+        : `MOV_GASTO_${Date.now().toString(36).toUpperCase()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+
+      const docData = await adminDb.runTransaction(async (tx) => {
+        const ref = adminDb.collection('alba_finance_ledger').doc(expId);
+        const existing = await tx.get(ref);
+        if (existing.exists) return existing.data();
+
+        const entry = {
+          id: expId,
+          kind: 'gasto',
+          origin: 'gasto',
+          category: String(category).trim(),
+          serviceModality: null,
+          customerId: null,
+          customerName: null,
+          contractId: null,
+          paymentReportId: null,
+          method: String(method || 'Efectivo USD').trim(),
+          amount: Number((cents / 100).toFixed(2)),
+          amountUsdCents: cents,
+          amountVesCents: null,
+          bcvRate: null,
+          capitalUsdCents: 0,
+          surchargeUsdCents: 0,
+          lateFeeUsdCents: 0,
+          bonusDiscountUsdCents: 0,
+          status: 'pagado',
+          date: expDate,
+          description: String(description || category).trim(),
+          receiptImageDataUrl: String(receiptImageDataUrl || '').slice(0, 350000) || null,
+          recurringMonthly: Boolean(recurringMonthly),
+          createdBy: req.albaAuth.uid,
+          createdAt: now,
+        };
+        tx.set(ref, entry);
+
+        if (recurringMonthly) {
+          const dayOfMonth = Math.min(28, Math.max(1, Number(expDate.slice(8, 10)) || 1));
+          const recId = `REC_${crypto.createHash('sha256').update(`${category}:${cents}:${dayOfMonth}`).digest('hex').slice(0, 12)}`;
+          tx.set(adminDb.collection('recurring_expenses').doc(recId), {
+            id: recId,
+            category: entry.category,
+            method: entry.method,
+            amountUsdCents: cents,
+            description: entry.description,
+            dayOfMonth,
+            lastGeneratedMonth: expDate.slice(0, 7),
+            active: true,
+            createdBy: req.albaAuth.uid,
+            createdAt: now,
+          });
+        }
+
+        tx.set(adminDb.collection('audit_logs').doc(), {
+          actorUid: req.albaAuth.uid,
+          actorEmail: req.albaAuth.email,
+          action: 'CREATE_EXPENSE',
+          targetId: expId,
+          details: `Gasto $${(cents / 100).toFixed(2)} USD (${entry.category} · ${entry.method})`,
+          createdAt: now,
+        });
+        return entry;
+      });
+
+      res.status(201).json(docData);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error registrando gasto.' });
+    }
+  });
+
+  // 16. Motor Financiero: Reverse any paid ledger entry (never edits or deletes original)
+  router.post('/finance/ledger/:entryId/reverse', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede reversar movimientos.' });
+      return;
+    }
+    const { reason } = req.body || {};
+    if (!reason || String(reason).trim().length < 6) {
+      res.status(400).json({ error: 'El reverso exige un motivo claro (mínimo 6 caracteres).' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { entryId } = req.params;
+      const now = new Date().toISOString();
+
+      const revEntry = await adminDb.runTransaction(async (tx) => {
+        const origRef = adminDb.collection('alba_finance_ledger').doc(entryId);
+        const revId = `MOV_REV_LED_${entryId}`;
+        const revRef = adminDb.collection('alba_finance_ledger').doc(revId);
+        const [origSnap, revSnap] = await Promise.all([tx.get(origRef), tx.get(revRef)]);
+        if (!origSnap.exists) throw new Error('Movimiento no encontrado.');
+        if (revSnap.exists) throw new Error('Este movimiento ya fue reversado anteriormente.');
+        const orig = origSnap.data();
+        if (orig.status !== 'pagado') throw new Error('Solo se pueden reversar movimientos confirmados.');
+        if (orig.kind === 'reverso') throw new Error('No se puede reversar un reverso.');
+
+        const cents =
+          typeof orig.amountUsdCents === 'number'
+            ? Math.round(orig.amountUsdCents)
+            : Math.round(Number(orig.amount || 0) * 100);
+        const entry = {
+          id: revId,
+          kind: 'reverso',
+          origin: 'reverso',
+          category: 'Reverso contable',
+          serviceModality: orig.serviceModality || null,
+          customerId: orig.customerId || null,
+          customerName: orig.customerName || null,
+          contractId: orig.contractId || null,
+          paymentReportId: orig.paymentReportId || null,
+          method: orig.method || 'Ajuste',
+          amount: Number((cents / 100).toFixed(2)),
+          amountUsdCents: cents,
+          amountVesCents: orig.amountVesCents || null,
+          bcvRate: orig.bcvRate || null,
+          status: 'pagado',
+          date: caracasTodayIso(),
+          description: `Reverso (${orig.category}): ${String(reason).trim()}`,
+          reversedEntryId: entryId,
+          reversedKind: orig.kind === 'gasto' ? 'gasto' : 'ingreso',
+          reversalReason: String(reason).trim(),
+          createdBy: req.albaAuth.uid,
+          createdAt: now,
+        };
+        tx.set(revRef, entry);
+        tx.set(adminDb.collection('audit_logs').doc(), {
+          actorUid: req.albaAuth.uid,
+          actorEmail: req.albaAuth.email,
+          action: 'REVERSE_LEDGER_ENTRY',
+          targetId: entryId,
+          details: `Reverso $${(cents / 100).toFixed(2)} USD · Motivo: ${String(reason).trim()}`,
+          createdAt: now,
+        });
+        return entry;
+      });
+
+      res.status(201).json(revEntry);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error reversando movimiento.' });
+    }
+  });
+
+  // 17. Motor Financiero: Server-computed summary + daily/monthly auto-snapshots
+  router.get('/finance/summary', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede consultar el resumen financiero.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const todayIso = caracasTodayIso();
+      const fromIso = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from || ''))
+        ? String(req.query.from)
+        : `${todayIso.slice(0, 7)}-01`;
+      const toIso = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to || ''))
+        ? String(req.query.to)
+        : todayIso;
+
+      const [ledgerSnap, contractsSnap, instSnap, legacySnap, distSnap, recSnap] = await Promise.all([
+        adminDb.collection('alba_finance_ledger').get(),
+        adminDb.collection('credit_contracts').get(),
+        adminDb.collection('credit_installments').get(),
+        adminDb.collection('fiado_accounts').get(),
+        adminDb.collection('alba_finance_settings').doc('distribution').get(),
+        adminDb.collection('recurring_expenses').get(),
+      ]);
+
+      const ledger = ledgerSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const dist = distSnap.exists
+        ? distSnap.data()
+        : { personalPercent: 50, gymPercent: 30, reservePercent: 20 };
+
+      let cashInBoxCents = 0;
+      let pendingConfirmCents = 0;
+      let periodIncomeCents = 0;
+      let periodExpenseCents = 0;
+      let periodReversalCents = 0;
+
+      for (const e of ledger) {
+        const cents = typeof e.amountUsdCents === 'number' ? Math.round(e.amountUsdCents) : Math.round(Number(e.amount || 0) * 100);
+        if (e.status === 'por_confirmar') {
+          pendingConfirmCents += cents;
+          continue;
+        }
+        if (e.status !== 'pagado') continue;
+        const d = String(e.date || e.createdAt || '').slice(0, 10);
+        const inRange = d >= fromIso && d <= toIso;
+        if (e.kind === 'ingreso') {
+          cashInBoxCents += cents;
+          if (inRange) periodIncomeCents += cents;
+        } else if (e.kind === 'gasto') {
+          cashInBoxCents -= cents;
+          if (inRange) periodExpenseCents += cents;
+        } else if (e.kind === 'reverso') {
+          if (e.reversedKind === 'gasto') {
+            cashInBoxCents += cents;
+            if (inRange) periodExpenseCents = Math.max(0, periodExpenseCents - cents);
+          } else {
+            cashInBoxCents -= cents;
+            if (inRange) periodReversalCents += cents;
+          }
+        }
+      }
+
+      const periodNetCents = periodIncomeCents - periodExpenseCents - periodReversalCents;
+      const now = new Date().toISOString();
+      const monthlyRecurringCents = recSnap.docs
+        .map((d) => d.data())
+        .filter((r) => r.active !== false)
+        .reduce((s, r) => s + Math.round(Number(r.amountUsdCents || 0)), 0);
+
+      // Auto-persist daily & monthly summary snapshots
+      await Promise.all([
+        adminDb.collection('finance_summaries').doc(`daily_${todayIso}`).set({
+          type: 'daily',
+          date: todayIso,
+          cashInBoxCents,
+          pendingConfirmCents,
+          periodIncomeCents: Math.max(0, periodIncomeCents - periodReversalCents),
+          periodExpenseCents,
+          periodNetCents,
+          updatedAt: now,
+        }),
+        adminDb.collection('finance_summaries').doc(`monthly_${todayIso.slice(0, 7)}`).set({
+          type: 'monthly',
+          month: todayIso.slice(0, 7),
+          cashInBoxCents,
+          pendingConfirmCents,
+          periodIncomeCents: Math.max(0, periodIncomeCents - periodReversalCents),
+          periodExpenseCents,
+          periodNetCents,
+          updatedAt: now,
+        }),
+      ]);
+
+      res.json({
+        date: todayIso,
+        from: fromIso,
+        to: toIso,
+        cashInBoxCents,
+        pendingConfirmCents,
+        periodIncomeCents: Math.max(0, periodIncomeCents - periodReversalCents),
+        periodExpenseCents,
+        periodReversalCents,
+        periodNetCents,
+        distribution: dist,
+        monthlyRecurringCents,
+        counts: {
+          ledger: ledger.length,
+          contracts: contractsSnap.size,
+          installments: instSnap.size,
+          legacyAccounts: legacySnap.size,
+        },
+        updatedAt: now,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error calculando resumen financiero.' });
+    }
+  });
+
+  // 18. Motor Financiero: Historical Backfill (Preview BEFORE writing, then idempotent Apply)
+  async function computeMissingBackfillEntries(adminDb) {
+    const [ledgerSnap, reportsSnap, fiadoPaySnap] = await Promise.all([
+      adminDb.collection('alba_finance_ledger').get(),
+      adminDb.collection('payment_reports').get(),
+      adminDb.collection('fiado_payments').get(),
+    ]);
+    const existingIds = new Set(ledgerSnap.docs.map((d) => d.id));
+    const existingByReportId = new Set(
+      ledgerSnap.docs.map((d) => d.data()?.paymentReportId).filter(Boolean)
+    );
+    const missing = [];
+
+    for (const d of reportsSnap.docs) {
+      const r = { id: d.id, ...d.data() };
+      if (r.status !== 'CONFIRMED' && r.status !== 'PARTIAL') continue;
+      const targetId = `MOV_REP_${r.id}`;
+      if (existingIds.has(targetId) || existingIds.has(`INC_CASH_${r.id}`) || existingByReportId.has(r.id)) continue;
+      const realCents = Math.max(
+        0,
+        Math.round(Number(r.confirmedUsdCents ?? r.expectedAmountUsdCents ?? 0)) -
+          Math.round(Number(r.bonusAppliedCents || 0))
+      );
+      if (realCents <= 0) continue;
+      const isContado = r.paymentKind === 'contado' || r.contractId === 'CONTADO';
+      missing.push({
+        id: targetId,
+        kind: 'ingreso',
+        origin: isContado ? 'contado_app' : 'cuota',
+        category: isContado ? 'Pago de contado' : 'Cuota Alba Credit',
+        serviceModality: r.serviceModality || null,
+        customerId: r.customerId || null,
+        customerName: r.customerName || 'Cliente',
+        contractId: r.contractId || null,
+        paymentReportId: r.id,
+        method: r.originBank || 'Banco',
+        amount: Number((realCents / 100).toFixed(2)),
+        amountUsdCents: realCents,
+        amountVesCents: Number(r.reportedAmountVesCents || 0) || null,
+        bcvRate: Number(r.appliedBcvRate || 0) || null,
+        capitalUsdCents: realCents,
+        surchargeUsdCents: 0,
+        lateFeeUsdCents: 0,
+        bonusDiscountUsdCents: Math.round(Number(r.bonusAppliedCents || 0)),
+        status: 'pagado',
+        date: String(r.paymentDate || r.createdAt || caracasTodayIso()).slice(0, 10),
+        description: `Carga histórica (${isContado ? 'Contado' : 'Cuota'}) · ${r.customerName || 'Cliente'} · Ref. ${r.referenceNumber}`,
+        createdBy: 'backfill',
+        createdAt: r.reviewedAt || r.createdAt || new Date().toISOString(),
+      });
+    }
+
+    for (const d of fiadoPaySnap.docs) {
+      const p = { id: d.id, ...d.data() };
+      const isCashSale = String(p.notes || '').toLowerCase().includes('venta de contado');
+      const targetId = isCashSale ? `MOV_CAJA_${p.receiptId || p.id}` : `MOV_FIADO_${p.id}`;
+      if (existingIds.has(targetId)) continue;
+      const cents = Math.round(Number(p.amount || 0) * 100);
+      if (cents <= 0) continue;
+      missing.push({
+        id: targetId,
+        kind: 'ingreso',
+        origin: isCashSale ? 'contado_caja' : 'fiado_anterior',
+        category: isCashSale ? 'Venta de contado' : 'Abono fiado anterior',
+        serviceModality: null,
+        customerId: p.customerId || null,
+        customerName: p.customerName || 'Cliente',
+        contractId: isCashSale ? 'CONTADO' : 'FIADO_ANTERIOR',
+        paymentReportId: null,
+        method: String(p.paymentMethod || 'efectivo'),
+        amount: Number((cents / 100).toFixed(2)),
+        amountUsdCents: cents,
+        amountVesCents: null,
+        bcvRate: null,
+        capitalUsdCents: cents,
+        surchargeUsdCents: 0,
+        lateFeeUsdCents: 0,
+        bonusDiscountUsdCents: 0,
+        status: 'pagado',
+        date: String(p.createdAt || caracasTodayIso()).slice(0, 10),
+        description: `Carga histórica · ${p.notes || 'Pago recibido'} · ${p.customerName || ''}`,
+        createdBy: 'backfill',
+        createdAt: p.createdAt || new Date().toISOString(),
+      });
+    }
+
+    return missing;
+  }
+
+  router.post('/finance/backfill-preview', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede previsualizar la carga histórica.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const missing = await computeMissingBackfillEntries(adminDb);
+      const totalMissingUsdCents = missing.reduce((s, m) => s + m.amountUsdCents, 0);
+      res.json({
+        dryRun: true,
+        missingCount: missing.length,
+        totalMissingUsdCents,
+        items: missing,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error en vista previa de carga histórica.' });
+    }
+  });
+
+  router.post('/finance/backfill-apply', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede aplicar la carga histórica.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const missing = await computeMissingBackfillEntries(adminDb);
+      let written = 0;
+      for (const item of missing) {
+        await adminDb.runTransaction(async (tx) => {
+          const ref = adminDb.collection('alba_finance_ledger').doc(item.id);
+          const snap = await tx.get(ref);
+          if (!snap.exists) {
+            tx.set(ref, { ...item, createdBy: req.albaAuth.uid });
+            written += 1;
+          }
+        });
+      }
+      res.json({
+        applied: true,
+        writtenCount: written,
+        skippedCount: missing.length - written,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error aplicando carga histórica.' });
+    }
+  });
+
+  // 19. Motor Financiero: "Verificar cuadre" (read-only audit, NEVER modifies without permission)
+  router.get('/finance/reconcile-check', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede ejecutar la verificación de cuadre.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const [ledgerSnap, reportsSnap, contractsSnap, instSnap] = await Promise.all([
+        adminDb.collection('alba_finance_ledger').get(),
+        adminDb.collection('payment_reports').get(),
+        adminDb.collection('credit_contracts').get(),
+        adminDb.collection('credit_installments').get(),
+      ]);
+
+      const ledger = ledgerSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const reports = reportsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const contracts = contractsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const installments = instSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+
+      const differences = [];
+      const ledgerByReport = new Map();
+      for (const e of ledger) {
+        if (e.paymentReportId) {
+          const arr = ledgerByReport.get(e.paymentReportId) || [];
+          arr.push(e);
+          ledgerByReport.set(e.paymentReportId, arr);
+        }
+      }
+
+      for (const r of reports) {
+        if (r.status === 'CONFIRMED' || r.status === 'PARTIAL') {
+          const matched = (ledgerByReport.get(r.id) || []).filter(
+            (e) => e.kind === 'ingreso' && e.status === 'pagado'
+          );
+          const expectedCents = Math.max(
+            0,
+            Math.round(Number(r.confirmedUsdCents ?? r.expectedAmountUsdCents ?? 0)) -
+              Math.round(Number(r.bonusAppliedCents || 0))
+          );
+          if (matched.length === 0 && expectedCents > 0) {
+            differences.push({
+              code: 'MISSING_LEDGER_ENTRY',
+              severity: 'alta',
+              title: `Pago aprobado sin asiento en libro (Ref. ${r.referenceNumber})`,
+              detail: `${r.customerName} · $${(expectedCents / 100).toFixed(2)} USD confirmado pero ausente en alba_finance_ledger.`,
+              expectedCents,
+              actualCents: 0,
+              targetId: r.id,
+            });
+          } else if (matched.length > 1) {
+            differences.push({
+              code: 'DUPLICATE_LEDGER_ENTRY',
+              severity: 'alta',
+              title: `Asiento duplicado en libro (Ref. ${r.referenceNumber})`,
+              detail: `El pago ${r.id} tiene ${matched.length} ingresos en el libro.`,
+              targetId: r.id,
+            });
+          }
+        }
+        if (r.reversedAt) {
+          const entries = ledgerByReport.get(r.id) || [];
+          const hasIng = entries.some((e) => e.kind === 'ingreso' && e.status === 'pagado');
+          const hasRev = entries.some((e) => e.kind === 'reverso' && e.status === 'pagado');
+          if (hasIng && !hasRev) {
+            differences.push({
+              code: 'MISSING_REVERSAL_ENTRY',
+              severity: 'alta',
+              title: `Pago reversado sin asiento compensatorio (Ref. ${r.referenceNumber})`,
+              detail: `El pago ${r.id} fue reversado pero el ingreso original sigue sumando en caja.`,
+              targetId: r.id,
+            });
+          }
+        }
+      }
+
+      const instByContract = new Map();
+      for (const i of installments) {
+        const arr = instByContract.get(i.contractId) || [];
+        arr.push(i);
+        instByContract.set(i.contractId, arr);
+      }
+      for (const c of contracts) {
+        if (c.status === 'cancelado') continue;
+        const sumRem = (instByContract.get(c.id) || []).reduce(
+          (s, i) => s + Math.round(Number(i.remainingUsdCents || 0)),
+          0
+        );
+        const cRem = Math.round(Number(c.remainingUsdCents || 0));
+        if (Math.abs(sumRem - cRem) > 1) {
+          differences.push({
+            code: 'CONTRACT_DEBT_MISMATCH',
+            severity: 'media',
+            title: `Descuadre entre contrato ${c.id} y sus cuotas`,
+            detail: `Contrato pendiente $${(cRem / 100).toFixed(2)} vs suma de cuotas $${(sumRem / 100).toFixed(2)}.`,
+            expectedCents: sumRem,
+            actualCents: cRem,
+            targetId: c.id,
+          });
+        }
+      }
+
+      res.json({
+        checkedAt: new Date().toISOString(),
+        balanced: differences.length === 0,
+        differenceCount: differences.length,
+        differences,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error verificando cuadre.' });
+    }
+  });
+
+  // 20. Cloud Scheduler daily maintenance task (vencimientos, mora, recordatorios, gastos recurrentes, BCV)
+  router.post('/finance/cron/daily', async (req, res) => {
+    const cronSecret = process.env.ALBA_CRON_SECRET || '';
+    const hasSecret = Boolean(cronSecret && req.headers['x-cron-secret'] === cronSecret);
+    if (!hasSecret && req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Permiso denegado para tarea programada.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const todayIso = caracasTodayIso();
+      const curYm = todayIso.slice(0, 7);
+      const todayDay = Number(todayIso.slice(8, 10)) || 1;
+      const now = new Date().toISOString();
+
+      // 1. Mark overdue installments
+      const instSnap = await adminDb.collection('credit_installments').get();
+      let markedOverdue = 0;
+      for (const d of instSnap.docs) {
+        const inst = d.data();
+        if (inst.status === 'pendiente' && Number(inst.remainingUsdCents || 0) > 0 && String(inst.dueDate || '') < todayIso) {
+          await d.ref.update({ status: 'vencida', updatedAt: now });
+          markedOverdue += 1;
+        }
+      }
+
+      // 2. Generate recurring monthly expenses due today (idempotent by month)
+      const recSnap = await adminDb.collection('recurring_expenses').get();
+      let recurringCreated = 0;
+      for (const d of recSnap.docs) {
+        const rec = d.data();
+        if (rec.active === false) continue;
+        if (rec.lastGeneratedMonth === curYm) continue;
+        if (todayDay < Number(rec.dayOfMonth || 1)) continue;
+        const movId = `MOV_REC_${d.id}_${curYm}`;
+        await adminDb.runTransaction(async (tx) => {
+          const movRef = adminDb.collection('alba_finance_ledger').doc(movId);
+          const snap = await tx.get(movRef);
+          if (snap.exists) return;
+          const cents = Math.round(Number(rec.amountUsdCents || 0));
+          tx.set(movRef, {
+            id: movId,
+            kind: 'gasto',
+            origin: 'gasto',
+            category: rec.category || 'Gasto recurrente',
+            serviceModality: null,
+            customerId: null,
+            customerName: null,
+            contractId: null,
+            paymentReportId: null,
+            method: rec.method || 'Efectivo USD',
+            amount: Number((cents / 100).toFixed(2)),
+            amountUsdCents: cents,
+            amountVesCents: null,
+            bcvRate: null,
+            status: 'pagado',
+            date: todayIso,
+            description: `Gasto recurrente (${curYm}): ${rec.description || rec.category}`,
+            recurringMonthly: true,
+            createdBy: 'cron_daily',
+            createdAt: now,
+          });
+          tx.update(d.ref, { lastGeneratedMonth: curYm, updatedAt: now });
+          recurringCreated += 1;
+        });
+      }
+
+      // 3. Attempt BCV sync safely (never fails the cron)
+      let bcvStatus = 'skipped';
+      try {
+        const bcvRes = await fetchLatestBcvOfficialRate();
+        if (bcvRes?.ok && bcvRes.rate) {
+          bcvStatus = bcvRes.verificationStatus || 'VERIFICADO';
+        }
+      } catch {
+        bcvStatus = 'unreachable';
+      }
+
+      res.json({
+        ok: true,
+        date: todayIso,
+        markedOverdue,
+        recurringCreated,
+        bcvStatus,
+        ranAt: now,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error ejecutando tarea diaria.' });
+    }
+  });
+
+  // 21. Staff Cashier: Expected cash/digital totals by payment method for today's shift closing
+  router.get('/cashier/expected', async (req, res) => {
+    if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
+      res.status(403).json({ error: 'Solo personal autorizado puede consultar el esperado de caja.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
+        ? String(req.query.date)
+        : caracasTodayIso();
+      const ledgerSnap = await adminDb.collection('alba_finance_ledger').get();
+      const byMethod = {};
+      let totalExpectedCents = 0;
+
+      for (const d of ledgerSnap.docs) {
+        const e = d.data();
+        if (e.status !== 'pagado') continue;
+        const day = String(e.date || e.createdAt || '').slice(0, 10);
+        if (day !== targetDate) continue;
+        const cents = typeof e.amountUsdCents === 'number' ? Math.round(e.amountUsdCents) : Math.round(Number(e.amount || 0) * 100);
+        const m = String(e.method || 'Efectivo USD');
+        if (e.kind === 'ingreso') {
+          byMethod[m] = (byMethod[m] || 0) + cents;
+          totalExpectedCents += cents;
+        } else if (e.kind === 'reverso' && e.reversedKind !== 'gasto') {
+          byMethod[m] = (byMethod[m] || 0) - cents;
+          totalExpectedCents -= cents;
+        }
+      }
+
+      res.json({
+        date: targetDate,
+        totalExpectedCents: Math.max(0, totalExpectedCents),
+        byMethod,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error calculando esperado de caja.' });
     }
   });
 

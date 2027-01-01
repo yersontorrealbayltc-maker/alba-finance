@@ -1025,4 +1025,189 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     expect(afterBody.available).toBe(true);
     expect(afterBody.rate).toBe(55.25);
   });
+
+  it('Motor Financiero E2E: contado $18 + cuota $7.08 - gasto $5 = +$20.08 en caja, reverso cuota -$7.08, reverso contado -$18, cuadre y backfill', async () => {
+    // Clean ledger & seed fresh state for deterministic cash delta & reconciliation check
+    adminDb._store.set('alba_finance_ledger', new Map());
+    adminDb._store.set('payment_reports', new Map());
+    adminDb._store.set('payment_reference_locks', new Map());
+    adminDb._store.set('cash_period_locks', new Map());
+    adminDb._store.set('credit_contracts', new Map());
+    adminDb._store.set('credit_installments', new Map());
+
+    const bcvMap = new Map<string, Record<string, unknown>>();
+    bcvMap.set('bcv-e2e', {
+      rate: 50.0,
+      effectiveDate: '2027-01-01',
+      fetchedAt: '2027-01-01T14:00:00.000Z',
+      verificationStatus: 'VERIFICADO',
+      source: 'bcv_oficial',
+    });
+    adminDb._store.set('bcv_rates', bcvMap);
+
+    // Seed a contract & installment of exact $7.08 (708 cents)
+    const contracts = adminDb._store.get('credit_contracts') || new Map();
+    contracts.set('CTR-E2E-708', {
+      id: 'CTR-E2E-708',
+      customerId: 'client-1',
+      serviceModality: 'mensualidad',
+      servicePeriodKey: '2027-06',
+      cashPriceCents: 600,
+      financingFeeCents: 108,
+      totalFinancedCents: 708,
+      paidUsdCents: 0,
+      remainingUsdCents: 708,
+      installmentCount: 1,
+      status: 'activo',
+      createdAt: '2027-01-01T08:00:00.000Z',
+    });
+    adminDb._store.set('credit_contracts', contracts);
+
+    const installments = adminDb._store.get('credit_installments') || new Map();
+    installments.set('INST-E2E-708', {
+      id: 'INST-E2E-708',
+      contractId: 'CTR-E2E-708',
+      customerId: 'client-1',
+      installmentNumber: 1,
+      totalInstallments: 1,
+      dueDate: '2027-01-15',
+      amountUsdCents: 708,
+      paidUsdCents: 0,
+      remainingUsdCents: 708,
+      status: 'pendiente',
+    });
+    adminDb._store.set('credit_installments', installments);
+
+    // 1. Client reports Contado $18.00 (Mensualidad) -> por_confirmar (Caja still $0)
+    const cashRepRes = await fetch(`${baseUrl}/payments/report-cash`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceModality: 'mensualidad',
+        servicePeriodKey: '2027-08',
+        bankAccountId: 'bank-bs',
+        originBank: 'Banco de Venezuela',
+        referenceNumber: '90011800',
+        reportedAmountVesCents: 90000, // $18 * 50
+        bonusAppliedCents: 0,
+        paymentDate: '2027-01-01',
+        idempotencyKey: 'e2e-contado-18',
+      }),
+    });
+    expect(cashRepRes.status).toBe(201);
+    const cashRep = await cashRepRes.json();
+
+    // Verify it appears immediately as por_confirmar in summary (cashInBoxCents still 0)
+    const sumPendingRes = await fetch(`${baseUrl}/finance/summary`, {
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    const sumPending = await sumPendingRes.json();
+    expect(sumPending.cashInBoxCents).toBe(0);
+    expect(sumPending.pendingConfirmCents).toBe(1800);
+
+    // 2. Owner approves Contado $18.00 -> Caja = $18.00
+    const confCashRes = await fetch(`${baseUrl}/payments/${cashRep.id}/confirm`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(confCashRes.status).toBe(200);
+
+    // 3. Client reports Cuota $7.08 & Owner approves -> Caja = $25.08
+    const cuotaRepRes = await fetch(`${baseUrl}/payments/report`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        installmentId: 'INST-E2E-708',
+        bankAccountId: 'bank-bs',
+        originBank: 'Banesco',
+        referenceNumber: '90010708',
+        reportedAmountVesCents: 35400, // $7.08 * 50
+        bonusAppliedCents: 0,
+        paymentDate: '2027-01-01',
+        idempotencyKey: 'e2e-cuota-708',
+      }),
+    });
+    expect(cuotaRepRes.status).toBe(201);
+    const cuotaRep = await cuotaRepRes.json();
+
+    const confCuotaRes = await fetch(`${baseUrl}/payments/${cuotaRep.id}/confirm`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(confCuotaRes.status).toBe(200);
+
+    // 4. Owner records Expense $5.00 -> Caja = $20.08 (2008 cents)!
+    const expRes = await fetch(`${baseUrl}/finance/expenses`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        amountUsdCents: 500,
+        category: 'Limpieza',
+        method: 'Efectivo USD',
+        date: '2027-01-01',
+        description: 'Insumos de limpieza',
+        recurringMonthly: true,
+        idempotencyKey: 'e2e-exp-500',
+      }),
+    });
+    expect(expRes.status).toBe(201);
+
+    const sumRes = await fetch(`${baseUrl}/finance/summary?from=2027-01-01&to=2027-01-31`, {
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    expect(sumRes.status).toBe(200);
+    const sumBody = await sumRes.json();
+    expect(sumBody.cashInBoxCents).toBe(2008);
+    expect(sumBody.periodIncomeCents).toBe(2508);
+    expect(sumBody.periodExpenseCents).toBe(500);
+    expect(sumBody.periodNetCents).toBe(2008);
+
+    // 5. Verificar cuadre -> balanced: true
+    const recRes = await fetch(`${baseUrl}/finance/reconcile-check`, {
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    const recBody = await recRes.json();
+    expect(recBody.differences).toEqual([]);
+    expect(recBody.balanced).toBe(true);
+
+    // 6. Reverse Cuota $7.08 -> Caja drops by $7.08 to $13.00 (1300 cents)
+    const revCuotaRes = await fetch(`${baseUrl}/payments/${cuotaRep.id}/reverse`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Prueba de reverso de cuota' }),
+    });
+    expect(revCuotaRes.status).toBe(200);
+
+    const sumAfterRevCuota = await (
+      await fetch(`${baseUrl}/finance/summary?from=2027-01-01&to=2027-01-31`, {
+        headers: { Authorization: 'Bearer owner-token' },
+      })
+    ).json();
+    expect(sumAfterRevCuota.cashInBoxCents).toBe(1300);
+
+    // 7. Reverse Contado $18.00 -> Caja drops by $18.00 to -$5.00 (-500 cents, only the $5 expense remains)
+    const revCashRes = await fetch(`${baseUrl}/payments/${cashRep.id}/reverse`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Prueba de reverso de contado' }),
+    });
+    expect(revCashRes.status).toBe(200);
+
+    const sumAfterRevCash = await (
+      await fetch(`${baseUrl}/finance/summary?from=2027-01-01&to=2027-01-31`, {
+        headers: { Authorization: 'Bearer owner-token' },
+      })
+    ).json();
+    expect(sumAfterRevCash.cashInBoxCents).toBe(-500);
+
+    // 8. Cashier expected by method endpoint works for staff/owner
+    const expectedRes = await fetch(`${baseUrl}/cashier/expected?date=2027-01-01`, {
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    expect(expectedRes.status).toBe(200);
+    const expectedBody = await expectedRes.json();
+    expect(expectedBody.date).toBe('2027-01-01');
+  });
 });

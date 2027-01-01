@@ -134,10 +134,10 @@ export interface GymCreditConfig {
 
 export interface FinanceLedgerEntry {
   id: string;
-  kind: 'ingreso' | 'gasto';
+  kind: 'ingreso' | 'gasto' | 'reverso';
   category: string;
   amount: number;
-  status: 'pagado' | 'pendiente';
+  status: 'pagado' | 'pendiente' | 'por_confirmar' | 'rechazado';
   description: string;
   date: string; // YYYY-MM-DD
   linkedPaymentId?: string;

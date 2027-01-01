@@ -1,11 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { collection, doc, onSnapshot, updateDoc } from 'firebase/firestore';
-import { Bell, CheckCircle2, MessageCircle, Play } from 'lucide-react';
+import { Bell, CheckCircle2, DollarSign, MessageCircle, Play } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAuth } from '../../context/AuthContext';
 import { albaCreditApi } from '../../services/albaCreditClient';
 import { logCollectionReminder } from '../../services/firestoreService';
-import type { FiadoAccount, GymCreditConfig } from '../../types';
+import type { FiadoAccount, GymCreditConfig, UserProfile } from '../../types';
+import type { CreditInstallment } from '../../../shared/albaCredit/types';
+import type { AgingBuckets } from '../../../shared/albaCredit/financeMetricsEngine';
+import { formatUsdCents } from '../../../shared/albaCredit/money';
 import { buildWhatsAppReminderUrl, evaluateDelinquency, formatMoney, formatShortDate, todayIsoDate } from '../../utils/financeEngine';
 import { Badge, Button, Card, EmptyState, Tabs } from '../ui/Primitives';
 import { useToast } from '../ui/ToastProvider';
@@ -21,17 +24,30 @@ interface PaymentPromiseDoc {
   createdAt: string;
 }
 
-type ColTab = 'agenda' | 'morosos' | 'promesas' | 'mensajes';
+type ColTab = 'morosos' | 'agenda' | 'promesas' | 'mensajes';
 
 interface Props {
   accounts: FiadoAccount[];
   config: GymCreditConfig;
+  installments?: CreditInstallment[];
+  users?: UserProfile[];
+  aging?: AgingBuckets;
+  totalReceivableCents?: number;
+  onCobrar?: () => void;
 }
 
-export const OwnerCollectionsModule: React.FC<Props> = ({ accounts, config }) => {
+export const OwnerCollectionsModule: React.FC<Props> = ({
+  accounts,
+  config,
+  installments = [],
+  users = [],
+  aging,
+  totalReceivableCents = 0,
+  onCobrar,
+}) => {
   const { firebaseUser } = useAuth();
   const toast = useToast();
-  const [tab, setTab] = useState<ColTab>('agenda');
+  const [tab, setTab] = useState<ColTab>('morosos');
   const [horizon, setHorizon] = useState<'hoy' | '7' | '30'>('7');
   const [promises, setPromises] = useState<PaymentPromiseDoc[]>([]);
   const [runningAuto, setRunningAuto] = useState(false);
@@ -51,8 +67,81 @@ export const OwnerCollectionsModule: React.FC<Props> = ({ accounts, config }) =>
   const today = todayIsoDate();
   const todayMs = new Date(`${today}T00:00:00Z`).getTime();
 
+  const userById = useMemo(() => {
+    const m: Record<string, UserProfile> = {};
+    users.forEach((u) => {
+      m[u.uid] = u;
+    });
+    return m;
+  }, [users]);
+
   const openAccounts = accounts.filter((a) => a.currentDebt > 0);
-  const morosos = openAccounts.filter((a) => evaluateDelinquency(a, config).overdueDays > 0);
+
+  // Unified overdue client list (Alba Credit overdue installments + legacy overdue fiado) sorted by max overdue days desc
+  const overdueClients = useMemo(() => {
+    const byUid = new Map<
+      string,
+      {
+        uid: string;
+        name: string;
+        phone: string;
+        totalDebtCents: number;
+        maxOverdueDays: number;
+        oldestDueDate: string;
+        legacyAccount?: FiadoAccount;
+      }
+    >();
+
+    for (const inst of installments) {
+      if (inst.status === 'pagada' || inst.remainingUsdCents <= 0 || inst.dueDate >= today) continue;
+      const days = Math.max(1, Math.floor((todayMs - new Date(`${inst.dueDate}T00:00:00Z`).getTime()) / 86400000));
+      const u = userById[inst.customerId];
+      const existing = byUid.get(inst.customerId);
+      if (existing) {
+        existing.totalDebtCents += inst.remainingUsdCents;
+        if (days > existing.maxOverdueDays) {
+          existing.maxOverdueDays = days;
+          existing.oldestDueDate = inst.dueDate;
+        }
+      } else {
+        byUid.set(inst.customerId, {
+          uid: inst.customerId,
+          name: u?.fullName || 'Cliente Alba Credit',
+          phone: u?.phone || '',
+          totalDebtCents: inst.remainingUsdCents,
+          maxOverdueDays: days,
+          oldestDueDate: inst.dueDate,
+        });
+      }
+    }
+
+    for (const acc of openAccounts) {
+      const del = evaluateDelinquency(acc, config);
+      if (del.overdueDays <= 0) continue;
+      const cents = Math.round(acc.currentDebt * 100);
+      const existing = byUid.get(acc.customerId);
+      if (existing) {
+        existing.totalDebtCents += cents;
+        existing.legacyAccount = acc;
+        if (del.overdueDays > existing.maxOverdueDays) {
+          existing.maxOverdueDays = del.overdueDays;
+          existing.oldestDueDate = acc.paymentDueDate || existing.oldestDueDate;
+        }
+      } else {
+        byUid.set(acc.customerId, {
+          uid: acc.customerId,
+          name: acc.customerName,
+          phone: acc.customerPhone,
+          totalDebtCents: cents,
+          maxOverdueDays: del.overdueDays,
+          oldestDueDate: acc.paymentDueDate || today,
+          legacyAccount: acc,
+        });
+      }
+    }
+
+    return Array.from(byUid.values()).sort((a, b) => b.maxOverdueDays - a.maxOverdueDays || b.totalDebtCents - a.totalDebtCents);
+  }, [installments, openAccounts, config, today, todayMs, userById]);
 
   const agendaAccounts = openAccounts.filter((a) => {
     if (!a.paymentDueDate) return false;
@@ -81,6 +170,12 @@ export const OwnerCollectionsModule: React.FC<Props> = ({ accounts, config }) =>
     }
   };
 
+  const handleOpenWhatsAppDirect = (item: { name: string; phone: string; totalDebtCents: number; oldestDueDate: string }) => {
+    const { url } = buildWhatsAppReminderUrl(item.phone, item.name, item.totalDebtCents / 100, 'Saldo Alba Credit', item.oldestDueDate);
+    window.open(url, '_blank', 'noopener,noreferrer');
+    toast.success(`WhatsApp listo para ${item.name}`);
+  };
+
   const handleRunServerReminders = async () => {
     setRunningAuto(true);
     try {
@@ -95,16 +190,92 @@ export const OwnerCollectionsModule: React.FC<Props> = ({ accounts, config }) =>
 
   return (
     <div className="space-y-4">
+      {/* Cartera Header: Total por cobrar + Antigüedad 1-7 / 8-30 / +30 días */}
+      <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 tabular-nums">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-xs font-semibold text-[#94a3b8]">Cartera total por cobrar</p>
+            <p className="mt-0.5 text-2xl font-extrabold text-white">{formatUsdCents(totalReceivableCents)}</p>
+          </div>
+          <Button size="sm" variant="primary" loading={runningAuto} onClick={handleRunServerReminders}>
+            <Play className="h-3.5 w-3.5" />
+            <span>Enviar avisos</span>
+          </Button>
+        </div>
+
+        {aging && (
+          <div className="grid grid-cols-3 gap-2 text-xs">
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
+              <p className="text-[11px] font-semibold text-amber-200">1–7 días</p>
+              <p className="mt-0.5 text-sm font-extrabold text-white">{formatUsdCents(aging.days1to7Cents)}</p>
+              <p className="text-[10px] text-amber-200/80">{aging.count1to7} venc.</p>
+            </div>
+            <div className="rounded-xl border border-orange-500/30 bg-orange-500/10 p-3">
+              <p className="text-[11px] font-semibold text-orange-200">8–30 días</p>
+              <p className="mt-0.5 text-sm font-extrabold text-white">{formatUsdCents(aging.days8to30Cents)}</p>
+              <p className="text-[10px] text-orange-200/80">{aging.count8to30} venc.</p>
+            </div>
+            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3">
+              <p className="text-[11px] font-semibold text-rose-200">+30 días</p>
+              <p className="mt-0.5 text-sm font-extrabold text-white">{formatUsdCents(aging.daysOver30Cents)}</p>
+              <p className="text-[10px] text-rose-200/80">{aging.countOver30} venc.</p>
+            </div>
+          </div>
+        )}
+      </Card>
+
       <Tabs
         items={[
+          { id: 'morosos', label: 'Atrasados', badge: overdueClients.length },
           { id: 'agenda', label: 'Agenda', badge: agendaAccounts.length },
-          { id: 'morosos', label: 'Morosos', badge: morosos.length },
           { id: 'promesas', label: 'Promesas', badge: promises.filter((p) => p.status === 'pendiente').length },
-          { id: 'mensajes', label: 'Mensajes y reglas' },
+          { id: 'mensajes', label: 'Reglas' },
         ]}
         active={tab}
         onChange={setTab}
       />
+
+      {tab === 'morosos' && (
+        overdueClients.length === 0 ? (
+          <EmptyState icon={<CheckCircle2 className="h-8 w-8 text-emerald-400" />} title="Cero morosidad" description="Todos tus clientes están al día." />
+        ) : (
+          <div className="space-y-2.5">
+            {overdueClients.map((item) => (
+              <Card key={item.uid} className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <Badge tone={item.maxOverdueDays > 30 ? 'danger' : item.maxOverdueDays > 7 ? 'warning' : 'info'}>
+                      {item.maxOverdueDays} día(s) de atraso
+                    </Badge>
+                    <p className="mt-1.5 truncate text-sm font-extrabold text-white">{item.name}</p>
+                    <p className="text-[11px] text-[#94a3b8]">Vencido desde {formatShortDate(item.oldestDueDate)}</p>
+                  </div>
+                  <p className="shrink-0 text-base font-extrabold text-rose-400 tabular-nums">
+                    {formatUsdCents(item.totalDebtCents)}
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {onCobrar && (
+                    <Button size="sm" variant="primary" onClick={onCobrar} className="min-h-[44px] rounded-[12px]">
+                      <DollarSign className="h-4 w-4" />
+                      <span>Cobrar</span>
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => (item.legacyAccount ? handleSendWhatsApp(item.legacyAccount) : handleOpenWhatsAppDirect(item))}
+                    className="min-h-[44px] rounded-[12px]"
+                  >
+                    <MessageCircle className="h-4 w-4 text-emerald-400" />
+                    <span>WhatsApp</span>
+                  </Button>
+                </div>
+              </Card>
+            ))}
+          </div>
+        )
+      )}
 
       {tab === 'agenda' && (
         <div className="space-y-3">
@@ -123,10 +294,6 @@ export const OwnerCollectionsModule: React.FC<Props> = ({ accounts, config }) =>
                 </button>
               ))}
             </div>
-            <Button size="sm" variant="primary" loading={runningAuto} onClick={handleRunServerReminders}>
-              <Play className="h-3.5 w-3.5" />
-              <span>Enviar avisos automáticos</span>
-            </Button>
           </div>
 
           {agendaAccounts.length === 0 ? (
@@ -148,31 +315,6 @@ export const OwnerCollectionsModule: React.FC<Props> = ({ accounts, config }) =>
             ))
           )}
         </div>
-      )}
-
-      {tab === 'morosos' && (
-        morosos.length === 0 ? (
-          <EmptyState icon={<CheckCircle2 className="h-8 w-8 text-emerald-400" />} title="Cero morosidad" description="Todos tus clientes están al día." />
-        ) : (
-          <div className="space-y-2.5">
-            {morosos.map((acc) => {
-              const del = evaluateDelinquency(acc, config);
-              return (
-                <Card key={acc.customerId} className="flex flex-wrap items-center justify-between gap-3 text-xs">
-                  <div>
-                    <Badge tone="danger">{del.overdueDays} días de retraso</Badge>
-                    <p className="mt-1 text-sm font-extrabold text-white">{acc.customerName}</p>
-                    <p className="text-[#94a3b8]">Debe <strong className="text-rose-300 tabular-nums">{formatMoney(acc.currentDebt)}</strong></p>
-                  </div>
-                  <Button size="sm" variant="secondary" onClick={() => handleSendWhatsApp(acc)}>
-                    <MessageCircle className="h-3.5 w-3.5 text-emerald-400" />
-                    <span>Recordar</span>
-                  </Button>
-                </Card>
-              );
-            })}
-          </div>
-        )
       )}
 
       {tab === 'promesas' && (

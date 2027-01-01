@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { addDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
-import { CheckCircle2, ClipboardCheck, History, ShieldAlert } from 'lucide-react';
+import { CheckCircle2, ClipboardCheck, History, RefreshCw, ShieldAlert } from 'lucide-react';
 import { db } from '../../firebase';
 import { useAuth } from '../../context/AuthContext';
+import { albaCreditApi } from '../../services/albaCreditClient';
+import { formatUsdCents } from '../../../shared/albaCredit/money';
 import { formatMoney, formatShortDate, roundMoney, todayIsoDate } from '../../utils/financeEngine';
 
 interface ShiftClosingRecord {
@@ -27,15 +29,31 @@ export const ShiftClosingPanel: React.FC = () => {
   const [transferUsd, setTransferUsd] = useState('0');
   const [pagoMovilUsd, setPagoMovilUsd] = useState('0');
   const [otherUsd, setOtherUsd] = useState('0');
-  const [expectedUsd, setExpectedUsd] = useState('0');
+  const [autoExpectedCents, setAutoExpectedCents] = useState<number>(0);
+  const [expectedByMethod, setExpectedByMethod] = useState<Record<string, number>>({});
+  const [loadingExpected, setLoadingExpected] = useState(false);
   const [notes, setNotes] = useState('');
   const [history, setHistory] = useState<ShiftClosingRecord[]>([]);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
+  const loadExpected = useCallback(async () => {
+    setLoadingExpected(true);
+    try {
+      const res = await albaCreditApi.getCashierExpected(todayIsoDate());
+      setAutoExpectedCents(res.totalExpectedCents);
+      setExpectedByMethod(res.byMethod || {});
+    } catch {
+      // keep existing values if offline
+    } finally {
+      setLoadingExpected(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!firebaseUser) return;
+    loadExpected();
     const q = query(collection(db, 'shift_closings'), where('actorUid', '==', firebaseUser.uid));
     return onSnapshot(
       q,
@@ -46,7 +64,7 @@ export const ShiftClosingPanel: React.FC = () => {
       },
       () => {}
     );
-  }, [firebaseUser]);
+  }, [firebaseUser, loadExpected]);
 
   const totalReceived = roundMoney(
     (Number(cashUsd) || 0) +
@@ -54,7 +72,7 @@ export const ShiftClosingPanel: React.FC = () => {
       (Number(pagoMovilUsd) || 0) +
       (Number(otherUsd) || 0)
   );
-  const expectedVal = roundMoney(Number(expectedUsd) || 0);
+  const expectedVal = roundMoney(autoExpectedCents / 100);
   const difference = roundMoney(totalReceived - expectedVal);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -79,7 +97,7 @@ export const ShiftClosingPanel: React.FC = () => {
         createdAt: new Date().toISOString(),
       });
       setNotes('');
-      setMsg(`Cierre de turno guardado (${todayIsoDate()}). Total recibido: ${formatMoney(totalReceived)}.`);
+      setMsg(`Cierre de turno guardado (${todayIsoDate()}). Contado: ${formatMoney(totalReceived)} · Esperado: ${formatMoney(expectedVal)}.`);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'No se pudo guardar el cierre de turno.');
     } finally {
@@ -89,22 +107,53 @@ export const ShiftClosingPanel: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <form onSubmit={handleSubmit} className="space-y-4 rounded-3xl border border-slate-800 bg-slate-900/60 p-5">
+      <form onSubmit={handleSubmit} className="space-y-4 rounded-[16px] border border-[#1e293b] bg-[#0f172a] p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="flex items-center gap-2 text-base font-bold text-white">
-            <ClipboardCheck className="h-5 w-5 text-orange-400" />
+          <h2 className="flex items-center gap-2 text-base font-extrabold text-white">
+            <ClipboardCheck className="h-5 w-5 text-[#f97316]" />
             Cierre de turno ({todayIsoDate()})
           </h2>
-          <span
-            className={`rounded-full px-3 py-1 text-xs font-bold tabular-nums ${
-              difference === 0
-                ? 'bg-emerald-500/15 text-emerald-300'
-                : 'bg-amber-500/15 text-amber-300'
-            }`}
-          >
-            Diferencia: {difference >= 0 ? '+' : ''}
-            {formatMoney(difference)}
-          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadExpected}
+              disabled={loadingExpected}
+              className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-[#1e293b] bg-[#090b10] px-2.5 text-[11px] font-bold text-[#94a3b8] hover:text-white"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingExpected ? 'animate-spin text-[#f97316]' : ''}`} />
+              <span>Recalcular</span>
+            </button>
+            <span
+              className={`rounded-full px-3 py-1 text-xs font-extrabold tabular-nums ${
+                difference === 0
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'bg-amber-500/15 text-amber-300'
+              }`}
+            >
+              Diferencia: {difference >= 0 ? '+' : ''}
+              {formatMoney(difference)}
+            </span>
+          </div>
+        </div>
+
+        {/* Esperado automático por método (calculado por el servidor) */}
+        <div className="space-y-2 rounded-[16px] border border-[#1e293b] bg-[#090b10] p-4 text-xs tabular-nums">
+          <div className="flex items-center justify-between">
+            <span className="font-bold text-[#94a3b8]">Esperado automático hoy (sistema)</span>
+            <strong className="text-base text-[#f97316]">{formatUsdCents(autoExpectedCents)}</strong>
+          </div>
+          {Object.keys(expectedByMethod).length === 0 ? (
+            <p className="text-[11px] text-slate-500">Sin cobros confirmados hoy todavía.</p>
+          ) : (
+            <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-3">
+              {Object.entries(expectedByMethod).map(([method, cents]) => (
+                <div key={method} className="rounded-xl border border-[#1e293b] bg-[#0f172a] px-3 py-2">
+                  <p className="truncate text-[10px] text-[#94a3b8]">{method}</p>
+                  <p className="font-extrabold text-white">{formatUsdCents(cents)}</p>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {msg && (
@@ -120,26 +169,23 @@ export const ShiftClosingPanel: React.FC = () => {
           </div>
         )}
 
-        <div className="grid gap-3 sm:grid-cols-5">
+        <p className="text-xs font-semibold text-[#94a3b8]">Escribe solo lo contado en tu turno:</p>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <div>
-            <label className="mb-1 block text-[11px] text-slate-400">Efectivo ($)</label>
-            <input type="number" step="0.01" min="0" value={cashUsd} onChange={(e) => setCashUsd(e.target.value)} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white tabular-nums" />
+            <label className="mb-1 block text-[11px] text-slate-400">Efectivo contado ($)</label>
+            <input type="number" step="0.01" min="0" value={cashUsd} onChange={(e) => setCashUsd(e.target.value)} className="min-h-[44px] w-full rounded-xl border border-slate-700 bg-[#090b10] px-3 py-2 text-xs text-white tabular-nums" />
           </div>
           <div>
             <label className="mb-1 block text-[11px] text-slate-400">Transferencias ($)</label>
-            <input type="number" step="0.01" min="0" value={transferUsd} onChange={(e) => setTransferUsd(e.target.value)} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white tabular-nums" />
+            <input type="number" step="0.01" min="0" value={transferUsd} onChange={(e) => setTransferUsd(e.target.value)} className="min-h-[44px] w-full rounded-xl border border-slate-700 bg-[#090b10] px-3 py-2 text-xs text-white tabular-nums" />
           </div>
           <div>
             <label className="mb-1 block text-[11px] text-slate-400">Pago Móvil ($)</label>
-            <input type="number" step="0.01" min="0" value={pagoMovilUsd} onChange={(e) => setPagoMovilUsd(e.target.value)} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white tabular-nums" />
+            <input type="number" step="0.01" min="0" value={pagoMovilUsd} onChange={(e) => setPagoMovilUsd(e.target.value)} className="min-h-[44px] w-full rounded-xl border border-slate-700 bg-[#090b10] px-3 py-2 text-xs text-white tabular-nums" />
           </div>
           <div>
-            <label className="mb-1 block text-[11px] text-slate-400">Otros ($)</label>
-            <input type="number" step="0.01" min="0" value={otherUsd} onChange={(e) => setOtherUsd(e.target.value)} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white tabular-nums" />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-orange-300">Total esperado ($)</label>
-            <input type="number" step="0.01" min="0" value={expectedUsd} onChange={(e) => setExpectedUsd(e.target.value)} className="w-full rounded-xl border border-orange-500/40 bg-slate-950 px-3 py-2 text-xs text-white tabular-nums" />
+            <label className="mb-1 block text-[11px] text-slate-400">Otros / Binance ($)</label>
+            <input type="number" step="0.01" min="0" value={otherUsd} onChange={(e) => setOtherUsd(e.target.value)} className="min-h-[44px] w-full rounded-xl border border-slate-700 bg-[#090b10] px-3 py-2 text-xs text-white tabular-nums" />
           </div>
         </div>
 
@@ -150,12 +196,12 @@ export const ShiftClosingPanel: React.FC = () => {
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
             placeholder="Observaciones del cierre (opcional)..."
-            className="flex-1 min-w-[220px] rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            className="min-h-[44px] flex-1 min-w-[220px] rounded-xl border border-slate-700 bg-[#090b10] px-3 py-2 text-xs text-white"
           />
           <button
             type="submit"
             disabled={saving}
-            className="rounded-xl bg-orange-500 px-5 py-2.5 text-xs font-bold text-slate-950 hover:bg-orange-400 disabled:opacity-50"
+            className="min-h-[48px] rounded-[14px] bg-[#f97316] px-5 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-orange-400 disabled:opacity-50"
           >
             {saving ? 'Guardando...' : `Registrar cierre (${formatMoney(totalReceived)})`}
           </button>

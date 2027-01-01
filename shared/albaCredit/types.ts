@@ -227,6 +227,8 @@ export interface PaymentReport {
   rejectionReason?: string | null;
   reviewedBy?: string | null;
   reviewedAt?: string | null;
+  reversedBy?: string | null;
+  reversedAt?: string | null;
   confirmedUsdCents?: number | null;
   idempotencyKey: string;
   createdAt: string;
