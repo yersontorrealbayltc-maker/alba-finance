@@ -2425,20 +2425,42 @@ export function createAlbaCreditRouter(options = {}) {
           return { reversed: true, reportId, paymentKind: 'contado', amountReversedUsdCents: amountToReverse };
         }
 
-        const instRef = adminDb.collection('credit_installments').doc(rep.installmentId);
-        const contractRef = adminDb.collection('credit_contracts').doc(rep.contractId);
+        const targetInstIds =
+          Array.isArray(rep.installmentIds) && rep.installmentIds.length > 0
+            ? Array.from(new Set(rep.installmentIds.filter(Boolean)))
+            : rep.installmentId
+              ? [rep.installmentId]
+              : [];
+
         const profileRef = adminDb.collection('credit_profiles').doc(rep.customerId);
         const exposureRef = adminDb.collection('gym_exposure').doc('summary');
 
-        const [instSnap, contractSnap, profileSnap, exposureSnap] = await Promise.all([
-          tx.get(instRef),
-          tx.get(contractRef),
+        const instRefs = targetInstIds.map((id) => adminDb.collection('credit_installments').doc(id));
+        const [profileSnap, exposureSnap, ...instSnaps] = await Promise.all([
           tx.get(profileRef),
           tx.get(exposureRef),
+          ...instRefs.map((ref) => tx.get(ref)),
         ]);
 
-        const inst = instSnap.data();
-        const contract = contractSnap.data();
+        const instRows = instSnaps
+          .map((s, idx) => (s.exists ? { ref: instRefs[idx], data: s.data() } : null))
+          .filter(Boolean);
+
+        const contractIds = Array.from(
+          new Set(
+            [rep.contractId, ...instRows.map((r) => r.data.contractId)].filter(
+              (cid) => cid && cid !== 'BATCH' && cid !== 'CONTADO'
+            )
+          )
+        );
+        const contractRefs = contractIds.map((cid) => adminDb.collection('credit_contracts').doc(cid));
+        const contractSnaps = await Promise.all(contractRefs.map((ref) => tx.get(ref)));
+        const contractMap = new Map();
+        contractSnaps.forEach((cs, idx) => {
+          if (cs.exists) contractMap.set(contractIds[idx], { ref: contractRefs[idx], data: cs.data(), delta: 0 });
+        });
+
+        const contract = contractMap.get(rep.contractId)?.data || Array.from(contractMap.values())[0]?.data || null;
         const profile = profileSnap.data();
         const curExposure = exposureSnap.exists ? Number(exposureSnap.data().totalUsedCreditCents || 0) : 0;
 
@@ -2449,25 +2471,42 @@ export function createAlbaCreditRouter(options = {}) {
           reversedBy: req.albaAuth.uid,
         });
 
-        tx.update(instRef, {
-          paidUsdCents: Math.max(0, inst.paidUsdCents - totalAppliedCents),
-          remainingUsdCents: inst.remainingUsdCents + totalAppliedCents,
-          status: 'pendiente',
-          paidAt: null,
-        });
+        let remainingToRestore = totalAppliedCents;
+        for (let idx = 0; idx < instRows.length && remainingToRestore > 0; idx += 1) {
+          const { ref, data: inst } = instRows[idx];
+          const isLast = idx === instRows.length - 1;
+          const restoreForInst = isLast
+            ? remainingToRestore
+            : Math.min(remainingToRestore, Math.max(0, Number(inst.paidUsdCents || 0)));
+          if (restoreForInst <= 0) continue;
+          remainingToRestore -= restoreForInst;
+          tx.update(ref, {
+            paidUsdCents: Math.max(0, Number(inst.paidUsdCents || 0) - restoreForInst),
+            remainingUsdCents: Number(inst.remainingUsdCents || 0) + restoreForInst,
+            status: 'pendiente',
+            paidAt: null,
+          });
+          const cEntry = contractMap.get(inst.contractId);
+          if (cEntry) cEntry.delta += restoreForInst;
+        }
 
-        tx.update(contractRef, {
-          paidUsdCents: Math.max(0, contract.paidUsdCents - totalAppliedCents),
-          remainingUsdCents: contract.remainingUsdCents + totalAppliedCents,
-          status: 'activo',
-        });
+        for (const [, cEntry] of contractMap) {
+          if (cEntry.delta <= 0) continue;
+          tx.update(cEntry.ref, {
+            paidUsdCents: Math.max(0, Number(cEntry.data.paidUsdCents || 0) - cEntry.delta),
+            remainingUsdCents: Number(cEntry.data.remainingUsdCents || 0) + cEntry.delta,
+            status: 'activo',
+          });
+        }
 
-        const nextUsed = profile.usedCreditCents + totalAppliedCents;
-        tx.update(profileRef, {
-          usedCreditCents: nextUsed,
-          availableCreditCents: Math.max(0, profile.creditLimitCents - nextUsed),
-          lastReviewedAt: now,
-        });
+        const nextUsed = Number(profile?.usedCreditCents || 0) + totalAppliedCents;
+        if (profileSnap.exists) {
+          tx.update(profileRef, {
+            usedCreditCents: nextUsed,
+            availableCreditCents: Math.max(0, Number(profile?.creditLimitCents || 0) - nextUsed),
+            lastReviewedAt: now,
+          });
+        }
 
         tx.set(exposureRef, {
           totalUsedCreditCents: curExposure + totalAppliedCents,
@@ -3919,14 +3958,72 @@ export function createAlbaCreditRouter(options = {}) {
       const todayDay = Number(todayIso.slice(8, 10)) || 1;
       const now = new Date().toISOString();
 
-      // 1. Mark overdue installments
+      // 1. Mark overdue installments, calculate 15-day mora, and send idempotent due-date reminders
       const instSnap = await adminDb.collection('credit_installments').get();
       let markedOverdue = 0;
+      let moraUpdated = 0;
+      let remindersSent = 0;
+      const todayUtcMs = Date.parse(`${todayIso}T00:00:00Z`);
+
       for (const d of instSnap.docs) {
         const inst = d.data();
-        if (inst.status === 'pendiente' && Number(inst.remainingUsdCents || 0) > 0 && String(inst.dueDate || '') < todayIso) {
-          await d.ref.update({ status: 'vencida', updatedAt: now });
-          markedOverdue += 1;
+        const remaining = Math.round(Number(inst.remainingUsdCents || 0));
+        if (remaining <= 0 || inst.status === 'pagada' || inst.status === 'cancelada') continue;
+        const dueStr = String(inst.dueDate || '').slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dueStr)) continue;
+        const dueUtcMs = Date.parse(`${dueStr}T00:00:00Z`);
+        const daysUntilDue = Math.round((dueUtcMs - todayUtcMs) / 86400000);
+
+        if (daysUntilDue < 0) {
+          const overdueDays = Math.abs(daysUntilDue);
+          const periods = Math.max(1, Math.floor(overdueDays / 15));
+          const computedLateFeeCents = Math.round(remaining * 0.0075 * periods);
+          const patch = { updatedAt: now };
+          let needsUpdate = false;
+          if (inst.status === 'pendiente') {
+            patch.status = 'vencida';
+            markedOverdue += 1;
+            needsUpdate = true;
+          }
+          if (computedLateFeeCents !== Math.round(Number(inst.lateFeeCents || 0))) {
+            patch.lateFeeCents = computedLateFeeCents;
+            moraUpdated += 1;
+            needsUpdate = true;
+          }
+          if (needsUpdate) {
+            await adminDb.collection('credit_installments').doc(d.id).update(patch);
+          }
+        }
+
+        // Due-date reminders: 2 days before, due today, 1 day late (idempotent per installment+day)
+        if (inst.customerId && (daysUntilDue === 2 || daysUntilDue === 0 || daysUntilDue === -1)) {
+          const remId = `REM_${d.id}_${todayIso}`;
+          const remRef = adminDb.collection('notifications').doc(remId);
+          const remSnap = await remRef.get();
+          if (!remSnap.exists) {
+            const amountLabel = `$${(remaining / 100).toFixed(2)}`;
+            const title =
+              daysUntilDue === 2
+                ? 'Recordatorio: tu cuota vence en 2 días'
+                : daysUntilDue === 0
+                  ? 'Tu cuota Alba Credit vence hoy'
+                  : 'Aviso de deuda: 1 día de retraso';
+            const body =
+              daysUntilDue === 2
+                ? `Tu cuota de ${amountLabel} vence el ${dueStr}. Paga a tiempo para sumar puntos.`
+                : daysUntilDue === 0
+                  ? `Hoy (${dueStr}) vence tu cuota de ${amountLabel}. Registra tu pago desde la app.`
+                  : `Tu cuota de ${amountLabel} venció el ${dueStr}. Regularízala para mantener tu beneficio de crédito.`;
+            await remRef.set({
+              recipientUid: inst.customerId,
+              title,
+              body,
+              category: daysUntilDue < 0 ? 'mora_aviso' : 'recordatorio_pago',
+              read: false,
+              createdAt: now,
+            });
+            remindersSent += 1;
+          }
         }
       }
 
@@ -3939,6 +4036,7 @@ export function createAlbaCreditRouter(options = {}) {
         if (rec.lastGeneratedMonth === curYm) continue;
         if (todayDay < Number(rec.dayOfMonth || 1)) continue;
         const movId = `MOV_REC_${d.id}_${curYm}`;
+        const recDocRef = adminDb.collection('recurring_expenses').doc(d.id);
         await adminDb.runTransaction(async (tx) => {
           const movRef = adminDb.collection('alba_finance_ledger').doc(movId);
           const snap = await tx.get(movRef);
@@ -3966,28 +4064,122 @@ export function createAlbaCreditRouter(options = {}) {
             createdBy: 'cron_daily',
             createdAt: now,
           });
-          tx.update(d.ref, { lastGeneratedMonth: curYm, updatedAt: now });
+          tx.update(recDocRef, { lastGeneratedMonth: curYm, updatedAt: now });
           recurringCreated += 1;
         });
       }
 
-      // 3. Attempt BCV sync safely (never fails the cron)
+      // 3. Attempt BCV sync safely using fetchBcvWithFallback (never fails the cron)
       let bcvStatus = 'skipped';
       try {
-        const bcvRes = await fetchLatestBcvOfficialRate();
-        if (bcvRes?.ok && bcvRes.rate) {
-          bcvStatus = bcvRes.verificationStatus || 'VERIFICADO';
+        const fetched = await fetchBcvWithFallback(todayIso);
+        if (fetched?.rate && Number(fetched.rate) > 0) {
+          const effectiveDate = fetched.effectiveDate || todayIso;
+          const isOfficial = String(fetched.sourceUrl || '').includes('bcv.org.ve');
+          const verificationStatus = isOfficial ? 'VERIFICADO' : 'PENDIENTE_APROBACION';
+          const payloadHash = crypto
+            .createHash('sha256')
+            .update(`bcv:${fetched.rate}:${effectiveDate}`)
+            .digest('hex')
+            .slice(0, 24);
+          const docId = `BCV_${effectiveDate}_${payloadHash.slice(0, 8)}`;
+          await adminDb.collection('bcv_rates').doc(docId).set({
+            id: docId,
+            source: fetched.source || (isOfficial ? 'BCV Oficial (Cron)' : 'Respaldo Terceros (Cron)'),
+            sourceUrl: fetched.sourceUrl || 'https://www.bcv.org.ve/',
+            rate: Number(fetched.rate),
+            currencyPair: 'USD/VES',
+            effectiveDate,
+            publishedAt: now,
+            fetchedAt: now,
+            verificationStatus,
+            payloadHash,
+            metadata: 'Sincronizado automáticamente por /finance/cron/daily',
+          });
+          bcvStatus = verificationStatus;
         }
       } catch {
         bcvStatus = 'unreachable';
       }
 
+      // 4. Refresh daily & monthly finance_summaries snapshots automatically
+      const ledgerSnap = await adminDb.collection('alba_finance_ledger').get();
+      let cashInBoxCents = 0;
+      let pendingConfirmCents = 0;
+      let todayIncomeCents = 0;
+      let todayExpenseCents = 0;
+      let todayReversalCents = 0;
+      let monthIncomeCents = 0;
+      let monthExpenseCents = 0;
+      let monthReversalCents = 0;
+
+      for (const d of ledgerSnap.docs) {
+        const e = d.data();
+        const cents =
+          typeof e.amountUsdCents === 'number'
+            ? Math.round(e.amountUsdCents)
+            : Math.round(Number(e.amount || 0) * 100);
+        if (e.status === 'por_confirmar') {
+          if (e.kind === 'ingreso') pendingConfirmCents += cents;
+          continue;
+        }
+        if (e.status !== 'pagado') continue;
+        const dayStr = String(e.date || e.createdAt || '').slice(0, 10);
+        const isToday = dayStr === todayIso;
+        const isMonth = dayStr.startsWith(curYm);
+        if (e.kind === 'ingreso') {
+          cashInBoxCents += cents;
+          if (isToday) todayIncomeCents += cents;
+          if (isMonth) monthIncomeCents += cents;
+        } else if (e.kind === 'gasto') {
+          cashInBoxCents -= cents;
+          if (isToday) todayExpenseCents += cents;
+          if (isMonth) monthExpenseCents += cents;
+        } else if (e.kind === 'reverso') {
+          if (e.reversedKind === 'gasto') {
+            cashInBoxCents += cents;
+            if (isToday) todayExpenseCents = Math.max(0, todayExpenseCents - cents);
+            if (isMonth) monthExpenseCents = Math.max(0, monthExpenseCents - cents);
+          } else {
+            cashInBoxCents -= cents;
+            if (isToday) todayReversalCents += cents;
+            if (isMonth) monthReversalCents += cents;
+          }
+        }
+      }
+
+      await Promise.all([
+        adminDb.collection('finance_summaries').doc(`daily_${todayIso}`).set({
+          type: 'daily',
+          date: todayIso,
+          cashInBoxCents,
+          pendingConfirmCents,
+          periodIncomeCents: Math.max(0, todayIncomeCents - todayReversalCents),
+          periodExpenseCents: todayExpenseCents,
+          periodNetCents: todayIncomeCents - todayExpenseCents - todayReversalCents,
+          updatedAt: now,
+        }),
+        adminDb.collection('finance_summaries').doc(`monthly_${curYm}`).set({
+          type: 'monthly',
+          month: curYm,
+          cashInBoxCents,
+          pendingConfirmCents,
+          periodIncomeCents: Math.max(0, monthIncomeCents - monthReversalCents),
+          periodExpenseCents: monthExpenseCents,
+          periodNetCents: monthIncomeCents - monthExpenseCents - monthReversalCents,
+          updatedAt: now,
+        }),
+      ]);
+
       res.json({
         ok: true,
         date: todayIso,
         markedOverdue,
+        moraUpdated,
+        remindersSent,
         recurringCreated,
         bcvStatus,
+        summariesUpdated: true,
         ranAt: now,
       });
     } catch (err) {

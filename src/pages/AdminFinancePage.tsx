@@ -153,6 +153,12 @@ export const AdminFinancePage: React.FC = () => {
   } | null>(null);
 
   const uid = firebaseUser?.uid || null;
+  const [clockNow, setClockNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setClockNow(Date.now()), 30000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     if (loading || !uid || effectiveRole !== 'owner') return;
@@ -443,7 +449,7 @@ export const AdminFinancePage: React.FC = () => {
     }
   };
 
-  const secondsSinceUpdate = Math.max(0, Math.floor((Date.now() - lastUpdatedAt) / 1000));
+  const secondsSinceUpdate = Math.max(0, Math.floor((clockNow - lastUpdatedAt) / 1000));
   const updatedAgoLabel =
     secondsSinceUpdate < 60
       ? 'Actualizado hace unos segundos'

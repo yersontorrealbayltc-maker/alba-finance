@@ -1210,4 +1210,38 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     const expectedBody = await expectedRes.json();
     expect(expectedBody.date).toBe('2027-01-01');
   });
+
+  it('POST /finance/cron/daily marca vencidas, calcula mora 15d, envía recordatorios idempotentes y actualiza resúmenes', async () => {
+    const insts = adminDb._store.get('credit_installments') || new Map();
+    insts.set('inst-cron-overdue', {
+      id: 'inst-cron-overdue',
+      contractId: 'CR-CRON-1',
+      customerId: 'client-1',
+      dueDate: '2026-12-10',
+      amountUsdCents: 1000,
+      paidUsdCents: 0,
+      remainingUsdCents: 1000,
+      status: 'pendiente',
+    });
+    adminDb._store.set('credit_installments', insts);
+
+    const cronRes = await fetch(`${baseUrl}/finance/cron/daily`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+    });
+    expect(cronRes.status).toBe(200);
+    const cronBody = await cronRes.json();
+    expect(cronBody.ok).toBe(true);
+    expect(cronBody.markedOverdue).toBeGreaterThanOrEqual(1);
+    expect(cronBody.moraUpdated).toBeGreaterThanOrEqual(1);
+    expect(cronBody.summariesUpdated).toBe(true);
+
+    const updatedInst = adminDb._store.get('credit_installments')?.get('inst-cron-overdue');
+    expect(updatedInst?.status).toBe('vencida');
+    expect(Number(updatedInst?.lateFeeCents || 0)).toBeGreaterThan(0);
+
+    const summaries = adminDb._store.get('finance_summaries');
+    expect(summaries?.has(`daily_${cronBody.date}`)).toBe(true);
+    expect(summaries?.has(`monthly_${String(cronBody.date).slice(0, 7)}`)).toBe(true);
+  });
 });

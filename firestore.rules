@@ -990,5 +990,15 @@ service cloud.firestore {
       allow list: if isOwner() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
       allow write: if false;
     }
+
+    match /finance_summaries/{summaryId} {
+      allow get, list: if isOwner();
+      allow write: if false;
+    }
+
+    match /recurring_expenses/{recId} {
+      allow get, list: if isOwner();
+      allow write: if false;
+    }
   }
 }

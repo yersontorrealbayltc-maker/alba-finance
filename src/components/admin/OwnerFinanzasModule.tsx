@@ -546,6 +546,30 @@ export const OwnerFinanzasModule: React.FC<Props> = ({
             </form>
           </Card>
 
+          {/* Ingresos por servicio */}
+          <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 tabular-nums">
+            <p className="text-xs font-extrabold uppercase tracking-wide text-[#94a3b8]">
+              Ingresos del período por servicio
+            </p>
+            <div className="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
+              {(
+                [
+                  { key: 'mensualidad', label: 'Mensualidad', color: 'text-emerald-300' },
+                  { key: 'semana', label: 'Semana', color: 'text-sky-300' },
+                  { key: 'sesion', label: 'Sesión', color: 'text-orange-300' },
+                  { key: 'otros', label: 'Otros', color: 'text-slate-200' },
+                ] as const
+              ).map((svc) => (
+                <div key={svc.key} className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3">
+                  <p className="text-[#94a3b8]">{svc.label}</p>
+                  <p className={`mt-1 text-base font-extrabold ${svc.color}`}>
+                    {formatUsdCents(metrics.incomeByServiceCents[svc.key] || 0)}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </Card>
+
           {/* Verificar cuadre + Carga histórica */}
           <div className="grid gap-3 sm:grid-cols-2">
             <Button

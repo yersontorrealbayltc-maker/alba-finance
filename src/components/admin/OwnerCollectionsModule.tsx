@@ -11,6 +11,7 @@ import type { AgingBuckets } from '../../../shared/albaCredit/financeMetricsEngi
 import { formatUsdCents } from '../../../shared/albaCredit/money';
 import { buildWhatsAppReminderUrl, evaluateDelinquency, formatMoney, formatShortDate, todayIsoDate } from '../../utils/financeEngine';
 import { Badge, Button, Card, EmptyState, Tabs } from '../ui/Primitives';
+import { BottomSheet } from '../ui/Overlays';
 import { useToast } from '../ui/ToastProvider';
 
 interface PaymentPromiseDoc {
@@ -51,6 +52,7 @@ export const OwnerCollectionsModule: React.FC<Props> = ({
   const [horizon, setHorizon] = useState<'hoy' | '7' | '30'>('7');
   const [promises, setPromises] = useState<PaymentPromiseDoc[]>([]);
   const [runningAuto, setRunningAuto] = useState(false);
+  const [selectedClientUid, setSelectedClientUid] = useState<string | null>(null);
 
   useEffect(() => {
     return onSnapshot(
@@ -242,18 +244,24 @@ export const OwnerCollectionsModule: React.FC<Props> = ({
           <div className="space-y-2.5">
             {overdueClients.map((item) => (
               <Card key={item.uid} className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 text-xs">
-                <div className="flex items-start justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedClientUid(item.uid)}
+                  className="flex w-full items-start justify-between gap-2 text-left"
+                >
                   <div className="min-w-0">
                     <Badge tone={item.maxOverdueDays > 30 ? 'danger' : item.maxOverdueDays > 7 ? 'warning' : 'info'}>
                       {item.maxOverdueDays} día(s) de atraso
                     </Badge>
                     <p className="mt-1.5 truncate text-sm font-extrabold text-white">{item.name}</p>
-                    <p className="text-[11px] text-[#94a3b8]">Vencido desde {formatShortDate(item.oldestDueDate)}</p>
+                    <p className="text-[11px] text-[#94a3b8]">
+                      Vencido desde {formatShortDate(item.oldestDueDate)} · Toca para ver ficha
+                    </p>
                   </div>
                   <p className="shrink-0 text-base font-extrabold text-rose-400 tabular-nums">
                     {formatUsdCents(item.totalDebtCents)}
                   </p>
-                </div>
+                </button>
                 <div className="grid grid-cols-2 gap-2">
                   {onCobrar && (
                     <Button size="sm" variant="primary" onClick={onCobrar} className="min-h-[44px] rounded-[12px]">
@@ -390,6 +398,109 @@ export const OwnerCollectionsModule: React.FC<Props> = ({
           </div>
         </Card>
       )}
+
+      {/* Ficha rápida del cliente atrasado */}
+      {(() => {
+        const selected = selectedClientUid ? overdueClients.find((c) => c.uid === selectedClientUid) || null : null;
+        const clientInsts = selected
+          ? installments
+              .filter((i) => i.customerId === selected.uid && i.status !== 'pagada' && i.remainingUsdCents > 0)
+              .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+          : [];
+        return (
+          <BottomSheet
+            open={Boolean(selected)}
+            onClose={() => setSelectedClientUid(null)}
+            title={selected?.name || 'Ficha de cartera'}
+          >
+            {selected && (
+              <div className="space-y-4 text-xs tabular-nums">
+                <p className="text-xs text-[#94a3b8]">
+                  {selected.maxOverdueDays} día(s) de atraso · {selected.phone || 'Sin teléfono'}
+                </p>
+                <div className="flex items-center justify-between rounded-[16px] border border-rose-500/35 bg-rose-500/10 p-4">
+                  <div>
+                    <p className="text-[11px] font-semibold text-rose-200">Total vencido / por cobrar</p>
+                    <p className="mt-0.5 text-2xl font-extrabold text-white">
+                      {formatUsdCents(selected.totalDebtCents)}
+                    </p>
+                  </div>
+                  <Badge tone={selected.maxOverdueDays > 30 ? 'danger' : 'warning'}>
+                    Desde {formatShortDate(selected.oldestDueDate)}
+                  </Badge>
+                </div>
+
+                {clientInsts.length > 0 && (
+                  <div className="space-y-2">
+                    <p className="font-extrabold text-white">Cuotas pendientes ({clientInsts.length})</p>
+                    {clientInsts.map((inst) => (
+                      <div
+                        key={inst.id}
+                        className="flex items-center justify-between rounded-[12px] border border-[#1e293b] bg-[#090b10] px-3 py-2.5"
+                      >
+                        <div>
+                          <p className="font-bold text-white">
+                            Cuota {inst.installmentNumber}/{inst.totalInstallments}
+                          </p>
+                          <p className="text-[11px] text-[#94a3b8]">Vence {formatShortDate(inst.dueDate)}</p>
+                        </div>
+                        <div className="text-right">
+                          <p className="font-extrabold text-rose-300">{formatUsdCents(inst.remainingUsdCents)}</p>
+                          <Badge tone={inst.dueDate < today ? 'danger' : 'warning'}>
+                            {inst.dueDate < today ? 'Vencida' : 'Pendiente'}
+                          </Badge>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {selected.legacyAccount && selected.legacyAccount.currentDebt > 0 && (
+                  <div className="flex items-center justify-between rounded-[12px] border border-[#1e293b] bg-[#090b10] px-3 py-2.5">
+                    <div>
+                      <p className="font-bold text-white">Fiado anterior</p>
+                      <p className="text-[11px] text-[#94a3b8]">
+                        Vence {formatShortDate(selected.legacyAccount.paymentDueDate)}
+                      </p>
+                    </div>
+                    <p className="font-extrabold text-amber-300">{formatMoney(selected.legacyAccount.currentDebt)}</p>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2.5 pt-2">
+                  {onCobrar && (
+                    <Button
+                      variant="primary"
+                      onClick={() => {
+                        setSelectedClientUid(null);
+                        onCobrar();
+                      }}
+                      className="min-h-[48px] w-full rounded-[14px]"
+                    >
+                      <DollarSign className="h-4 w-4" />
+                      <span>Cobrar</span>
+                    </Button>
+                  )}
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      if (selected.legacyAccount) {
+                        handleSendWhatsApp(selected.legacyAccount);
+                      } else {
+                        handleOpenWhatsAppDirect(selected);
+                      }
+                    }}
+                    className="min-h-[48px] w-full rounded-[14px]"
+                  >
+                    <MessageCircle className="h-4 w-4 text-emerald-400" />
+                    <span>WhatsApp</span>
+                  </Button>
+                </div>
+              </div>
+            )}
+          </BottomSheet>
+        );
+      })()}
     </div>
   );
 };
