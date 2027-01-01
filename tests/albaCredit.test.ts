@@ -1058,9 +1058,23 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     expect(plan2.totalFinancedCents).toBe(118000);
     expect(plan2.installments.map((i) => i.amountUsdCents)).toEqual([59000, 59000]);
 
-    // 3. 3 cuotas -> 45 days (every 15 days)
-    const due3 = generateQuincenalDueDates('2027-01-01', 3, 15);
-    expect(due3).toEqual(['2027-01-16', '2027-01-31', '2027-02-15']);
+    // 3. 3 cuotas calendar rule:
+    // 3a. start=2027-01-01 -> d1=2027-01-16, d2=2027-01-31, d3=2027-02-15 (already next month -> kept)
+    const due3AlreadyNext = generateQuincenalDueDates('2027-01-01', 3, 15);
+    expect(due3AlreadyNext).toEqual(['2027-01-16', '2027-01-31', '2027-02-15']);
+    // 3b. start=2027-01-10 -> d1=2027-01-25, d2=2027-02-09, start+45d=2027-02-24 (same month as d2!) -> moves to 2027-03-01
+    const due3MovedNextMonth = generateQuincenalDueDates('2027-01-10', 3, 15);
+    expect(due3MovedNextMonth).toEqual(['2027-01-25', '2027-02-09', '2027-03-01']);
+
+    // Mora on 3rd installment counts from its adjusted next-month due date (2027-03-01), NOT day 45 (2027-02-24)
+    const moraBeforeAdjustedDue = computeInstallmentLateFeeCents({
+      overdueInstallmentRemainingCents: 10000,
+      dueDateIso: due3MovedNextMonth[2],
+      todayIso: '2027-02-28',
+      lateFeeRatePer15DaysBps: 75,
+    });
+    expect(moraBeforeAdjustedDue.lateFeeCents).toBe(0);
+    expect(moraBeforeAdjustedDue.periods).toBe(0);
 
     // 4. High monthly inflation (>10%) adds +5 percentage points (+500 bps) to all tiers
     const highInfRule = { ...SIMULATION_DEFAULT_RULE_VERSION, bcvMonthlyInflationRate: 0.12 };

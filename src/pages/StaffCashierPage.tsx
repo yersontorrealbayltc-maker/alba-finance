@@ -283,7 +283,6 @@ export const StaffCashierPage: React.FC = () => {
     ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
     dueDates: regDueDates,
   });
-  const regFinalDueDate = regDueDates[regDueDates.length - 1] || addDaysIso(today, regInstallments * 15);
 
   const handleOpenShift = async () => {
     if (!online) {
@@ -720,9 +719,23 @@ export const StaffCashierPage: React.FC = () => {
                             {formatMoney((regCreditPreview.installments[0]?.amountUsdCents || 0) / 100)} × {regInstallments}
                           </strong>
                         </div>
-                        <div className="flex justify-between">
-                          <span className="text-[#94a3b8]">Fecha de vencimiento final</span>
-                          <strong className="text-white">{formatShortDate(regFinalDueDate)}</strong>
+                        <div className="space-y-1 border-t border-[#1e293b] pt-2">
+                          <p className="text-[11px] font-bold text-[#94a3b8]">Fechas de vencimiento:</p>
+                          {regCreditPreview.installments.map((inst) => (
+                            <div key={inst.installmentNumber} className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-slate-300">
+                                Cuota {inst.installmentNumber}
+                                {inst.installmentNumber === 3 && (
+                                  <span className="ml-1.5 rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-bold text-orange-300">
+                                    Mes siguiente
+                                  </span>
+                                )}
+                              </span>
+                              <span className="font-bold text-white">
+                                {formatShortDate(inst.dueDate)} · {formatMoney(inst.amountUsdCents / 100)}
+                              </span>
+                            </div>
+                          ))}
                         </div>
                       </div>
 

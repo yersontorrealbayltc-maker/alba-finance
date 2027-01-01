@@ -791,6 +791,25 @@ export const ClientCreditHub: React.FC = () => {
                         </span>
                       )}
                     </div>
+                    {contractInsts.length > 0 && (
+                      <div className="space-y-1 rounded-xl border border-[#1e293b]/80 bg-[#0f172a]/70 p-2 text-[11px] tabular-nums">
+                        {contractInsts.map((inst) => (
+                          <div key={inst.id} className="flex items-center justify-between gap-2">
+                            <span className="text-[#94a3b8]">
+                              Cuota {inst.installmentNumber}
+                              {inst.installmentNumber === 3 && (
+                                <span className="ml-1 rounded bg-orange-500/20 px-1 py-0.5 text-[9px] font-bold text-orange-300">
+                                  Mes sig.
+                                </span>
+                              )}
+                            </span>
+                            <span className="font-bold text-white">
+                              {formatShortDate(inst.dueDate)} · {formatUsdCents(inst.remainingUsdCents)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {overdueMoraCents > 0 && (
                       <p className="text-[11px] font-semibold text-rose-300 tabular-nums">
                         Mora acumulada sobre cuota vencida (c/15d): +{formatUsdCents(overdueMoraCents)}

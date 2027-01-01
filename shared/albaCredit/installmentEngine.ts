@@ -15,7 +15,12 @@ export function addDaysToIsoDate(isoDate: string, days: number): string {
 }
 
 /**
- * Generates due dates every 15 days (1 cuota = 15d, 2 cuotas = 30d, 3 cuotas = 45d).
+ * Generates due dates every 15 days with the calendar rule for 3 installments:
+ * - 1 cuota:  [start + 15d]
+ * - 2 cuotas: [start + 15d, start + 30d]
+ * - 3 cuotas: [start + 15d, start + 30d, d3] where if (start + 45d) falls in the SAME
+ *   calendar month as the 2nd installment, d3 moves to day 1 of the next calendar month;
+ *   if it already falls in the next month, it is kept as-is.
  */
 export function generateQuincenalDueDates(
   startDateIso: string,
@@ -23,11 +28,18 @@ export function generateQuincenalDueDates(
   intervalDays = 15
 ): string[] {
   const count = Math.max(1, Math.min(3, Math.round(installmentCount)));
-  const dates: string[] = [];
-  for (let i = 1; i <= count; i += 1) {
-    dates.push(addDaysToIsoDate(startDateIso, i * intervalDays));
+  const d1 = addDaysToIsoDate(startDateIso, intervalDays);
+  if (count === 1) return [d1];
+  const d2 = addDaysToIsoDate(startDateIso, intervalDays * 2);
+  if (count === 2) return [d1, d2];
+  const d3Candidate = addDaysToIsoDate(startDateIso, intervalDays * 3);
+  if (d3Candidate.slice(0, 7) === d2.slice(0, 7)) {
+    const [y, m] = d2.slice(0, 7).split('-').map(Number);
+    const nextMonthFirst = new Date(Date.UTC(y, m, 1)); // m is 1-based -> 1st of next month
+    const d3Adjusted = `${nextMonthFirst.getUTCFullYear()}-${String(nextMonthFirst.getUTCMonth() + 1).padStart(2, '0')}-01`;
+    return [d1, d2, d3Adjusted];
   }
-  return dates;
+  return [d1, d2, d3Candidate];
 }
 
 /**

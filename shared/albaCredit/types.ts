@@ -140,7 +140,8 @@ export interface CreditContract {
   remainingUsdCents: number;
   installmentCount: number; // 1..3
   fecha_inicio?: string; // YYYY-MM-DD
-  fecha_vencimiento?: string; // fecha_inicio + cuotas * 15 días
+  fecha_vencimiento?: string; // Última fecha de vencimiento
+  fechas_vencimiento?: string[]; // Array con fecha de vencimiento de cada cuota (3ª en mes siguiente)
   recargo_porcentaje?: number; // e.g. 10, 18, 26
   bcvMonthlyInflationApplied?: number;
   bcvPolicySnapshot: string;

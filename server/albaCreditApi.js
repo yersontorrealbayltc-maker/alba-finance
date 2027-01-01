@@ -246,7 +246,18 @@ function addDaysIso(isoDate, days) {
 
 function generateQuincenalDueDates(startDateIso, count, intervalDays = 15) {
   const n = Math.max(1, Math.min(3, Math.round(count)));
-  return Array.from({ length: n }, (_, i) => addDaysIso(startDateIso, (i + 1) * intervalDays));
+  const d1 = addDaysIso(startDateIso, intervalDays);
+  if (n === 1) return [d1];
+  const d2 = addDaysIso(startDateIso, intervalDays * 2);
+  if (n === 2) return [d1, d2];
+  const d3Candidate = addDaysIso(startDateIso, intervalDays * 3);
+  if (d3Candidate.slice(0, 7) === d2.slice(0, 7)) {
+    const [y, m] = d2.slice(0, 7).split('-').map(Number);
+    const nextMonthFirst = new Date(Date.UTC(y, m, 1));
+    const d3Adjusted = `${nextMonthFirst.getUTCFullYear()}-${String(nextMonthFirst.getUTCMonth() + 1).padStart(2, '0')}-01`;
+    return [d1, d2, d3Adjusted];
+  }
+  return [d1, d2, d3Candidate];
 }
 
 function computeInstallmentSurchargeBps(installmentCount, rules = {}) {
@@ -842,7 +853,8 @@ export function createAlbaCreditRouter(options = {}) {
           return { installmentNumber: idx + 1, dueDate, dueMonth, amountUsdCents: amt };
         });
 
-        const fechaVencimiento = planned[planned.length - 1]?.dueDate || addDaysIso(fechaInicio, count * intervalDays);
+        const fechasVencimiento = planned.map((p) => p.dueDate);
+        const fechaVencimiento = fechasVencimiento[fechasVencimiento.length - 1] || addDaysIso(fechaInicio, count * intervalDays);
         const recargoPorcentaje = Math.round((feeBps / 100) * 100) / 100;
 
         const contract = {
@@ -860,6 +872,7 @@ export function createAlbaCreditRouter(options = {}) {
           monto_cuota: Number(((amounts[0] || 0) / 100).toFixed(2)),
           fecha_inicio: fechaInicio,
           fecha_vencimiento: fechaVencimiento,
+          fechas_vencimiento: fechasVencimiento,
           bcvMonthlyInflationApplied: surchargeInfo.monthlyInflationRate,
           tierId: profile.tierId,
           ruleVersionId: rules.versionId,
@@ -892,12 +905,13 @@ export function createAlbaCreditRouter(options = {}) {
           bcvMonthlyInflationRate: surchargeInfo.monthlyInflationRate,
           fechaInicio,
           fechaVencimiento,
+          fechas_vencimiento: fechasVencimiento,
           actorUid: req.albaAuth.uid,
           actorEmail: req.albaAuth.email || '',
           createdAt: now,
         });
         console.log(
-          `[AlbaCredit][Recargo] contract=${contractId} principal=${netPrincipalCents}c cuotas=${count} recargo=${recargoPorcentaje}% inflacionBCV=${(surchargeInfo.monthlyInflationRate * 100).toFixed(1)}% total=${totalFinancedCents}c vence=${fechaVencimiento}`
+          `[AlbaCredit][Recargo] contract=${contractId} principal=${netPrincipalCents}c cuotas=${count} recargo=${recargoPorcentaje}% inflacionBCV=${(surchargeInfo.monthlyInflationRate * 100).toFixed(1)}% total=${totalFinancedCents}c fechas=[${fechasVencimiento.join(',')}]`
         );
         if (bonusAppliedCents > 0) {
           tx.set(adminDb.collection('finance_double_ledger').doc(`LED_BONO_${contractId}`), {

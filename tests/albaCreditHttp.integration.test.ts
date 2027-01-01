@@ -272,8 +272,11 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     expect(created.contract.recargo_porcentaje).toBe(26);
     expect(created.contract.cuotas).toBe(3);
     expect(created.contract.fecha_vencimiento).toBe('2027-01-30');
+    expect(created.contract.fechas_vencimiento).toEqual(['2027-01-10', '2027-01-20', '2027-01-30']);
     expect(created.installments).toHaveLength(3);
-    expect(adminDb._store.get('audit_logs')?.get(`AUD_RECARGO_${created.contract.id}`)).toBeTruthy();
+    const auditRecargo = adminDb._store.get('audit_logs')?.get(`AUD_RECARGO_${created.contract.id}`);
+    expect(auditRecargo).toBeTruthy();
+    expect(auditRecargo?.fechas_vencimiento).toEqual(['2027-01-10', '2027-01-20', '2027-01-30']);
 
     // 4. Attempting a 4th installment in 2027-01 fails with 400
     const fourthRes = await fetch(`${baseUrl}/contracts`, {
