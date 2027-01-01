@@ -758,7 +758,7 @@ export const AdminFinancePage: React.FC = () => {
         {/* MODULE 10: CONFIGURACIÓN */}
         {activeMod === 'configuracion' && (
           <div className="animate-alba-tab">
-            <OwnerConfigModule creditConfig={creditConfig} />
+            <OwnerConfigModule creditConfig={creditConfig} onOpenBanks={() => setActiveMod('pagos')} />
           </div>
         )}
       </main>

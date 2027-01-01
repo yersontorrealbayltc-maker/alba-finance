@@ -132,4 +132,55 @@ export const albaCreditApi = {
       body: JSON.stringify({ rows }),
     });
   },
+
+  getBonusBudgetStatus() {
+    return apiRequest<{
+      month: string;
+      prevMonthIncomeCents: number;
+      budgetPercent: number;
+      monthlyBudgetCents: number;
+      usedThisMonthCents: number;
+      remainingBudgetCents: number;
+      budgetExhausted: boolean;
+    }>('/bonus/budget-status');
+  },
+
+  submitCreditRequest(payload: {
+    serviceModality: 'sesion' | 'semana' | 'mensualidad';
+    servicePeriodKey: string;
+    installmentCount: number;
+    dueDates: string[];
+    estimatedTotalUsdCents: number;
+    bonusReservedCents?: number;
+  }) {
+    return apiRequest<{ id: string; bonusReservedCents: number; budgetExhausted?: boolean }>('/credit-requests', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  rejectCreditRequest(requestId: string, reason: string) {
+    return apiRequest<{ status: string }>(`/credit-requests/${encodeURIComponent(requestId)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  },
+
+  recordCashSale(payload: {
+    customerId: string;
+    serviceName: string;
+    amountUsdCents: number;
+    paymentMethod: string;
+  }) {
+    return apiRequest<{
+      receiptId: string;
+      pointsEarned: number;
+      tierId: string;
+      upgraded: boolean;
+      bonusBalanceCents: number;
+    }>('/sales/cash', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
 };

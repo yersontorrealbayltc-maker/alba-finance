@@ -129,12 +129,26 @@ export const ClientCreditHub: React.FC = () => {
   // First-time tutorial
   const [coachOpen, setCoachOpen] = useState(false);
 
+  // Rule 1B-A Protection 2: Gym monthly bonus budget status
+  const [bonusBudget, setBonusBudget] = useState<{
+    remainingBudgetCents: number;
+    budgetExhausted: boolean;
+  } | null>(null);
+
+  // Rule 1B-G: One-time level-up medal + confetti celebration
+  const [levelUpTier, setLevelUpTier] = useState<string | null>(null);
+  const [animatedSimTotal, setAnimatedSimTotal] = useState<number>(0);
+
   useEffect(() => {
     if (!firebaseUser) return;
     const key = `alba_tutorial_seen_client_${firebaseUser.uid}`;
     if (!localStorage.getItem(key)) {
       setCoachOpen(true);
     }
+    albaCreditApi
+      .getBonusBudgetStatus()
+      .then((b) => setBonusBudget({ remainingBudgetCents: b.remainingBudgetCents, budgetExhausted: b.budgetExhausted }))
+      .catch(() => {});
   }, [firebaseUser]);
 
   const finishCoach = () => {
@@ -314,6 +328,7 @@ export const ClientCreditHub: React.FC = () => {
     amountCents: simCashPriceCents,
     availableBonusCents,
     maxCoveragePercent: ruleVersion.bonusMaxCoveragePercent ?? 50,
+    monthlyBudgetRemainingCents: bonusBudget ? bonusBudget.remainingBudgetCents : null,
   });
   const effectiveSimBonusCents = Math.min(simBonusCents, simBonusCap.maxUsableCents);
 
@@ -331,6 +346,42 @@ export const ClientCreditHub: React.FC = () => {
       return null;
     }
   })();
+
+  // Rule 1B-G: 300ms animated count-down when adjusting Gift Bonus
+  const targetSimTotal = simPreview?.totalFinancedCents ?? 0;
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      setAnimatedSimTotal(targetSimTotal);
+      return;
+    }
+    const startVal = animatedSimTotal || targetSimTotal;
+    const diff = targetSimTotal - startVal;
+    if (diff === 0) {
+      setAnimatedSimTotal(targetSimTotal);
+      return;
+    }
+    const duration = 300;
+    const startTime = performance.now();
+    let raf = 0;
+    const step = (now: number) => {
+      const t = Math.min(1, (now - startTime) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      setAnimatedSimTotal(Math.round(startVal + diff * eased));
+      if (t < 1) raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [targetSimTotal]);
+
+  // Rule 1B-G: One-time level-up medal + confetti celebration
+  useEffect(() => {
+    if (!firebaseUser || !creditProfile || currentTierId === 'bronce') return;
+    const key = `alba_tier_celebrated_${firebaseUser.uid}_${currentTierId}`;
+    if (!localStorage.getItem(key)) {
+      localStorage.setItem(key, '1');
+      setLevelUpTier(activeTierRule.label);
+    }
+  }, [firebaseUser, creditProfile, currentTierId, activeTierRule.label]);
 
   const openPayWith = (ids: string[]) => {
     setPaySelectedIds(ids);
@@ -361,24 +412,25 @@ export const ClientCreditHub: React.FC = () => {
     }
     setSimSubmitting(true);
     try {
-      await addDoc(collection(db, 'credit_requests'), {
-        customerId: firebaseUser.uid,
-        customerName: profile.fullName,
+      await albaCreditApi.submitCreditRequest({
         serviceModality: simModality,
         servicePeriodKey: computePeriodKey(simModality),
         installmentCount: simCount,
         dueDates: activeSimDates,
         estimatedTotalUsdCents: simPreview.totalFinancedCents,
         bonusReservedCents: effectiveSimBonusCents,
-        status: 'pendiente',
-        createdAt: new Date().toISOString(),
       });
       setSimOpen(false);
       setSimStep(0);
       setSimBonusCents(0);
       setSimSelectedDays([]);
       setSimAcceptedTerms(false);
-      toast.success('Solicitud enviada (En revisión)', 'El dueño revisará tu solicitud y te avisaremos en la campana.');
+      toast.success(
+        'Solicitud enviada (En revisión)',
+        effectiveSimBonusCents > 0
+          ? `Tu bono de ${formatUsdCents(effectiveSimBonusCents)} quedó reservado. Si se rechaza, vuelve a tu cuenta automáticamente.`
+          : 'El dueño revisará tu solicitud y te avisaremos en la campana.'
+      );
       setTab('credito');
       setCreditSubTab('contratos');
       setContractFilter('solicitudes');
@@ -1134,6 +1186,12 @@ export const ClientCreditHub: React.FC = () => {
                 </div>
               )}
 
+              {simBonusCap.budgetExhausted && availableBonusCents > 0 && (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  El presupuesto mensual de bonos del gimnasio se agotó este mes. <strong>Tu saldo de {formatUsdCents(availableBonusCents)} se conserva íntegro para el mes siguiente.</strong>
+                </div>
+              )}
+
               <div className="grid grid-cols-3 gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 tabular-nums transition-all duration-300">
                 <div>
                   <p className="text-[#94a3b8]">Precio</p>
@@ -1148,7 +1206,7 @@ export const ClientCreditHub: React.FC = () => {
                 </div>
                 <div>
                   <p className="text-[#94a3b8]">Total</p>
-                  <p className="font-extrabold text-orange-400">{formatUsdCents(simPreview.totalFinancedCents)}</p>
+                  <p className="font-extrabold text-orange-400">{formatUsdCents(animatedSimTotal || simPreview.totalFinancedCents)}</p>
                 </div>
               </div>
               <div className="space-y-1 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3 tabular-nums">
@@ -1282,6 +1340,38 @@ export const ClientCreditHub: React.FC = () => {
           />
           <Button variant="primary" loading={extSending} onClick={handleRequestExtension} className="w-full">
             Enviar solicitud de prórroga
+          </Button>
+        </div>
+      </Modal>
+
+      {/* Rule 1B-G: One-time Level-Up Medal + Confetti celebration */}
+      <Modal
+        open={levelUpTier !== null}
+        onClose={() => setLevelUpTier(null)}
+        title={`¡Subiste a nivel ${levelUpTier || ''}!`}
+      >
+        <div className="relative overflow-hidden py-4 text-center">
+          <div className="pointer-events-none absolute inset-0 flex justify-around opacity-80" aria-hidden="true">
+            {['🎉', '✨', '🏅', '🎊', '✨'].map((icon, idx) => (
+              <span
+                key={idx}
+                className="animate-bounce text-xl"
+                style={{ animationDelay: `${idx * 90}ms`, animationIterationCount: 2 }}
+              >
+                {icon}
+              </span>
+            ))}
+          </div>
+          <div className="mx-auto mb-3 flex h-16 w-16 items-center justify-center rounded-full border-2 border-amber-400 bg-gradient-to-br from-[#f97316] to-amber-500 text-3xl shadow-lg shadow-orange-500/30">
+            🏅
+          </div>
+          <h3 className="text-lg font-extrabold text-white">¡Felicidades por tu constancia!</h3>
+          <p className="mt-1.5 text-xs text-slate-300">
+            Alcanzaste el nivel <strong className="text-amber-300">{levelUpTier}</strong>. Tu 🎁 Bono de regalo disponible ahora es{' '}
+            <strong className="text-emerald-300">{formatUsdCents(availableBonusCents)}</strong>.
+          </p>
+          <Button variant="primary" className="mt-5 w-full" onClick={() => setLevelUpTier(null)}>
+            ¡Entendido!
           </Button>
         </div>
       </Modal>

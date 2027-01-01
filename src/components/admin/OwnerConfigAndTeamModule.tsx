@@ -139,7 +139,10 @@ export const OwnerTeamModule: React.FC<{ users: UserProfile[]; auditLogs: AuditL
   );
 };
 
-export const OwnerConfigModule: React.FC<{ creditConfig: GymCreditConfig }> = ({ creditConfig }) => {
+export const OwnerConfigModule: React.FC<{
+  creditConfig: GymCreditConfig;
+  onOpenBanks?: () => void;
+}> = ({ creditConfig, onOpenBanks }) => {
   const { firebaseUser } = useAuth();
   const toast = useToast();
 
@@ -344,6 +347,21 @@ export const OwnerConfigModule: React.FC<{ creditConfig: GymCreditConfig }> = ({
             <p className="mt-1 text-lg font-extrabold text-white">$324.00 reales (90%)</p>
           </div>
         </div>
+      </Card>
+
+      {/* Rule 1B-E: Acceso directo Configuración -> Bancos */}
+      <Card className="flex flex-wrap items-center justify-between gap-3 lg:col-span-2">
+        <div>
+          <h3 className="text-sm font-extrabold text-white">🏦 Bancos y Pago Móvil</h3>
+          <p className="text-xs text-[#94a3b8]">
+            Administra cuentas receptoras (Agregar, Editar, Activar/Desactivar y Ver como cliente) en Pagos y conciliación → Cuentas.
+          </p>
+        </div>
+        {onOpenBanks && (
+          <Button variant="secondary" size="sm" onClick={onOpenBanks}>
+            Ir a Cuentas bancarias
+          </Button>
+        )}
       </Card>
     </div>
   );

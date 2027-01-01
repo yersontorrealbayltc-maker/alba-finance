@@ -564,4 +564,58 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     expect(quote.nextRate).toBe(54.0);
     expect(quote.nextEffectiveDate).toBe('2027-01-05');
   });
+
+  it('Regla 1B-A y 1B-D: reserva y devuelve bono en /credit-requests, consulta presupuesto mensual y otorga puntos en /sales/cash', async () => {
+    // 1. Monthly gym bonus budget status
+    const budget = await fetch(`${baseUrl}/bonus/budget-status`, {
+      headers: { Authorization: 'Bearer client-token' },
+    }).then((r) => r.json());
+    expect(budget.monthlyBudgetCents).toBeGreaterThan(0);
+    expect(typeof budget.remainingBudgetCents).toBe('number');
+
+    // 2. Client submits credit request reserving $3.00 (300c) bonus
+    const reqRes = await fetch(`${baseUrl}/credit-requests`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceModality: 'mensualidad',
+        servicePeriodKey: 'MES-2027-03',
+        installmentCount: 2,
+        dueDates: ['2027-03-10', '2027-03-25'],
+        estimatedTotalUsdCents: 1800,
+        bonusReservedCents: 300,
+      }),
+    });
+    expect(reqRes.status).toBe(201);
+    const createdReq = await reqRes.json();
+    expect(createdReq.bonusReservedCents).toBe(300);
+
+    const profileAfterReserve = adminDb._store.get('credit_profiles')?.get('client-1');
+    expect(profileAfterReserve?.bonusReservedCents).toBe(300);
+
+    // 3. Owner rejects request -> reserved bonus is atomically returned to 0
+    const rejRes = await fetch(`${baseUrl}/credit-requests/${createdReq.id}/reject`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Cliente decidió pagar de contado' }),
+    });
+    expect(rejRes.status).toBe(200);
+    const profileAfterReject = adminDb._store.get('credit_profiles')?.get('client-1');
+    expect(profileAfterReject?.bonusReservedCents).toBe(0);
+
+    // 4. Cash sale ("venta de contado") awards 1 pt per $1 real cash paid
+    const cashRes = await fetch(`${baseUrl}/sales/cash`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerId: 'client-1',
+        serviceName: 'Mensualidad',
+        amountUsdCents: 1800,
+        paymentMethod: 'efectivo',
+      }),
+    });
+    expect(cashRes.status).toBe(201);
+    const cashBody = await cashRes.json();
+    expect(cashBody.pointsEarned).toBe(18);
+  });
 });

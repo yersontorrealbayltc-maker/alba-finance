@@ -298,20 +298,20 @@ export const StaffCashierPage: React.FC = () => {
     setRegBusy(true);
     try {
       if (regMode === 'contado') {
-        await addDoc(collection(db, 'fiado_payments'), {
+        const sale = await albaCreditApi.recordCashSale({
           customerId: regCustomer.uid,
-          customerName: regCustomer.fullName,
-          amount: activeService.priceUsd,
+          serviceName: activeService.name,
+          amountUsdCents: Math.round(activeService.priceUsd * 100),
           paymentMethod: regMethod,
-          receivedBy: firebaseUser.uid,
-          receivedByEmail: firebaseUser.email || '',
-          receiptId: `POS-${Date.now().toString(36).toUpperCase()}`,
-          notes: `Venta de contado: ${activeService.name}`,
-          createdAt: new Date().toISOString(),
         });
         setTodayOps((prev) => [{ id: String(Date.now()), label: `Contado · ${regCustomer.fullName} (${activeService.name})`, amount: activeService.priceUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
         setLastReceipt({ customerName: regCustomer.fullName, phone: regCustomer.phone, summary: `Venta de contado: ${activeService.name}`, amount: activeService.priceUsd });
-        toast.success('Venta de contado registrada');
+        toast.success(
+          'Venta de contado registrada',
+          sale.upgraded
+            ? `+${sale.pointsEarned} pts · ¡Cliente subió a ${sale.tierId.toUpperCase()}!`
+            : `+${sale.pointsEarned} pts acreditados automáticamente.`
+        );
       } else if (regMode === 'credito') {
         const assignment = assignInstallmentMonthAndDays({
           todayIso: today,

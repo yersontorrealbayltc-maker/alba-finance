@@ -101,13 +101,8 @@ export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensi
     }
     setBusyId(req.id);
     try {
-      await updateDoc(doc(db, 'credit_requests', req.id), {
-        status: 'rechazada',
-        rejectionReason: reason,
-        reviewedBy: firebaseUser.uid,
-        reviewedAt: new Date().toISOString(),
-      });
-      toast.info('Solicitud rechazada (el bono reservado queda intacto para el cliente)');
+      await albaCreditApi.rejectCreditRequest(req.id, reason);
+      toast.info('Solicitud rechazada y bono reservado devuelto al cliente');
     } catch (err) {
       toast.error('No se pudo rechazar', err instanceof Error ? err.message : '');
     } finally {

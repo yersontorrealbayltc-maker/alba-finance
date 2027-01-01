@@ -558,7 +558,9 @@ export function createAlbaCreditRouter(options = {}) {
           });
         }
         const nextBonusBal = Math.max(0, curBonus - bonusAppliedCents);
+        const nextReserved = Math.max(0, Number(profile.bonusReservedCents || 0) - bonusAppliedCents);
         profile.bonusBalanceCents = nextBonusBal;
+        profile.bonusReservedCents = nextReserved;
         if (nextBonusBal === 0 && !profile.bonusDepletedAt) {
           profile.bonusDepletedAt = now;
         }
@@ -590,7 +592,7 @@ export function createAlbaCreditRouter(options = {}) {
         const updatedProfile = {
           ...profile,
           usedCreditCents: nextUsed,
-          availableCreditCents: Math.max(0, profile.creditLimitCents - nextUsed),
+          availableCreditCents: Math.max(0, nextBonusBal - nextReserved),
           lastReviewedAt: now,
         };
         tx.set(profileRef, updatedProfile);
@@ -1525,6 +1527,352 @@ export function createAlbaCreditRouter(options = {}) {
       res.status(201).json({ importedCount, suggestedMatches });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Error importando extracto.' });
+    }
+  });
+
+  // 11. Rule 1B-A Protection 2: Gym monthly bonus budget status (10% of previous month's real income)
+  async function computeMonthlyBonusBudget(adminDb, rules) {
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(new Date());
+    const curYm = today.slice(0, 7);
+    const [y, m] = curYm.split('-').map(Number);
+    const prevDate = new Date(Date.UTC(y, m - 2, 1));
+    const prevYm = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, '0')}`;
+
+    const [cfgSnap, ledgerSnap, fiadoPaySnap, contractsSnap] = await Promise.all([
+      adminDb.collection('gym_credit_config').doc('default').get(),
+      adminDb.collection('alba_finance_ledger').get(),
+      adminDb.collection('fiado_payments').get(),
+      adminDb.collection('credit_contracts').get(),
+    ]);
+
+    let prevMonthIncomeCents = 0;
+    ledgerSnap.docs.forEach((d) => {
+      const e = d.data();
+      if (e.type === 'income' && String(e.date || e.createdAt || '').startsWith(prevYm)) {
+        prevMonthIncomeCents += Math.round(Number(e.amount || 0) * 100);
+      }
+    });
+    fiadoPaySnap.docs.forEach((d) => {
+      const p = d.data();
+      if (String(p.createdAt || '').startsWith(prevYm)) {
+        prevMonthIncomeCents += Math.round(Number(p.amount || 0) * 100);
+      }
+    });
+    if (prevMonthIncomeCents <= 0) {
+      const avgIncomeUsd = cfgSnap.exists ? Number(cfgSnap.data().avgMonthlyIncome || 180) : 180;
+      prevMonthIncomeCents = Math.round(avgIncomeUsd * 100);
+    }
+
+    const budgetPct = Number(rules?.monthlyBonusBudgetPercent ?? 10);
+    const monthlyBudgetCents = Math.floor((prevMonthIncomeCents * budgetPct) / 100);
+
+    let usedThisMonthCents = 0;
+    contractsSnap.docs.forEach((d) => {
+      const c = d.data();
+      if (String(c.createdAt || '').startsWith(curYm)) {
+        usedThisMonthCents += Math.max(0, Number(c.bonusAppliedCents || 0));
+      }
+    });
+
+    const remainingBudgetCents = Math.max(0, monthlyBudgetCents - usedThisMonthCents);
+    return {
+      month: curYm,
+      prevMonthIncomeCents,
+      budgetPercent: budgetPct,
+      monthlyBudgetCents,
+      usedThisMonthCents,
+      remainingBudgetCents,
+      budgetExhausted: remainingBudgetCents <= 0,
+    };
+  }
+
+  router.get('/bonus/budget-status', async (_req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const rules = await getActiveRuleVersion(adminDb);
+      const status = await computeMonthlyBonusBudget(adminDb, rules);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error consultando presupuesto de bonos.' });
+    }
+  });
+
+  // 12. Rule 1B-A: Client submits credit request -> backend atomically reserves bonusReservedCents
+  router.post('/credit-requests', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const {
+        serviceModality,
+        servicePeriodKey,
+        installmentCount,
+        dueDates,
+        estimatedTotalUsdCents,
+        bonusReservedCents = 0,
+      } = req.body || {};
+
+      const customerId = req.albaAuth.uid;
+      if (!['sesion', 'semana', 'mensualidad'].includes(serviceModality)) {
+        res.status(400).json({ error: 'Modalidad de servicio inválida.' });
+        return;
+      }
+      if (!Number.isInteger(installmentCount) || installmentCount < 1 || installmentCount > 3) {
+        res.status(400).json({ error: 'El plan debe tener entre 1 y 3 cuotas.' });
+        return;
+      }
+      if (!Array.isArray(dueDates) || dueDates.length !== installmentCount) {
+        res.status(400).json({ error: 'Las fechas de vencimiento no coinciden con las cuotas.' });
+        return;
+      }
+
+      const rules = await getActiveRuleVersion(adminDb);
+      const budget = await computeMonthlyBonusBudget(adminDb, rules);
+      const now = new Date().toISOString();
+
+      const out = await adminDb.runTransaction(async (tx) => {
+        const userSnap = await tx.get(adminDb.collection('users').doc(customerId));
+        const user = userSnap.exists ? userSnap.data() : null;
+        if (!user || user.verificationStatus !== 'aprobado') {
+          throw new Error('Tu identidad (KYC) debe estar aprobada antes de solicitar crédito.');
+        }
+
+        const profileRef = adminDb.collection('credit_profiles').doc(customerId);
+        const profileSnap = await tx.get(profileRef);
+        const baseBonus = rules.tiers.bronce.creditLimitCents;
+        const profile = profileSnap.exists
+          ? profileSnap.data()
+          : {
+              customerId,
+              customerName: user.fullName || req.albaAuth.email,
+              customerEmail: user.email || req.albaAuth.email,
+              tierId: 'bronce',
+              points: 0,
+              creditLimitCents: baseBonus,
+              usedCreditCents: 0,
+              availableCreditCents: baseBonus,
+              bonusBalanceCents: baseBonus,
+              bonusReservedCents: 0,
+              status: 'activo',
+              punctualPayments: 0,
+              latePayments: 0,
+              completedCredits: 0,
+              lastReviewedAt: now,
+            };
+
+        const rawBonus =
+          typeof profile.bonusBalanceCents === 'number' ? profile.bonusBalanceCents : profile.creditLimitCents ?? baseBonus;
+        const curReserved = Math.max(0, Number(profile.bonusReservedCents || 0));
+        const availBonus = Math.max(0, rawBonus - curReserved);
+        const requestedBonus = Math.max(0, Math.round(Number(bonusReservedCents || 0)));
+        const maxBy50 = Math.floor((Math.max(0, Number(estimatedTotalUsdCents || 0)) * (rules.maxBonusCoveragePercent ?? 50)) / 100);
+        const effectiveReserve = Math.min(requestedBonus, availBonus, maxBy50, budget.remainingBudgetCents);
+
+        const reqRef = adminDb.collection('credit_requests').doc();
+        const requestDoc = {
+          customerId,
+          customerName: user.fullName || req.albaAuth.email,
+          serviceModality,
+          servicePeriodKey: String(servicePeriodKey || ''),
+          installmentCount,
+          dueDates,
+          estimatedTotalUsdCents: Math.round(Number(estimatedTotalUsdCents || 0)),
+          bonusReservedCents: effectiveReserve,
+          status: 'pendiente',
+          createdAt: now,
+        };
+        tx.set(reqRef, requestDoc);
+
+        if (effectiveReserve > 0) {
+          tx.set(profileRef, {
+            ...profile,
+            bonusBalanceCents: rawBonus,
+            bonusReservedCents: curReserved + effectiveReserve,
+            availableCreditCents: Math.max(0, rawBonus - (curReserved + effectiveReserve)),
+            lastReviewedAt: now,
+          });
+        }
+
+        return { id: reqRef.id, ...requestDoc, budgetExhausted: requestedBonus > 0 && budget.budgetExhausted };
+      });
+
+      res.status(201).json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error creando solicitud de crédito.' });
+    }
+  });
+
+  // 13. Rule 1B-A: Owner/Staff rejects credit request -> atomically releases bonusReservedCents
+  router.post('/credit-requests/:requestId/reject', async (req, res) => {
+    if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
+      res.status(403).json({ error: 'Permiso denegado.' });
+      return;
+    }
+    const { reason } = req.body || {};
+    if (!reason || String(reason).trim().length < 4) {
+      res.status(400).json({ error: 'Debes indicar un motivo claro para rechazar la solicitud.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { requestId } = req.params;
+      const now = new Date().toISOString();
+
+      await adminDb.runTransaction(async (tx) => {
+        const reqRef = adminDb.collection('credit_requests').doc(requestId);
+        const reqSnap = await tx.get(reqRef);
+        if (!reqSnap.exists) throw new Error('Solicitud no encontrada.');
+        const data = reqSnap.data();
+        if (data.status !== 'pendiente') throw new Error('La solicitud ya fue procesada.');
+
+        const reserved = Math.max(0, Number(data.bonusReservedCents || 0));
+        if (reserved > 0) {
+          const profileRef = adminDb.collection('credit_profiles').doc(data.customerId);
+          const profileSnap = await tx.get(profileRef);
+          if (profileSnap.exists) {
+            const p = profileSnap.data();
+            const nextReserved = Math.max(0, Number(p.bonusReservedCents || 0) - reserved);
+            const rawBonus = typeof p.bonusBalanceCents === 'number' ? p.bonusBalanceCents : p.creditLimitCents ?? 0;
+            tx.update(profileRef, {
+              bonusReservedCents: nextReserved,
+              availableCreditCents: Math.max(0, rawBonus - nextReserved),
+              lastReviewedAt: now,
+            });
+          }
+        }
+
+        tx.update(reqRef, {
+          status: 'rechazada',
+          rejectionReason: String(reason).trim(),
+          reviewedBy: req.albaAuth.uid,
+          reviewedAt: now,
+        });
+
+        tx.set(adminDb.collection('notifications').doc(), {
+          recipientUid: data.customerId,
+          title: 'Solicitud de crédito rechazada',
+          body: `Tu solicitud fue rechazada (${String(reason).trim()}).${reserved > 0 ? ` Tu bono reservado de $${(reserved / 100).toFixed(2)} fue devuelto automáticamente.` : ''}`,
+          category: 'credito_rechazado',
+          read: false,
+          createdAt: now,
+        });
+      });
+
+      res.json({ status: 'rechazada' });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error rechazando solicitud.' });
+    }
+  });
+
+  // 14. Rule 1B-D: Cash sale ("venta de contado") awards 1 pt per $1 real cash paid & auto-recalculates level
+  router.post('/sales/cash', async (req, res) => {
+    if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
+      res.status(403).json({ error: 'Solo personal autorizado puede registrar ventas de contado.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { customerId, serviceName, amountUsdCents, paymentMethod = 'efectivo' } = req.body || {};
+      const cents = Math.round(Number(amountUsdCents || 0));
+      if (!customerId || !Number.isFinite(cents) || cents <= 0) {
+        res.status(400).json({ error: 'Cliente y monto válido son obligatorios.' });
+        return;
+      }
+
+      const rules = await getActiveRuleVersion(adminDb);
+      const now = new Date().toISOString();
+
+      const out = await adminDb.runTransaction(async (tx) => {
+        const userSnap = await tx.get(adminDb.collection('users').doc(customerId));
+        if (!userSnap.exists) throw new Error('Cliente no encontrado.');
+        const user = userSnap.data();
+
+        const profileRef = adminDb.collection('credit_profiles').doc(customerId);
+        const profileSnap = await tx.get(profileRef);
+        const baseBonus = rules.tiers.bronce.creditLimitCents;
+        const profile = profileSnap.exists
+          ? profileSnap.data()
+          : {
+              customerId,
+              customerName: user.fullName || '',
+              customerEmail: user.email || '',
+              tierId: 'bronce',
+              points: 0,
+              creditLimitCents: baseBonus,
+              usedCreditCents: 0,
+              availableCreditCents: baseBonus,
+              bonusBalanceCents: baseBonus,
+              bonusReservedCents: 0,
+              status: 'activo',
+              punctualPayments: 0,
+              latePayments: 0,
+              completedCredits: 0,
+              pointsHistory: [],
+              lastReviewedAt: now,
+            };
+
+        const ptsEarned = Math.floor(cents / 100) * (rules.pointsPerDollarPaid ?? 1);
+        const prevTier = profile.tierId || 'bronce';
+        const draftProfile = {
+          ...profile,
+          points: Math.max(0, Number(profile.points || 0) + ptsEarned),
+          punctualPayments: Number(profile.punctualPayments || 0) + 1,
+          lastReviewedAt: now,
+        };
+        const nextTier = evaluateTierProgression(draftProfile, rules);
+        const TIER_SEQ = ['bronce', 'plata', 'oro', 'platino'];
+        const upgraded = TIER_SEQ.indexOf(nextTier) > TIER_SEQ.indexOf(prevTier);
+        const curBonus =
+          typeof profile.bonusBalanceCents === 'number'
+            ? profile.bonusBalanceCents
+            : profile.creditLimitCents ?? rules.tiers[prevTier]?.creditLimitCents ?? baseBonus;
+        const newTierBonus = rules.tiers[nextTier]?.creditLimitCents ?? curBonus;
+        const nextBonus = upgraded ? Math.max(curBonus, newTierBonus) : curBonus;
+
+        const nextHistory = [
+          ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-19) : []),
+          ...(ptsEarned > 0
+            ? [{ delta: ptsEarned, reason: `Pago de contado (${serviceName || 'Servicio'})`, createdAt: now }]
+            : []),
+        ];
+
+        const receiptId = `POS-${Date.now().toString(36).toUpperCase()}`;
+        tx.set(adminDb.collection('fiado_payments').doc(), {
+          customerId,
+          customerName: user.fullName || '',
+          amount: Number((cents / 100).toFixed(2)),
+          paymentMethod,
+          receivedBy: req.albaAuth.uid,
+          receivedByEmail: req.albaAuth.email,
+          receiptId,
+          notes: `Venta de contado: ${serviceName || 'Servicio'}`,
+          createdAt: now,
+        });
+
+        tx.set(profileRef, {
+          ...draftProfile,
+          tierId: nextTier,
+          creditLimitCents: newTierBonus,
+          bonusBalanceCents: nextBonus,
+          availableCreditCents: Math.max(0, nextBonus - Number(profile.bonusReservedCents || 0)),
+          pointsHistory: nextHistory,
+        });
+
+        if (upgraded) {
+          tx.set(adminDb.collection('notifications').doc(), {
+            recipientUid: customerId,
+            title: `¡Subiste a nivel ${nextTier.toUpperCase()}!`,
+            body: `Por tus pagos puntuales subiste a ${nextTier.toUpperCase()} con bono de regalo de $${(nextBonus / 100).toFixed(2)} USD.`,
+            category: 'subida_nivel',
+            read: false,
+            createdAt: now,
+          });
+        }
+
+        return { receiptId, pointsEarned: ptsEarned, tierId: nextTier, upgraded, bonusBalanceCents: nextBonus };
+      });
+
+      res.status(201).json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error registrando venta de contado.' });
     }
   });
 

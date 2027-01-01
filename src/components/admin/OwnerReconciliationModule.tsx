@@ -46,6 +46,7 @@ export const OwnerReconciliationModule: React.FC = () => {
   const [reverseReason, setReverseReason] = useState('');
 
   // Bank account form
+  const [editingBankId, setEditingBankId] = useState<string | null>(null);
   const [bankName, setBankName] = useState('');
   const [holder, setHolder] = useState('');
   const [taxId, setTaxId] = useState('');
@@ -169,23 +170,29 @@ export const OwnerReconciliationModule: React.FC = () => {
     if (!firebaseUser) return;
     setBusy(true);
     try {
-      await addDoc(collection(db, 'bank_accounts'), {
+      const payload = {
         bankName: bankName.trim(),
         accountHolder: holder.trim(),
         taxOrPersonalId: taxId.trim(),
         accountNumberOrPhone: accNum.trim(),
         accountType: accType,
-        currency: 'VES',
+        currency: 'VES' as const,
         instructions: '',
-        active: true,
         updatedBy: firebaseUser.uid,
         updatedAt: new Date().toISOString(),
-      });
+      };
+      if (editingBankId) {
+        await updateDoc(doc(db, 'bank_accounts', editingBankId), payload);
+        toast.success('Cuenta bancaria actualizada');
+      } else {
+        await addDoc(collection(db, 'bank_accounts'), { ...payload, active: true });
+        toast.success('Cuenta bancaria guardada');
+      }
+      setEditingBankId(null);
       setBankName('');
       setHolder('');
       setTaxId('');
       setAccNum('');
-      toast.success('Cuenta bancaria guardada');
     } catch (err) {
       toast.error('Error guardando cuenta', err instanceof Error ? err.message : '');
     } finally {
@@ -420,9 +427,26 @@ export const OwnerReconciliationModule: React.FC = () => {
                 <option value="corriente">Cuenta Corriente</option>
                 <option value="ahorro">Cuenta Ahorro</option>
               </select>
-              <Button type="submit" variant="primary" loading={busy} className="w-full">
-                Guardar cuenta
-              </Button>
+              <div className="flex gap-2">
+                <Button type="submit" variant="primary" loading={busy} className="flex-1">
+                  {editingBankId ? 'Actualizar cuenta' : 'Guardar cuenta'}
+                </Button>
+                {editingBankId && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => {
+                      setEditingBankId(null);
+                      setBankName('');
+                      setHolder('');
+                      setTaxId('');
+                      setAccNum('');
+                    }}
+                  >
+                    Cancelar
+                  </Button>
+                )}
+              </div>
             </form>
           </Card>
 
@@ -431,8 +455,22 @@ export const OwnerReconciliationModule: React.FC = () => {
               <Card key={b.id} className="text-xs space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <strong className="text-sm text-white">{b.bankName}</strong>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <Badge tone={b.active ? 'success' : 'neutral'}>{b.active ? 'Activa' : 'Inactiva'}</Badge>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setEditingBankId(b.id);
+                        setBankName(b.bankName);
+                        setHolder(b.accountHolder);
+                        setTaxId(b.taxOrPersonalId);
+                        setAccNum(b.accountNumberOrPhone);
+                        setAccType((b.accountType as 'pago_movil' | 'corriente' | 'ahorro') || 'pago_movil');
+                      }}
+                    >
+                      Editar
+                    </Button>
                     <Button
                       size="sm"
                       variant="ghost"
