@@ -1,12 +1,119 @@
 import { computeFeeCents, splitInstallmentsExact } from './money';
-import { getEffectiveFinancingFeeBps } from './levelsEngine';
-import type {
-  CreditContract,
-  CreditInstallment,
-  CreditProfile,
-  CreditRuleVersion,
-  ServiceModality,
+import {
+  INFLACION_MENSUAL_BCV,
+  type CreditContract,
+  type CreditInstallment,
+  type CreditProfile,
+  type CreditRuleVersion,
+  type ServiceModality,
 } from './types';
+
+export function addDaysToIsoDate(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.slice(0, 10).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Generates due dates every 15 days (1 cuota = 15d, 2 cuotas = 30d, 3 cuotas = 45d).
+ */
+export function generateQuincenalDueDates(
+  startDateIso: string,
+  installmentCount: number,
+  intervalDays = 15
+): string[] {
+  const count = Math.max(1, Math.min(3, Math.round(installmentCount)));
+  const dates: string[] = [];
+  for (let i = 1; i <= count; i += 1) {
+    dates.push(addDaysToIsoDate(startDateIso, i * intervalDays));
+  }
+  return dates;
+}
+
+/**
+ * Dynamic simple surcharge by installment count (1/2/3 cuotas every 15 days):
+ *   recargo = recargo_base + inflacion_mensual * factor_cuotas (+5% if inflacion_mensual > 10%)
+ * At default INFLACION_MENSUAL_BCV = 0.037 (3.7%):
+ *   - 1 cuota  (15 días): 6.3% + 3.7%*1 = 10.0% (1000 bps)
+ *   - 2 cuotas (30 días): 10.6% + 3.7%*2 = 18.0% (1800 bps)
+ *   - 3 cuotas (45 días): 14.9% + 3.7%*3 = 26.0% (2600 bps)
+ * Always applied as simple surcharge on principal (never compound interest).
+ */
+export function computeInstallmentSurchargeBps(
+  installmentCount: number,
+  ruleVersion?: Partial<CreditRuleVersion>
+): {
+  feeBps: number;
+  baseBps: number;
+  inflationBps: number;
+  highInflationBoostBps: number;
+  monthlyInflationRate: number;
+} {
+  const k = (installmentCount <= 1 ? 1 : installmentCount === 2 ? 2 : 3) as 1 | 2 | 3;
+  const baseMap = ruleVersion?.installmentFeeBaseBps ?? { 1: 630, 2: 1060, 3: 1490 };
+  const factorMap = ruleVersion?.installmentInflationFactor ?? { 1: 1, 2: 2, 3: 3 };
+  const monthlyInflationRate =
+    typeof ruleVersion?.bcvMonthlyInflationRate === 'number' && Number.isFinite(ruleVersion.bcvMonthlyInflationRate)
+      ? Math.max(0, ruleVersion.bcvMonthlyInflationRate)
+      : INFLACION_MENSUAL_BCV;
+  const highThreshold = ruleVersion?.highInflationThreshold ?? 0.1;
+  const highExtraBps = ruleVersion?.highInflationExtraBps ?? 500;
+
+  const baseBps = baseMap[k] ?? (k === 1 ? 630 : k === 2 ? 1060 : 1490);
+  const factor = factorMap[k] ?? k;
+  const inflationBps = Math.round(monthlyInflationRate * 10000 * factor);
+  const highInflationBoostBps = monthlyInflationRate > highThreshold ? highExtraBps : 0;
+  const feeBps = baseBps + inflationBps + highInflationBoostBps;
+
+  return {
+    feeBps,
+    baseBps,
+    inflationBps,
+    highInflationBoostBps,
+    monthlyInflationRate,
+  };
+}
+
+/**
+ * Mora calculated ONLY on the unpaid overdue installment (never on total contract principal),
+ * accumulating per 15-day period (0.5%–1% per 15 days; default 0.75% = 75 bps), NOT daily.
+ */
+export function computeInstallmentLateFeeCents(params: {
+  overdueInstallmentRemainingCents: number;
+  dueDateIso: string;
+  todayIso: string;
+  lateFeeRatePer15DaysBps?: number;
+  periodDays?: number;
+}): {
+  overdueDays: number;
+  periods: number;
+  appliedLateFeeBps: number;
+  lateFeeCents: number;
+} {
+  const {
+    overdueInstallmentRemainingCents,
+    dueDateIso,
+    todayIso,
+    lateFeeRatePer15DaysBps = 75,
+    periodDays = 15,
+  } = params;
+  if (overdueInstallmentRemainingCents <= 0) {
+    return { overdueDays: 0, periods: 0, appliedLateFeeBps: 0, lateFeeCents: 0 };
+  }
+  const dueMs = Date.parse(`${dueDateIso.slice(0, 10)}T00:00:00Z`);
+  const todayMs = Date.parse(`${todayIso.slice(0, 10)}T00:00:00Z`);
+  if (!Number.isFinite(dueMs) || !Number.isFinite(todayMs)) {
+    return { overdueDays: 0, periods: 0, appliedLateFeeBps: 0, lateFeeCents: 0 };
+  }
+  const overdueDays = Math.floor((todayMs - dueMs) / 86_400_000);
+  if (overdueDays <= 0) {
+    return { overdueDays: 0, periods: 0, appliedLateFeeBps: 0, lateFeeCents: 0 };
+  }
+  const periods = Math.ceil(overdueDays / periodDays);
+  const appliedLateFeeBps = lateFeeRatePer15DaysBps * periods;
+  const lateFeeCents = computeFeeCents(overdueInstallmentRemainingCents, appliedLateFeeBps);
+  return { overdueDays, periods, appliedLateFeeBps, lateFeeCents };
+}
 
 export interface CreditOriginationInput {
   contractId: string;
@@ -143,7 +250,7 @@ export function previewCreditPlan(params: {
   totalFinancedCents: number;
   installments: { installmentNumber: number; dueDate: string; dueMonth: string; amountUsdCents: number }[];
 } {
-  const { cashPriceCents, tierId, installmentCount, ruleVersion, dueDates } = params;
+  const { cashPriceCents, installmentCount, ruleVersion, dueDates } = params;
   if (!Number.isInteger(cashPriceCents) || cashPriceCents <= 0) {
     throw new Error('El precio de contado debe ser mayor a $0.00.');
   }
@@ -158,10 +265,10 @@ export function previewCreditPlan(params: {
   const maxPct = ruleVersion.bonusMaxCoveragePercent ?? 50;
   const maxBonus = Math.floor((cashPriceCents * maxPct) / 100);
   const bonusAppliedCents = Math.max(0, Math.min(maxBonus, Math.round(params.bonusAppliedCents || 0)));
-  // Rule 1B-B: fees are calculated on (price - bonusUsed)
+  // Rule 1B-B: simple surcharge is calculated on (price - bonusUsed), never compound
   const netPrincipalCents = Math.max(1, cashPriceCents - bonusAppliedCents);
 
-  const feeBps = getEffectiveFinancingFeeBps(tierId, ruleVersion);
+  const { feeBps } = computeInstallmentSurchargeBps(installmentCount, ruleVersion);
   const feeCents = computeFeeCents(netPrincipalCents, feeBps);
   const totalFinancedCents = netPrincipalCents + feeCents;
   const amounts = splitInstallmentsExact(totalFinancedCents, installmentCount);

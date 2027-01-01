@@ -232,8 +232,44 @@ async function fetchBcvWithFallback(fallbackDateIso) {
   }
 }
 
+const INFLACION_MENSUAL_BCV = 0.037; // 3.7% mensual BCV (referencia inicial editable)
+
 function computeFeeCents(principalCents, feeBps) {
   return Math.floor((principalCents * feeBps + 5000) / 10000);
+}
+
+function addDaysIso(isoDate, days) {
+  const [y, m, d] = String(isoDate).slice(0, 10).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
+
+function generateQuincenalDueDates(startDateIso, count, intervalDays = 15) {
+  const n = Math.max(1, Math.min(3, Math.round(count)));
+  return Array.from({ length: n }, (_, i) => addDaysIso(startDateIso, (i + 1) * intervalDays));
+}
+
+function computeInstallmentSurchargeBps(installmentCount, rules = {}) {
+  const k = installmentCount <= 1 ? 1 : installmentCount === 2 ? 2 : 3;
+  const baseMap = rules.installmentFeeBaseBps || { 1: 630, 2: 1060, 3: 1490 };
+  const factorMap = rules.installmentInflationFactor || { 1: 1, 2: 2, 3: 3 };
+  const monthlyInflationRate =
+    typeof rules.bcvMonthlyInflationRate === 'number' && Number.isFinite(rules.bcvMonthlyInflationRate)
+      ? Math.max(0, rules.bcvMonthlyInflationRate)
+      : INFLACION_MENSUAL_BCV;
+  const highThreshold = typeof rules.highInflationThreshold === 'number' ? rules.highInflationThreshold : 0.1;
+  const highExtraBps = typeof rules.highInflationExtraBps === 'number' ? rules.highInflationExtraBps : 500;
+  const baseBps = Number(baseMap[k] ?? (k === 1 ? 630 : k === 2 ? 1060 : 1490));
+  const factor = Number(factorMap[k] ?? k);
+  const inflationBps = Math.round(monthlyInflationRate * 10000 * factor);
+  const highInflationBoostBps = monthlyInflationRate > highThreshold ? highExtraBps : 0;
+  return {
+    feeBps: baseBps + inflationBps + highInflationBoostBps,
+    baseBps,
+    inflationBps,
+    highInflationBoostBps,
+    monthlyInflationRate,
+  };
 }
 
 function splitInstallmentsExact(totalCents, count) {
@@ -655,7 +691,8 @@ export function createAlbaCreditRouter(options = {}) {
         serviceModality,
         servicePeriodKey,
         installmentCount,
-        dueDates,
+        cuotas,
+        dueDates: rawDueDates,
         acceptedByCustomerAt,
         idempotencyKey,
       } = req.body || {};
@@ -666,7 +703,7 @@ export function createAlbaCreditRouter(options = {}) {
         mensualidad: 1800,
       };
       const targetCustomerId = String(customerId || '').trim();
-      if (!targetCustomerId || !servicePeriodKey || !Array.isArray(dueDates) || !idempotencyKey) {
+      if (!targetCustomerId || !servicePeriodKey || !idempotencyKey) {
         res.status(400).json({ error: 'Datos incompletos para originar crédito.' });
         return;
       }
@@ -681,8 +718,15 @@ export function createAlbaCreditRouter(options = {}) {
         return;
       }
 
-      const count = Number(installmentCount);
+      const count = Number(installmentCount ?? cuotas);
       const principalCents = AUTHORIZED_TARIFFS_CENTS[serviceModality];
+      const fechaInicio = caracasTodayIso();
+      const intervalDays = Number(rules.installmentIntervalDays || 15);
+      const dueDates =
+        Array.isArray(rawDueDates) && rawDueDates.length > 0
+          ? rawDueDates
+          : generateQuincenalDueDates(fechaInicio, count, intervalDays);
+
       if (!Number.isInteger(count) || count < 1 || count > 3 || dueDates.length !== count) {
         res.status(400).json({ error: 'Máximo 3 cuotas con fechas explícitas YYYY-MM-DD.' });
         return;
@@ -749,10 +793,11 @@ export function createAlbaCreditRouter(options = {}) {
           throw new Error(`El período ${servicePeriodKey} ya fue financiado.`);
         }
 
+        const surchargeInfo = computeInstallmentSurchargeBps(count, rules);
         const feeBps =
           rules.environmentMode === 'produccion' && !rules.financingFeesLegalApproved
             ? 0
-            : rules.tiers[profile.tierId]?.financingFeeBps ?? 0;
+            : surchargeInfo.feeBps;
 
         // Rule 1B-A: Optional Gift Bonus discount (max 50% of purchase, never cash received)
         const curBonus =
@@ -764,7 +809,7 @@ export function createAlbaCreditRouter(options = {}) {
         const requestedBonus = Math.max(0, Math.round(Number(req.body?.bonusAppliedCents || 0)));
         const bonusAppliedCents = Math.min(requestedBonus, curBonus, maxByPurchase);
 
-        // Rule 1B-B: Fees calculated on (price - bonusUsed); NO individual tier limit or global cap block
+        // Rule 1B-B: Simple surcharge calculated on (price - bonusUsed), never compound
         const netPrincipalCents = Math.max(1, principalCents - bonusAppliedCents);
         const feeCents = computeFeeCents(netPrincipalCents, feeBps);
         const totalFinancedCents = netPrincipalCents + feeCents;
@@ -797,6 +842,9 @@ export function createAlbaCreditRouter(options = {}) {
           return { installmentNumber: idx + 1, dueDate, dueMonth, amountUsdCents: amt };
         });
 
+        const fechaVencimiento = planned[planned.length - 1]?.dueDate || addDaysIso(fechaInicio, count * intervalDays);
+        const recargoPorcentaje = Math.round((feeBps / 100) * 100) / 100;
+
         const contract = {
           id: contractId,
           customerId: targetCustomerId,
@@ -805,6 +853,14 @@ export function createAlbaCreditRouter(options = {}) {
           servicePeriodKey,
           cashPriceCents: principalCents,
           bonusAppliedCents,
+          principal: Number((netPrincipalCents / 100).toFixed(2)),
+          cuotas: count,
+          recargo_porcentaje: recargoPorcentaje,
+          monto_total: Number((totalFinancedCents / 100).toFixed(2)),
+          monto_cuota: Number(((amounts[0] || 0) / 100).toFixed(2)),
+          fecha_inicio: fechaInicio,
+          fecha_vencimiento: fechaVencimiento,
+          bcvMonthlyInflationApplied: surchargeInfo.monthlyInflationRate,
           tierId: profile.tierId,
           ruleVersionId: rules.versionId,
           financingFeeBpsApplied: feeBps,
@@ -823,6 +879,26 @@ export function createAlbaCreditRouter(options = {}) {
         };
 
         tx.set(contractRef, contract);
+        tx.set(adminDb.collection('audit_logs').doc(`AUD_RECARGO_${contractId}`), {
+          action: 'CREDIT_SURCHARGE_CALCULATION',
+          contractId,
+          customerId: targetCustomerId,
+          principalCents: netPrincipalCents,
+          cuotas: count,
+          recargoPorcentaje,
+          feeBps,
+          feeCents,
+          totalFinancedCents,
+          bcvMonthlyInflationRate: surchargeInfo.monthlyInflationRate,
+          fechaInicio,
+          fechaVencimiento,
+          actorUid: req.albaAuth.uid,
+          actorEmail: req.albaAuth.email || '',
+          createdAt: now,
+        });
+        console.log(
+          `[AlbaCredit][Recargo] contract=${contractId} principal=${netPrincipalCents}c cuotas=${count} recargo=${recargoPorcentaje}% inflacionBCV=${(surchargeInfo.monthlyInflationRate * 100).toFixed(1)}% total=${totalFinancedCents}c vence=${fechaVencimiento}`
+        );
         if (bonusAppliedCents > 0) {
           tx.set(adminDb.collection('finance_double_ledger').doc(`LED_BONO_${contractId}`), {
             id: `LED_BONO_${contractId}`,

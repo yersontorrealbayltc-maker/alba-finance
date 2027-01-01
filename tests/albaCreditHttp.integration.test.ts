@@ -268,8 +268,12 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     });
     expect(contractRes.status).toBe(201);
     const created = await contractRes.json();
-    expect(created.contract.totalFinancedCents).toBe(2070);
+    expect(created.contract.totalFinancedCents).toBe(2268);
+    expect(created.contract.recargo_porcentaje).toBe(26);
+    expect(created.contract.cuotas).toBe(3);
+    expect(created.contract.fecha_vencimiento).toBe('2027-01-30');
     expect(created.installments).toHaveLength(3);
+    expect(adminDb._store.get('audit_logs')?.get(`AUD_RECARGO_${created.contract.id}`)).toBeTruthy();
 
     // 4. Attempting a 4th installment in 2027-01 fails with 400
     const fourthRes = await fetch(`${baseUrl}/contracts`, {
@@ -361,8 +365,8 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
       if (e.creditAccount === 'CUENTA_POR_COBRAR') arNet -= amt;
     }
     expect(pendingNet).toBe(0);
-    expect(cash).toBe(690);
-    expect(arNet).toBe(1380);
+    expect(cash).toBe(756);
+    expect(arNet).toBe(1512);
 
     // 10. Client CANNOT reverse a payment (403)
     const clientReverse = await fetch(`${baseUrl}/payments/${report.id}/reverse`, {
@@ -372,7 +376,7 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     });
     expect(clientReverse.status).toBe(403);
 
-    // 11. Owner reverses confirmed payment -> compensating ledger restores AR = 2070, cash = 0, notifications written
+    // 11. Owner reverses confirmed payment -> compensating ledger restores AR = 2268, cash = 0, notifications written
     const ownerReverse = await fetch(`${baseUrl}/payments/${report.id}/reverse`, {
       method: 'POST',
       headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
@@ -399,7 +403,7 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
       if (e.creditAccount === 'CUENTA_POR_COBRAR') arAfter -= amt;
     }
     expect(cashAfter).toBe(0);
-    expect(arAfter).toBe(2070);
+    expect(arAfter).toBe(2268);
 
     const notifs = Array.from(adminDb._store.get('notifications')?.values() || []);
     expect(notifs.length).toBeGreaterThanOrEqual(2);

@@ -59,10 +59,20 @@ export interface CreditRuleVersion {
   bonusPointsPlanCompleted?: number; // Default +5 pts
   penaltyPointsLate?: number; // Default -10 pts
   noLateDaysForUpgrade?: number; // Default 90 days
+  // 15-day installment surcharge & inflation adjustment parameters
+  installmentIntervalDays?: number; // Default 15 days
+  bcvMonthlyInflationRate?: number; // Default INFLACION_MENSUAL_BCV (0.037 = 3.7%)
+  highInflationThreshold?: number; // Default 0.10 (10% monthly)
+  highInflationExtraBps?: number; // Default 500 (+5% when inflation > 10%)
+  installmentFeeBaseBps?: { 1: number; 2: number; 3: number }; // Default { 1: 630, 2: 1060, 3: 1490 }
+  installmentInflationFactor?: { 1: number; 2: number; 3: number }; // Default { 1: 1, 2: 2, 3: 3 }
+  lateFeeRatePer15DaysBps?: number; // Default 75 (0.75% per 15-day period on overdue installment only)
   tiers: Record<CreditTierId, CreditTierRule>;
   updatedBy: string;
   updatedAt: string;
 }
+
+export const INFLACION_MENSUAL_BCV = 0.037; // 3.7% mensual BCV (referencia inicial editable)
 
 export interface PointsHistoryEntry {
   delta: number;
@@ -129,6 +139,10 @@ export interface CreditContract {
   paidUsdCents: number;
   remainingUsdCents: number;
   installmentCount: number; // 1..3
+  fecha_inicio?: string; // YYYY-MM-DD
+  fecha_vencimiento?: string; // fecha_inicio + cuotas * 15 días
+  recargo_porcentaje?: number; // e.g. 10, 18, 26
+  bcvMonthlyInflationApplied?: number;
   bcvPolicySnapshot: string;
   contractVersion: string;
   acceptedByCustomerAt: string;
@@ -269,6 +283,13 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
   bonusPointsPlanCompleted: 5,
   penaltyPointsLate: 10,
   noLateDaysForUpgrade: 90,
+  installmentIntervalDays: 15,
+  bcvMonthlyInflationRate: INFLACION_MENSUAL_BCV,
+  highInflationThreshold: 0.1,
+  highInflationExtraBps: 500,
+  installmentFeeBaseBps: { 1: 630, 2: 1060, 3: 1490 }, // -> 10%, 18%, 26% at 3.7% inflation
+  installmentInflationFactor: { 1: 1, 2: 2, 3: 3 },
+  lateFeeRatePer15DaysBps: 75, // 0.75% per 15-day period on overdue installment only
   tiers: {
     bronce: {
       tierId: 'bronce',

@@ -36,7 +36,11 @@ import {
   type ServiceModality,
 } from '../../shared/albaCredit/types';
 import { convertUsdCentsToVesCents, formatUsdCents, formatVesCents } from '../../shared/albaCredit/money';
-import { assignInstallmentMonthAndDays, previewCreditPlan } from '../../shared/albaCredit/installmentEngine';
+import {
+  assignInstallmentMonthAndDays,
+  computeInstallmentLateFeeCents,
+  previewCreditPlan,
+} from '../../shared/albaCredit/installmentEngine';
 import {
   computeMaxUsableBonusCents,
   getEffectiveBonusBalanceCents,
@@ -747,6 +751,23 @@ export const ClientCreditHub: React.FC = () => {
               )}
               {activeContracts.slice(0, 2).map((c) => {
                 const paidPct = c.totalFinancedCents > 0 ? Math.round((c.paidUsdCents / c.totalFinancedCents) * 100) : 0;
+                const contractInsts = installments
+                  .filter((i) => i.contractId === c.id && i.status !== 'pagada' && i.remainingUsdCents > 0)
+                  .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+                const nextDue = contractInsts[0];
+                const finalDueDate =
+                  c.fecha_vencimiento || contractInsts[contractInsts.length - 1]?.dueDate || null;
+                const overdueMoraCents = contractInsts.reduce(
+                  (sum, inst) =>
+                    sum +
+                    computeInstallmentLateFeeCents({
+                      overdueInstallmentRemainingCents: inst.remainingUsdCents,
+                      dueDateIso: inst.dueDate,
+                      todayIso: today,
+                      lateFeeRatePer15DaysBps: ruleVersion.lateFeeRatePer15DaysBps ?? 75,
+                    }).lateFeeCents,
+                  0
+                );
                 return (
                   <button
                     key={c.id}
@@ -758,6 +779,22 @@ export const ClientCreditHub: React.FC = () => {
                       <span className="font-bold text-white">{c.serviceModality.toUpperCase()} · {c.servicePeriodKey}</span>
                       <span className="font-extrabold text-orange-300 tabular-nums">Debes {formatUsdCents(c.remainingUsdCents)}</span>
                     </div>
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-[#94a3b8] tabular-nums">
+                      <span>
+                        Cuotas restantes: <strong className="text-white">{contractInsts.length}/{c.installmentCount}</strong>
+                        {nextDue ? ` · ${formatUsdCents(nextDue.remainingUsdCents)} c/u` : ''}
+                      </span>
+                      {finalDueDate && (
+                        <span>
+                          Vence: <strong className="text-white">{formatShortDate(finalDueDate)}</strong>
+                        </span>
+                      )}
+                    </div>
+                    {overdueMoraCents > 0 && (
+                      <p className="text-[11px] font-semibold text-rose-300 tabular-nums">
+                        Mora acumulada sobre cuota vencida (c/15d): +{formatUsdCents(overdueMoraCents)}
+                      </p>
+                    )}
                     <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
                       <div className="h-full rounded-full bg-emerald-400" style={{ width: `${paidPct}%` }} />
                     </div>

@@ -46,7 +46,11 @@ import { ShiftClosingPanel } from '../components/staff/ShiftClosingPanel';
 import { StaffBankVerificationPanel } from '../components/staff/StaffBankVerificationPanel';
 import { SIMULATION_DEFAULT_RULE_VERSION, type CreditProfile } from '../../shared/albaCredit/types';
 import { computeMaxUsableBonusCents, getEffectiveBonusBalanceCents } from '../../shared/albaCredit/levelsEngine';
-import { assignInstallmentMonthAndDays } from '../../shared/albaCredit/installmentEngine';
+import {
+  computeInstallmentSurchargeBps,
+  generateQuincenalDueDates,
+  previewCreditPlan,
+} from '../../shared/albaCredit/installmentEngine';
 
 type StaffTab = 'inicio' | 'clientes' | 'registrar' | 'cobros' | 'turno';
 type ClientChip = 'todos' | 'al_dia' | 'por_vencer' | 'vencidos' | 'kyc';
@@ -270,6 +274,17 @@ export const StaffCashierPage: React.FC = () => {
   }).maxUsableCents;
   const regBonusAppliedCents = regUseBonus ? regMaxBonusForServiceCents : 0;
 
+  const regDueDates = generateQuincenalDueDates(today, regInstallments, 15);
+  const regCreditPreview = previewCreditPlan({
+    cashPriceCents: Math.round(activeService.priceUsd * 100),
+    bonusAppliedCents: regBonusAppliedCents,
+    tierId: regCreditProfile?.tierId || 'bronce',
+    installmentCount: regInstallments,
+    ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+    dueDates: regDueDates,
+  });
+  const regFinalDueDate = regDueDates[regDueDates.length - 1] || addDaysIso(today, regInstallments * 15);
+
   const handleOpenShift = async () => {
     if (!online) {
       toast.error('Sin conexión', 'No puedes abrir caja sin conexión.');
@@ -321,12 +336,7 @@ export const StaffCashierPage: React.FC = () => {
             : `+${sale.pointsEarned} pts acreditados automáticamente.`
         );
       } else if (regMode === 'credito') {
-        const assignment = assignInstallmentMonthAndDays({
-          todayIso: today,
-          installmentCount: regInstallments,
-          existingActiveInstallments: [],
-        });
-        const dueDates = assignment.suggestedDates;
+        const dueDates = generateQuincenalDueDates(today, regInstallments, 15);
         try {
           await albaCreditApi.originateContract({
             customerId: regCustomer.uid,
@@ -350,14 +360,14 @@ export const StaffCashierPage: React.FC = () => {
             actorEmail: firebaseUser.email || '',
           });
         }
-        const netUsd = Math.max(0, activeService.priceUsd - regBonusAppliedCents / 100);
+        const totalUsd = regCreditPreview.totalFinancedCents / 100;
         setRegUseBonus(false);
-        setTodayOps((prev) => [{ id: String(Date.now()), label: `Crédito · ${regCustomer.fullName} (${activeService.name})`, amount: netUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
+        setTodayOps((prev) => [{ id: String(Date.now()), label: `Crédito · ${regCustomer.fullName} (${activeService.name})`, amount: totalUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
         setLastReceipt({
           customerName: regCustomer.fullName,
           phone: regCustomer.phone,
-          summary: `Crédito ${activeService.name} (${regInstallments} cuota/s${regBonusAppliedCents > 0 ? ` · 🎁 Bono -${formatMoney(regBonusAppliedCents / 100)}` : ''})`,
-          amount: netUsd,
+          summary: `Crédito ${activeService.name} (${regInstallments} cuota/s cada 15d · +${(regCreditPreview.financingFeeBps / 100).toFixed(1)}%${regBonusAppliedCents > 0 ? ` · 🎁 Bono -${formatMoney(regBonusAppliedCents / 100)}` : ''})`,
+          amount: totalUsd,
         });
         toast.success('Venta a crédito registrada');
       } else {
@@ -660,19 +670,60 @@ export const StaffCashierPage: React.FC = () => {
 
                   {regMode === 'credito' && (
                     <div className="space-y-3">
-                      <div className="grid grid-cols-3 gap-2">
-                        {[1, 2, 3].map((n) => (
-                          <button
-                            key={n}
-                            type="button"
-                            onClick={() => setRegInstallments(n)}
-                            className={`min-h-[44px] rounded-xl border text-xs font-bold ${
-                              regInstallments === n ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
-                            }`}
-                          >
-                            {n} cuota{n > 1 ? 's' : ''}
-                          </button>
-                        ))}
+                      <div>
+                        <p className="mb-1.5 text-xs font-semibold text-slate-300">
+                          Número de cuotas (pago cada 15 días)
+                        </p>
+                        <div className="grid grid-cols-3 gap-2">
+                          {[1, 2, 3].map((n) => {
+                            const { feeBps } = computeInstallmentSurchargeBps(n, SIMULATION_DEFAULT_RULE_VERSION);
+                            return (
+                              <button
+                                key={n}
+                                type="button"
+                                onClick={() => setRegInstallments(n)}
+                                className={`min-h-[54px] rounded-xl border px-2 py-2 text-center transition ${
+                                  regInstallments === n
+                                    ? 'border-[#f97316] bg-orange-500/15 text-white'
+                                    : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                                }`}
+                              >
+                                <span className="block text-xs font-extrabold">
+                                  {n} cuota{n > 1 ? 's' : ''}
+                                </span>
+                                <span className="block text-[10px] text-orange-300 tabular-nums">
+                                  {n * 15}d · +{(feeBps / 100).toFixed(1)}%
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Real-time 15-day credit plan breakdown */}
+                      <div className="space-y-1.5 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-xs tabular-nums">
+                        <div className="flex justify-between">
+                          <span className="text-[#94a3b8]">Recargo ({regInstallments * 15} días)</span>
+                          <strong className="text-orange-300">
+                            +{(regCreditPreview.financingFeeBps / 100).toFixed(1)}% ({formatMoney(regCreditPreview.financingFeeCents / 100)})
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[#94a3b8]">Total a pagar</span>
+                          <strong className="text-sm font-extrabold text-white">
+                            {formatMoney(regCreditPreview.totalFinancedCents / 100)}
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[#94a3b8]">Monto de cada cuota</span>
+                          <strong className="text-emerald-300">
+                            {formatMoney((regCreditPreview.installments[0]?.amountUsdCents || 0) / 100)} × {regInstallments}
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[#94a3b8]">Fecha de vencimiento final</span>
+                          <strong className="text-white">{formatShortDate(regFinalDueDate)}</strong>
+                        </div>
                       </div>
 
                       {regCustomer && (

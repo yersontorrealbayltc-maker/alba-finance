@@ -24,6 +24,9 @@ import {
 import {
   applyConfirmedInstallmentPayment,
   assignInstallmentMonthAndDays,
+  computeInstallmentLateFeeCents,
+  computeInstallmentSurchargeBps,
+  generateQuincenalDueDates,
   originateCredit,
   previewCreditPlan,
 } from '../shared/albaCredit/installmentEngine';
@@ -84,17 +87,17 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     expect(1800 + feeCents).toBe(2070);
   });
 
-  it('2. Tres cuotas suman exactamente USD 20.70 ($6.90 cada una)', () => {
+  it('2. Tres cuotas suman exactamente USD 22.68 ($7.56 cada una con recargo 26% a 45 días)', () => {
     const plan = previewCreditPlan({
       cashPriceCents: 1800,
       tierId: 'plata',
       installmentCount: 3,
       ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
-      dueDates: ['2027-01-10', '2027-02-10', '2027-03-10'],
+      dueDates: ['2027-01-16', '2027-01-31', '2027-02-15'],
     });
-    expect(plan.totalFinancedCents).toBe(2070);
-    expect(plan.installments.map((i) => i.amountUsdCents)).toEqual([690, 690, 690]);
-    expect(plan.installments.reduce((s, i) => s + i.amountUsdCents, 0)).toBe(2070);
+    expect(plan.totalFinancedCents).toBe(2268);
+    expect(plan.installments.map((i) => i.amountUsdCents)).toEqual([756, 756, 756]);
+    expect(plan.installments.reduce((s, i) => s + i.amountUsdCents, 0)).toBe(2268);
   });
 
   it('3. Redondeo y residuo de centavos correctos (último centavo asignado a cuota final)', () => {
@@ -159,7 +162,7 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
       acceptedByCustomerAt: '2027-01-01T10:00:00.000Z',
       createdBy: 'owner-1',
     });
-    expect(res.contract.totalFinancedCents).toBe(2070);
+    expect(res.contract.totalFinancedCents).toBe(2268);
     expect(res.globalExposureAlert).toBe(true);
   });
 
@@ -217,17 +220,17 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     const res = applyConfirmedInstallmentPayment({
       contract: orig.contract,
       installment: orig.installments[0],
-      confirmedUsdCents: 690,
+      confirmedUsdCents: 756,
       confirmedRateBcv: 52.5,
       confirmedRateDate: '2027-01-05',
-      confirmedAmountVesCents: convertUsdCentsToVesCents(690, 52.5),
+      confirmedAmountVesCents: convertUsdCentsToVesCents(756, 52.5),
       paidAtIso: '2027-01-05T12:00:00.000Z', // 10 days early
     });
     expect(res.isEarly).toBe(true);
     expect(res.wasOnTime).toBe(true);
     expect(res.updatedInstallment.status).toBe('pagada');
     expect(res.updatedInstallment.remainingUsdCents).toBe(0);
-    expect(res.updatedContract.remainingUsdCents).toBe(1380);
+    expect(res.updatedContract.remainingUsdCents).toBe(1512);
   });
 
   it('8. Pago parcial mantiene saldo pendiente exacto', () => {
@@ -250,15 +253,15 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     const res = applyConfirmedInstallmentPayment({
       contract: orig.contract,
       installment: orig.installments[0],
-      confirmedUsdCents: 300, // $3.00 partial out of $6.90
+      confirmedUsdCents: 300, // $3.00 partial out of $7.56
       confirmedRateBcv: 52.5,
       confirmedRateDate: '2027-01-10',
       confirmedAmountVesCents: convertUsdCentsToVesCents(300, 52.5),
       paidAtIso: '2027-01-10T12:00:00.000Z',
     });
     expect(res.isPartial).toBe(true);
-    expect(res.updatedInstallment.remainingUsdCents).toBe(390);
-    expect(res.updatedContract.remainingUsdCents).toBe(1770);
+    expect(res.updatedInstallment.remainingUsdCents).toBe(456);
+    expect(res.updatedContract.remainingUsdCents).toBe(1968);
   });
 
   it('9. Tasa BCV faltante/no verificable no produce un monto inventado', () => {
@@ -725,20 +728,20 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
       },
     };
 
-    // Historical contract retains frozen snapshot (15% / $20.70)
+    // Historical contract retains frozen snapshot (26% / $22.68)
     expect(orig.contract.ruleVersionId).toBe(SIMULATION_DEFAULT_RULE_VERSION.versionId);
-    expect(orig.contract.financingFeeBpsApplied).toBe(1500);
-    expect(orig.contract.totalFinancedCents).toBe(2070);
+    expect(orig.contract.financingFeeBpsApplied).toBe(2600);
+    expect(orig.contract.totalFinancedCents).toBe(2268);
 
-    // New contract uses v3.0.0 (25% / $22.50)
+    // New contract uses updated inflation/surcharge rule version without altering historical contract
     const futurePlan = previewCreditPlan({
       cashPriceCents: 1800,
       tierId: 'plata',
       installmentCount: 3,
-      ruleVersion: newRules,
+      ruleVersion: { ...newRules, installmentFeeBaseBps: { 1: 630, 2: 1060, 3: 1890 } },
       dueDates: ['2027-04-15', '2027-05-15', '2027-06-15'],
     });
-    expect(futurePlan.totalFinancedCents).toBe(2250);
+    expect(futurePlan.totalFinancedCents).toBe(2340); // 1800 * (1 + 30%) = 2340
   });
 
   it('25. Proyección mensual de flujo de caja y asistente financiero son estrictamente de solo lectura', async () => {
@@ -824,8 +827,8 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
       dueDates: ['2027-01-10', '2027-01-25'],
     });
     expect(plan.netPrincipalCents).toBe(1200);
-    expect(plan.financingFeeCents).toBe(180);
-    expect(plan.totalFinancedCents).toBe(1380);
+    expect(plan.financingFeeCents).toBe(216);
+    expect(plan.totalFinancedCents).toBe(1416);
 
     // Platino $9 refill ONLY when ALL 3 conditions hold: >=180 days (6 months), >=$108 (10800c) real cash paid on time, no overdue
     const platinoDepletedEarly: CreditProfile = {
@@ -1033,5 +1036,65 @@ describe('Alba Credit — 24 Pruebas Obligatorias (Fase 12)', () => {
     const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
     expect(rulesText).toContain("'order'");
     expect(rulesText).toContain("data.get('order', 0) is number");
+  });
+
+  it('30. Recargos dinámicos 1/2/3 cuotas cada 15 días (10%/18%/26%), ajuste por inflación >10% y mora sobre cuota vencida', () => {
+    // 1. Default INFLACION_MENSUAL_BCV = 0.037 (3.7%) -> 10%, 18%, 26%
+    expect(computeInstallmentSurchargeBps(1).feeBps).toBe(1000);
+    expect(computeInstallmentSurchargeBps(2).feeBps).toBe(1800);
+    expect(computeInstallmentSurchargeBps(3).feeBps).toBe(2600);
+
+    // 2. Worked example: principal 1000 (100000c), 2 cuotas, 18% -> total 1180 (118000c), 590 (59000c) each
+    const due2 = generateQuincenalDueDates('2027-01-01', 2, 15);
+    expect(due2).toEqual(['2027-01-16', '2027-01-31']);
+    const plan2 = previewCreditPlan({
+      cashPriceCents: 100000,
+      tierId: 'bronce',
+      installmentCount: 2,
+      ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
+      dueDates: due2,
+    });
+    expect(plan2.financingFeeBps).toBe(1800);
+    expect(plan2.totalFinancedCents).toBe(118000);
+    expect(plan2.installments.map((i) => i.amountUsdCents)).toEqual([59000, 59000]);
+
+    // 3. 3 cuotas -> 45 days (every 15 days)
+    const due3 = generateQuincenalDueDates('2027-01-01', 3, 15);
+    expect(due3).toEqual(['2027-01-16', '2027-01-31', '2027-02-15']);
+
+    // 4. High monthly inflation (>10%) adds +5 percentage points (+500 bps) to all tiers
+    const highInfRule = { ...SIMULATION_DEFAULT_RULE_VERSION, bcvMonthlyInflationRate: 0.12 };
+    expect(computeInstallmentSurchargeBps(1, highInfRule).highInflationBoostBps).toBe(500);
+    expect(computeInstallmentSurchargeBps(1, highInfRule).feeBps).toBe(630 + 1200 + 500);
+    expect(computeInstallmentSurchargeBps(2, highInfRule).feeBps).toBe(1060 + 2400 + 500);
+    expect(computeInstallmentSurchargeBps(3, highInfRule).feeBps).toBe(1490 + 3600 + 500);
+
+    // 5. Mora calculated ONLY on unpaid overdue installment, per 15-day period (0.75% = 75 bps), NOT daily
+    const moraDay5 = computeInstallmentLateFeeCents({
+      overdueInstallmentRemainingCents: 10000, // $100 overdue installment (not full principal)
+      dueDateIso: '2027-01-16',
+      todayIso: '2027-01-21', // 5 days late -> 1 period of 15 days
+      lateFeeRatePer15DaysBps: 75,
+    });
+    expect(moraDay5.periods).toBe(1);
+    expect(moraDay5.lateFeeCents).toBe(75); // 0.75% of 10000
+
+    const moraDay14 = computeInstallmentLateFeeCents({
+      overdueInstallmentRemainingCents: 10000,
+      dueDateIso: '2027-01-16',
+      todayIso: '2027-01-30', // 14 days late -> still 1 period (not daily!)
+      lateFeeRatePer15DaysBps: 75,
+    });
+    expect(moraDay14.periods).toBe(1);
+    expect(moraDay14.lateFeeCents).toBe(75);
+
+    const moraDay20 = computeInstallmentLateFeeCents({
+      overdueInstallmentRemainingCents: 10000,
+      dueDateIso: '2027-01-16',
+      todayIso: '2027-02-05', // 20 days late -> 2 periods of 15 days
+      lateFeeRatePer15DaysBps: 75,
+    });
+    expect(moraDay20.periods).toBe(2);
+    expect(moraDay20.lateFeeCents).toBe(150); // 1.50% of 10000
   });
 });
