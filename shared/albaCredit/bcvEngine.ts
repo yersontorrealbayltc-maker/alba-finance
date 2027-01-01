@@ -1,97 +1,125 @@
 import { convertUsdCentsToVesCents } from './money';
-import type { BcvRateRecord } from './types';
+import type { BcvRateRecord, BcvVerificationStatus } from './types';
+
+export const DEFAULT_VENEZUELA_HOLIDAYS: readonly string[] = [
+  '2026-01-01',
+  '2026-04-19',
+  '2026-05-01',
+  '2026-06-24',
+  '2026-07-05',
+  '2026-07-24',
+  '2026-10-12',
+  '2026-12-25',
+  '2027-01-01',
+];
+
+export interface BcvQuoteInput {
+  usdCents: number;
+  latestOfficialRate: BcvRateRecord | null;
+  todayIso: string;
+  allowWeekendHolidayFallback: boolean;
+  holidays?: readonly string[];
+}
 
 export interface BcvQuoteResult {
   available: boolean;
-  usdCents: number;
   vesCents: number | null;
   rate: number | null;
   effectiveDate: string | null;
-  fetchedAt: string | null;
-  source: string | null;
-  verificationStatus: BcvRateRecord['verificationStatus'];
+  verificationStatus: BcvVerificationStatus;
   usedWeekendHolidayFallback: boolean;
   warning?: string;
 }
 
-export function isWeekendIsoDate(dateIso: string): boolean {
-  const d = new Date(`${dateIso.slice(0, 10)}T12:00:00Z`);
-  const day = d.getUTCDay();
-  return day === 0 || day === 6;
-}
-
-export function computeDiscrepancyPercent(primaryRate: number, secondaryRate: number): number {
-  if (!Number.isFinite(primaryRate) || primaryRate <= 0 || !Number.isFinite(secondaryRate) || secondaryRate <= 0) {
-    return 0;
-  }
-  return Math.round(Math.abs((primaryRate - secondaryRate) / primaryRate) * 10000) / 100;
+export function isVenezuelaNonBusinessDay(
+  dateIso: string,
+  holidays: readonly string[] = DEFAULT_VENEZUELA_HOLIDAYS
+): boolean {
+  const clean = dateIso.slice(0, 10);
+  const dt = new Date(`${clean}T12:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return false;
+  const day = dt.getUTCDay();
+  return day === 0 || day === 6 || holidays.includes(clean);
 }
 
 /**
- * Computes an authoritative VES quote for a USD amount using an official BCV rate record.
- * NEVER invents a rate when missing, corrupted, or unverifiable.
+ * Quotes VES cents from an official BCV rate record.
+ * Never fabricates a rate when missing or unverifiable, and respects weekend/holiday fallback policy.
  */
-export function quoteVesFromOfficialBcv(params: {
-  usdCents: number;
-  latestOfficialRate: BcvRateRecord | null;
-  todayIso: string; // YYYY-MM-DD
-  allowWeekendHolidayFallback: boolean;
-  isHoliday?: boolean;
-}): BcvQuoteResult {
-  const { usdCents, latestOfficialRate, todayIso, allowWeekendHolidayFallback, isHoliday = false } = params;
+export function quoteVesFromOfficialBcv(input: BcvQuoteInput): BcvQuoteResult {
+  const {
+    usdCents,
+    latestOfficialRate,
+    todayIso,
+    allowWeekendHolidayFallback,
+    holidays = DEFAULT_VENEZUELA_HOLIDAYS,
+  } = input;
 
   if (
     !latestOfficialRate ||
-    latestOfficialRate.verificationStatus === 'INDISPONIBLE' ||
     !Number.isFinite(latestOfficialRate.rate) ||
-    latestOfficialRate.rate <= 0
+    latestOfficialRate.rate <= 0 ||
+    latestOfficialRate.verificationStatus === 'INDISPONIBLE' ||
+    latestOfficialRate.verificationStatus === 'DISCREPANCIA'
   ) {
     return {
       available: false,
-      usdCents,
       vesCents: null,
       rate: null,
       effectiveDate: null,
-      fetchedAt: latestOfficialRate?.fetchedAt || null,
-      source: latestOfficialRate?.source || null,
       verificationStatus: 'INDISPONIBLE',
       usedWeekendHolidayFallback: false,
-      warning: 'Tasa oficial BCV no disponible o no verificable. No se permite calcular ni cobrar con tasas estimadas.',
+      warning: 'Tasa oficial BCV no disponible o no verificable.',
     };
   }
 
-  const isExactDate = latestOfficialRate.effectiveDate === todayIso;
-  const nonBusinessDay = isWeekendIsoDate(todayIso) || isHoliday;
+  const today = todayIso.slice(0, 10);
+  const effDate = latestOfficialRate.effectiveDate.slice(0, 10);
 
-  if (!isExactDate && (!nonBusinessDay || !allowWeekendHolidayFallback)) {
+  if (effDate === today) {
+    return {
+      available: true,
+      vesCents: convertUsdCentsToVesCents(usdCents, latestOfficialRate.rate),
+      rate: latestOfficialRate.rate,
+      effectiveDate: effDate,
+      verificationStatus: latestOfficialRate.verificationStatus,
+      usedWeekendHolidayFallback: false,
+    };
+  }
+
+  if (effDate < today) {
+    const nonBiz = isVenezuelaNonBusinessDay(today, holidays);
+    if (nonBiz && allowWeekendHolidayFallback) {
+      return {
+        available: true,
+        vesCents: convertUsdCentsToVesCents(usdCents, latestOfficialRate.rate),
+        rate: latestOfficialRate.rate,
+        effectiveDate: effDate,
+        verificationStatus: latestOfficialRate.verificationStatus,
+        usedWeekendHolidayFallback: true,
+      };
+    }
+
     return {
       available: false,
-      usdCents,
       vesCents: null,
       rate: latestOfficialRate.rate,
-      effectiveDate: latestOfficialRate.effectiveDate,
-      fetchedAt: latestOfficialRate.fetchedAt,
-      source: latestOfficialRate.source,
+      effectiveDate: effDate,
       verificationStatus: 'DESACTUALIZADO',
       usedWeekendHolidayFallback: false,
-      warning: `La última tasa BCV registrada (${latestOfficialRate.effectiveDate}) está desactualizada para la fecha ${todayIso} y no aplica contingencia de fin de semana/feriado.`,
+      warning: nonBiz
+        ? 'La política actual no permite usar la última tasa oficial en fin de semana o feriado.'
+        : 'La tasa oficial BCV registrada no corresponde al día hábil actual.',
     };
   }
 
-  const vesCents = convertUsdCentsToVesCents(usdCents, latestOfficialRate.rate);
   return {
-    available: true,
-    usdCents,
-    vesCents,
-    rate: latestOfficialRate.rate,
-    effectiveDate: latestOfficialRate.effectiveDate,
-    fetchedAt: latestOfficialRate.fetchedAt,
-    source: latestOfficialRate.source,
-    verificationStatus: latestOfficialRate.verificationStatus,
-    usedWeekendHolidayFallback: !isExactDate && nonBusinessDay && allowWeekendHolidayFallback,
-    warning:
-      !isExactDate && nonBusinessDay
-        ? `Día no hábil: se utiliza la última tasa oficial BCV vigente (${latestOfficialRate.effectiveDate}) según política contractual aprobada.`
-        : undefined,
+    available: false,
+    vesCents: null,
+    rate: null,
+    effectiveDate: effDate,
+    verificationStatus: 'INDISPONIBLE',
+    usedWeekendHolidayFallback: false,
+    warning: 'La única tasa registrada tiene fecha futura y aún no entra en vigencia.',
   };
 }

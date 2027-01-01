@@ -1,8 +1,16 @@
 import type { Router } from 'express';
 
-export function createAlbaCreditRouter(options?: {
+export interface AlbaCreditRouterOptions {
   getAdminServices?: () => {
-    adminAuth: { verifyIdToken: (token: string) => Promise<Record<string, unknown>> };
+    adminAuth: {
+      verifyIdToken: (token: string) => Promise<{
+        uid: string;
+        email?: string;
+        email_verified?: boolean;
+      }>;
+    };
     adminDb: unknown;
   };
-}): Router;
+}
+
+export function createAlbaCreditRouter(options?: AlbaCreditRouterOptions): Router;
