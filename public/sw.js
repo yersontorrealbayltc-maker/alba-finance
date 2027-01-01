@@ -1,6 +1,6 @@
 // Alba Finance PWA Service Worker
 // Strictly caches static shell assets ONLY. NEVER caches Firestore, Auth, API, or sensitive financial documents.
-const CACHE_NAME = 'alba-finance-shell-v1';
+const CACHE_NAME = 'alba-finance-shell-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -20,10 +20,11 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  // NEVER cache API calls, Firebase/Firestore, or non-GET requests
+  // NEVER cache API calls, Firebase Auth proxy (/__/), Firestore, or non-GET requests
   if (
     event.request.method !== 'GET' ||
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/__/') ||
     url.hostname.includes('googleapis.com') ||
     url.hostname.includes('firebase')
   ) {

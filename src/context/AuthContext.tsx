@@ -156,8 +156,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const switchAccount = async (): Promise<User | null> => {
-    await signOut(auth);
-    setProfile(null);
     setAuthError(null);
     googleProvider.setCustomParameters({ prompt: 'select_account' });
     return signInWithGoogle();
