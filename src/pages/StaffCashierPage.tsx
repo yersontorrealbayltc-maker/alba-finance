@@ -131,19 +131,21 @@ export const StaffCashierPage: React.FC = () => {
   // CoachMark
   const [coachOpen, setCoachOpen] = useState(false);
 
+  const uid = firebaseUser?.uid || null;
+
   useEffect(() => {
-    if (!firebaseUser) return;
-    const key = `alba_tutorial_seen_staff_${firebaseUser.uid}`;
+    if (loading || !uid) return;
+    const key = `alba_tutorial_seen_staff_${uid}`;
     if (!localStorage.getItem(key)) setCoachOpen(true);
-  }, [firebaseUser]);
+  }, [uid, loading]);
 
   const finishCoach = () => {
-    if (firebaseUser) localStorage.setItem(`alba_tutorial_seen_staff_${firebaseUser.uid}`, '1');
+    if (uid) localStorage.setItem(`alba_tutorial_seen_staff_${uid}`, '1');
     setCoachOpen(false);
   };
 
   useEffect(() => {
-    if (!firebaseUser || (effectiveRole !== 'staff' && effectiveRole !== 'owner')) return;
+    if (loading || !uid || (effectiveRole !== 'staff' && effectiveRole !== 'owner')) return;
     const unsubs: (() => void)[] = [];
 
     unsubs.push(
@@ -176,7 +178,7 @@ export const StaffCashierPage: React.FC = () => {
     );
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'cash_shifts'), where('actorUid', '==', firebaseUser.uid)),
+        query(collection(db, 'cash_shifts'), where('actorUid', '==', uid)),
         (snap) => {
           const list = snap.docs
             .map((d) => ({ id: d.id, ...(d.data() as Omit<CashShiftDoc, 'id'>) }))
@@ -188,8 +190,14 @@ export const StaffCashierPage: React.FC = () => {
       )
     );
 
-    return () => unsubs.forEach((u) => u());
-  }, [firebaseUser, effectiveRole]);
+    return () => {
+      unsubs.forEach((u) => u());
+      setUsers([]);
+      setAccounts([]);
+      setCreditProfiles([]);
+      setOpenShift(null);
+    };
+  }, [uid, effectiveRole, loading]);
 
   const accountByUid = useMemo(() => {
     const map: Record<string, FiadoAccount> = {};

@@ -23,20 +23,29 @@ class AppErrorBoundary extends React.Component<
     return { hasError: true };
   }
 
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    // Log strictly non-sensitive diagnostics (no emails, tokens, cedulas, or balances)
+    console.error('[AlbaFinance ErrorBoundary]', {
+      name: error?.name || 'Error',
+      message: error?.message || 'Unexpected render error',
+      componentStack: (info?.componentStack || '').slice(0, 500),
+    });
+  }
+
   render() {
     if (this.state.hasError) {
       return (
         <main className="mx-auto flex min-h-[70vh] max-w-md flex-col items-center justify-center gap-4 px-4 text-center">
-          <h1 className="text-xl font-extrabold text-white">Algo se interrumpió al cambiar de vista</h1>
+          <h1 className="text-xl font-extrabold text-white">Algo salió mal en esta pantalla</h1>
           <p className="text-sm text-[#94a3b8]">
-            Tu sesión y tus datos están seguros. Toca el botón para continuar sin perder nada.
+            Tu sesión y tus datos están seguros. Toca Recargar para continuar.
           </p>
           <button
             type="button"
-            onClick={() => window.location.assign('/')}
+            onClick={() => window.location.reload()}
             className="min-h-[48px] rounded-[14px] bg-[#f97316] px-6 text-sm font-extrabold text-slate-950"
           >
-            Continuar
+            Recargar
           </button>
         </main>
       );
@@ -46,23 +55,31 @@ class AppErrorBoundary extends React.Component<
 }
 
 const AppShell: React.FC = () => {
-  const { firebaseUser } = useAuth();
+  const { firebaseUser, loading, signingIn } = useAuth();
   const userKey = firebaseUser?.uid || 'anon';
   return (
     <div className="min-h-screen bg-[#090b10] text-[#f1f5f9]">
       <OfflineBanner />
       <Navbar />
       <AppErrorBoundary key={userKey}>
-        <Routes key={userKey}>
-          <Route path="/" element={<LandingPage />} />
-          <Route path="/registro" element={<RegisterPage />} />
-          {/* Unified client area: /mi-cuenta permanently redirects to /mi-credito */}
-          <Route path="/mi-cuenta" element={<Navigate to="/mi-credito" replace />} />
-          <Route path="/mi-credito" element={<ClientCreditHub />} />
-          <Route path="/staff/caja" element={<StaffCashierPage />} />
-          <Route path="/admin/finance" element={<AdminFinancePage />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+        {loading || signingIn ? (
+          <main className="mx-auto flex min-h-[65vh] max-w-md flex-col items-center justify-center gap-3 px-4 text-center">
+            <div className="h-10 w-10 animate-spin rounded-full border-2 border-[#f97316] border-t-transparent" />
+            <p className="text-base font-extrabold text-white">Entrando…</p>
+            <p className="text-xs text-[#94a3b8]">Cargando tu cuenta de Alba Fitness</p>
+          </main>
+        ) : (
+          <Routes key={userKey}>
+            <Route path="/" element={<LandingPage />} />
+            <Route path="/registro" element={<RegisterPage />} />
+            {/* Unified client area: /mi-cuenta permanently redirects to /mi-credito */}
+            <Route path="/mi-cuenta" element={<Navigate to="/mi-credito" replace />} />
+            <Route path="/mi-credito" element={<ClientCreditHub />} />
+            <Route path="/staff/caja" element={<StaffCashierPage />} />
+            <Route path="/admin/finance" element={<AdminFinancePage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        )}
       </AppErrorBoundary>
     </div>
   );

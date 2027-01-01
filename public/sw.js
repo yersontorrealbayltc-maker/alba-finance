@@ -1,6 +1,6 @@
 // Alba Finance PWA Service Worker
 // Strictly caches static shell assets ONLY. NEVER caches Firestore, Auth, API, or sensitive financial documents.
-const CACHE_NAME = 'alba-finance-shell-v2';
+const CACHE_NAME = 'alba-finance-shell-v3';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

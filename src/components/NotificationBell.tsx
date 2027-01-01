@@ -17,18 +17,23 @@ interface NotificationDoc {
 }
 
 export const NotificationBell: React.FC = () => {
-  const { firebaseUser, effectiveRole } = useAuth();
+  const { firebaseUser, loading, effectiveRole } = useAuth();
   const navigate = useNavigate();
   const [items, setItems] = useState<NotificationDoc[]>([]);
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState<'todas' | 'sin_leer'>('todas');
   const [ringing, setRinging] = useState(false);
   const prevUnread = useRef(0);
+  const uid = firebaseUser?.uid || null;
 
   useEffect(() => {
-    if (!firebaseUser) return;
-    const q = query(collection(db, 'notifications'), where('recipientUid', '==', firebaseUser.uid));
-    return onSnapshot(
+    if (loading || !uid) {
+      setItems([]);
+      prevUnread.current = 0;
+      return;
+    }
+    const q = query(collection(db, 'notifications'), where('recipientUid', '==', uid));
+    const unsub = onSnapshot(
       q,
       (snap) => {
         const list = snap.docs.map((d) => ({
@@ -46,7 +51,12 @@ export const NotificationBell: React.FC = () => {
       },
       () => {}
     );
-  }, [firebaseUser]);
+    return () => {
+      unsub();
+      setItems([]);
+      prevUnread.current = 0;
+    };
+  }, [uid, loading]);
 
   if (!firebaseUser) return null;
 

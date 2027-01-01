@@ -25,16 +25,16 @@ const HOW_IT_WORKS_CARDS = [
 ];
 
 export const LandingPage: React.FC = () => {
-  const { firebaseUser, profile, loading, effectiveRole, signInWithGoogle } = useAuth();
+  const { firebaseUser, profile, loading, signingIn, authError, clearAuthError, effectiveRole, signInWithGoogle } = useAuth();
   const toast = useToast();
-  const [signingIn, setSigningIn] = useState(false);
   const [howOpen, setHowOpen] = useState(false);
   const [cardIdx, setCardIdx] = useState(0);
 
-  if (loading) {
+  if (loading || signingIn) {
     return (
-      <main className="mx-auto max-w-md space-y-4 px-4 py-16">
+      <main className="mx-auto flex min-h-[65vh] max-w-md flex-col items-center justify-center space-y-4 px-4 py-16 text-center">
         <Skeleton className="h-14 w-14 mx-auto rounded-2xl" />
+        <p className="text-base font-extrabold text-white">Entrando…</p>
         <Skeleton className="h-10 w-3/4 mx-auto" />
         <Skeleton className="h-12 w-full" />
       </main>
@@ -49,13 +49,10 @@ export const LandingPage: React.FC = () => {
   }
 
   const handleLogin = async () => {
-    setSigningIn(true);
     try {
       await signInWithGoogle();
     } catch (err) {
       toast.error('No se pudo iniciar sesión', err instanceof Error ? err.message : 'Intenta nuevamente.');
-    } finally {
-      setSigningIn(false);
     }
   };
 
@@ -75,6 +72,23 @@ export const LandingPage: React.FC = () => {
             Tu línea de crédito inteligente, pagos claros a tasa oficial BCV y control financiero exclusivo para Alba Fitness.
           </p>
         </div>
+
+        {authError && (
+          <div
+            role="alert"
+            className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-3 text-left text-xs text-rose-200"
+          >
+            <p className="font-bold">No pudimos completar el acceso</p>
+            <p className="mt-1 break-words">{authError}</p>
+            <button
+              type="button"
+              onClick={clearAuthError}
+              className="mt-2 text-[11px] font-bold text-rose-300 underline"
+            >
+              Cerrar aviso
+            </button>
+          </div>
+        )}
 
         <Button
           type="button"

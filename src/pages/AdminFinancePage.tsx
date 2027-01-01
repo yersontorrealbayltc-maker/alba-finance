@@ -125,9 +125,11 @@ export const AdminFinancePage: React.FC = () => {
   const [entryDate, setEntryDate] = useState(todayIsoDate());
   const [savingEntry, setSavingEntry] = useState(false);
 
+  const uid = firebaseUser?.uid || null;
+
   useEffect(() => {
-    if (!firebaseUser) return;
-    const key = `alba_tutorial_seen_owner_${firebaseUser.uid}`;
+    if (loading || !uid || effectiveRole !== 'owner') return;
+    const key = `alba_tutorial_seen_owner_${uid}`;
     if (!localStorage.getItem(key)) setCoachOpen(true);
     import('../services/albaCreditClient')
       .then(({ albaCreditApi }) => albaCreditApi.getBonusBudgetStatus())
@@ -139,15 +141,15 @@ export const AdminFinancePage: React.FC = () => {
         })
       )
       .catch(() => {});
-  }, [firebaseUser]);
+  }, [uid, effectiveRole, loading]);
 
   const finishCoach = () => {
-    if (firebaseUser) localStorage.setItem(`alba_tutorial_seen_owner_${firebaseUser.uid}`, '1');
+    if (uid) localStorage.setItem(`alba_tutorial_seen_owner_${uid}`, '1');
     setCoachOpen(false);
   };
 
   useEffect(() => {
-    if (!firebaseUser || effectiveRole !== 'owner') return;
+    if (loading || !uid || effectiveRole !== 'owner') return;
     const unsubs: (() => void)[] = [];
 
     unsubs.push(onSnapshot(collection(db, 'fiado_accounts'), (s) => setAccounts(s.docs.map((d) => d.data() as FiadoAccount)), () => {}));
@@ -209,8 +211,20 @@ export const AdminFinancePage: React.FC = () => {
       }, () => {})
     );
 
-    return () => unsubs.forEach((u) => u());
-  }, [firebaseUser, effectiveRole]);
+    return () => {
+      unsubs.forEach((u) => u());
+      setAccounts([]);
+      setPayments([]);
+      setExtensions([]);
+      setLedger([]);
+      setUsers([]);
+      setAuditLogs([]);
+      setContracts([]);
+      setInstallments([]);
+      setPaymentReports([]);
+      setShiftClosings([]);
+    };
+  }, [uid, effectiveRole, loading]);
 
   const today = todayIsoDate();
   const currentMonth = today.slice(0, 7);

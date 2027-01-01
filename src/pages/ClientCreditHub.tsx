@@ -143,9 +143,12 @@ export const ClientCreditHub: React.FC = () => {
   const [levelUpTier, setLevelUpTier] = useState<string | null>(null);
   const [animatedSimTotal, setAnimatedSimTotal] = useState<number>(0);
 
+  const uid = firebaseUser?.uid || null;
+  const hasProfile = Boolean(profile);
+
   useEffect(() => {
-    if (!firebaseUser) return;
-    const key = `alba_tutorial_seen_client_${firebaseUser.uid}`;
+    if (loading || !uid) return;
+    const key = `alba_tutorial_seen_client_${uid}`;
     if (!localStorage.getItem(key)) {
       setCoachOpen(true);
     }
@@ -153,16 +156,15 @@ export const ClientCreditHub: React.FC = () => {
       .getBonusBudgetStatus()
       .then((b) => setBonusBudget({ remainingBudgetCents: b.remainingBudgetCents, budgetExhausted: b.budgetExhausted }))
       .catch(() => {});
-  }, [firebaseUser]);
+  }, [uid, loading]);
 
   const finishCoach = () => {
-    if (firebaseUser) localStorage.setItem(`alba_tutorial_seen_client_${firebaseUser.uid}`, '1');
+    if (uid) localStorage.setItem(`alba_tutorial_seen_client_${uid}`, '1');
     setCoachOpen(false);
   };
 
   useEffect(() => {
-    if (!firebaseUser || !profile) return;
-    const uid = firebaseUser.uid;
+    if (loading || !uid || !hasProfile || effectiveRole !== 'client') return;
     const unsubs: (() => void)[] = [];
 
     unsubs.push(
@@ -215,8 +217,16 @@ export const ClientCreditHub: React.FC = () => {
       .then(setBcvQuote)
       .catch(() => setBcvQuote({ available: false, verificationStatus: 'INDISPONIBLE', rate: null, effectiveDate: null }));
 
-    return () => unsubs.forEach((u) => u());
-  }, [firebaseUser, profile]);
+    return () => {
+      unsubs.forEach((u) => u());
+      setCreditProfile(null);
+      setLegacyAccount(null);
+      setContracts([]);
+      setInstallments([]);
+      setReports([]);
+      setCreditRequests([]);
+    };
+  }, [uid, hasProfile, effectiveRole, loading]);
 
   const today = todayIsoDate();
   const unpaidInstallments = useMemo(

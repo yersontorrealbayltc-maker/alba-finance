@@ -1,5 +1,12 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
 import { OWNER_EMAIL, type UserProfile, type UserRole } from '../types';
@@ -8,6 +15,7 @@ interface AuthContextValue {
   firebaseUser: User | null;
   profile: UserProfile | null;
   loading: boolean;
+  signingIn: boolean;
   authError: string | null;
   needsExternalBrowser: boolean;
   standaloneUrl: string;
@@ -20,13 +28,26 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function isEmbeddedIframe(): boolean {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [authReady, setAuthReady] = useState(false);
+  const [redirectResolving, setRedirectResolving] = useState(true);
+  const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [needsExternalBrowser, setNeedsExternalBrowser] = useState(false);
   const authGenRef = useRef(0);
+  const redirectCheckedRef = useRef(false);
+
+  const loading = !authReady || redirectResolving;
 
   const standaloneUrl = (() => {
     const url = new URL(window.location.href);
@@ -42,6 +63,50 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       next.hostname = 'localhost';
       window.location.replace(next.toString());
     }
+  }, []);
+
+  // Process getRedirectResult ONCE on initial mount (prevents redirect loops)
+  useEffect(() => {
+    if (redirectCheckedRef.current) return;
+    redirectCheckedRef.current = true;
+
+    let settled = false;
+    const safetyTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        setRedirectResolving(false);
+      }
+    }, 6000);
+
+    getRedirectResult(auth)
+      .then(() => {
+        // User (if any) will also be emitted cleanly by onAuthStateChanged
+      })
+      .catch((err: unknown) => {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code: string }).code)
+            : '';
+        if (code && code !== 'auth/no-auth-event') {
+          setAuthError(
+            code === 'auth/unauthorized-domain'
+              ? 'Dominio no autorizado para iniciar sesión. Recarga o abre la app en su URL oficial.'
+              : err instanceof Error
+                ? err.message
+                : 'No se pudo completar el inicio de sesión con Google.'
+          );
+        }
+      })
+      .finally(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(safetyTimer);
+          setRedirectResolving(false);
+          setSigningIn(false);
+        }
+      });
+
+    return () => clearTimeout(safetyTimer);
   }, []);
 
   useEffect(() => {
@@ -63,23 +128,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       setFirebaseUser(user);
       setProfile(null);
-      setAuthError(null);
 
       if (!user) {
-        setLoading(false);
+        setAuthReady(true);
         return;
       }
 
-      setLoading(true);
+      setAuthReady(false);
 
-      // Safety timer: never leave any user stuck on a loading skeleton forever
+      // Safety timer: never leave any user stuck on a loading screen forever
       timeoutId = setTimeout(() => {
         if (authGenRef.current === gen) {
-          setLoading(false);
+          setAuthReady(true);
         }
       }, 8000);
 
-      // Force fresh ID token so Firestore immediately switches credentials cleanly on in-place account switch
+      // Force fresh ID token so Firestore immediately switches credentials cleanly
       try {
         await user.getIdToken(true);
       } catch {
@@ -98,7 +162,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (exists && data) {
           setProfile(data);
           clearSafetyTimer();
-          setLoading(false);
+          setAuthReady(true);
         } else if (isBootstrapOwner) {
           const now = new Date().toISOString();
           const ownerProfile: UserProfile = {
@@ -127,17 +191,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } finally {
             if (authGenRef.current === gen) {
               clearSafetyTimer();
-              setLoading(false);
+              setAuthReady(true);
             }
           }
         } else {
           setProfile(null);
           clearSafetyTimer();
-          setLoading(false);
+          setAuthReady(true);
         }
       };
 
-      // Immediate one-shot read to hydrate fast even if WebChannel is reconnecting after account switch
+      // Immediate one-shot read to hydrate fast on account switch
       try {
         const firstSnap = await getDoc(userRef);
         await applySnap(firstSnap.exists(), firstSnap.exists() ? (firstSnap.data() as UserProfile) : undefined);
@@ -154,7 +218,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         (err) => {
           if (authGenRef.current !== gen) return;
           clearSafetyTimer();
-          setLoading(false);
+          setAuthReady(true);
           try {
             handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
           } catch (formatted) {
@@ -172,9 +236,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
-  const signInWithGoogle = async (): Promise<User | null> => {
+  const startGoogleAuth = async (): Promise<User | null> => {
     setAuthError(null);
     setNeedsExternalBrowser(false);
+    googleProvider.setCustomParameters({ prompt: 'select_account' });
 
     if (window.location.hostname === '127.0.0.1') {
       const next = new URL(window.location.href);
@@ -183,17 +248,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return null;
     }
 
+    setSigningIn(true);
     try {
-      const res = await signInWithPopup(auth, googleProvider);
-      return res.user;
+      // Popup ONLY inside an iframe preview; full-page redirect on Chrome Android & normal browsers
+      if (isEmbeddedIframe()) {
+        const res = await signInWithPopup(auth, googleProvider);
+        setSigningIn(false);
+        return res.user;
+      }
+      await signInWithRedirect(auth, googleProvider);
+      return null;
     } catch (err: unknown) {
+      setSigningIn(false);
       const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code: string }).code) : '';
       if (
         code === 'auth/popup-blocked' ||
         code === 'auth/popup-closed-by-user' ||
         code === 'auth/cancelled-popup-request' ||
         code === 'auth/unauthorized-domain' ||
-        window.self !== window.top
+        isEmbeddedIframe()
       ) {
         setNeedsExternalBrowser(true);
       }
@@ -208,17 +281,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const signInWithGoogle = () => startGoogleAuth();
+
   const logout = async () => {
     await signOut(auth);
     setProfile(null);
     setAuthError(null);
   };
 
-  const switchAccount = async (): Promise<User | null> => {
-    setAuthError(null);
-    googleProvider.setCustomParameters({ prompt: 'select_account' });
-    return signInWithGoogle();
-  };
+  const switchAccount = () => startGoogleAuth();
 
   const isBootstrapOwner =
     Boolean(firebaseUser?.email) &&
@@ -233,6 +304,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         firebaseUser,
         profile,
         loading,
+        signingIn,
         authError,
         needsExternalBrowser,
         standaloneUrl,
