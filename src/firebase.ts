@@ -3,10 +3,15 @@ import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
+const OWN_PROXY_HOSTS = new Set([
+  'alba-finance-fn762rz5nq-wl.a.run.app',
+  'alba-finance-667989252181.us-west2.run.app',
+]);
+
 const runtimeAuthDomain =
   typeof window !== 'undefined' &&
   window.location.protocol === 'https:' &&
-  window.location.host
+  OWN_PROXY_HOSTS.has(window.location.host)
     ? window.location.host
     : firebaseConfig.authDomain;
 
