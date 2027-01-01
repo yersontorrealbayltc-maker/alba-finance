@@ -1,10 +1,23 @@
-import React, { useMemo, useState } from 'react';
-import { Building2, Camera, Check, CheckCircle2, Copy, Store, Upload } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Camera,
+  Check,
+  CheckCircle2,
+  ClipboardPaste,
+  Copy,
+  HelpCircle,
+  Home,
+  RefreshCw,
+  Store,
+  Upload,
+} from 'lucide-react';
 import type { BankAccountConfig, CreditInstallment } from '../../../shared/albaCredit/types';
+import { VE_BANKS } from '../../../shared/albaCredit/bankCatalog';
 import { convertUsdCentsToVesCents, formatUsdCents, formatVesCents } from '../../../shared/albaCredit/money';
 import { albaCreditApi } from '../../services/albaCreditClient';
 import { compressImageToDataUrl, formatShortDate, todayIsoDate } from '../../utils/financeEngine';
-import { Badge, Button, Card, Input, MoneyInput, Stepper } from '../ui/Primitives';
+import { Badge, Button, Card, Input, MoneyInput } from '../ui/Primitives';
 import { Modal } from '../ui/Overlays';
 import { BankLogo } from '../ui/BankLogo';
 import { useToast } from '../ui/ToastProvider';
@@ -24,9 +37,36 @@ interface Props {
   maxBonusCoveragePct?: number;
   legacyFiadoDebtUsd: number;
   onSuccess: () => void;
+  onGoHome?: () => void;
 }
 
-const STEPS = ['Qué pagar', 'A dónde', 'Reportar', 'Confirmar'];
+const STORAGE_KEY = 'alba_pay_wizard_v2';
+const LAST_BANK_KEY = 'alba_last_bank_account_id';
+
+interface PersistedPayState {
+  step: 0 | 1 | 2 | 3;
+  selectedIds: string[];
+  useBonus: boolean;
+  payChannel: 'bs' | 'binance';
+  selectedBankId: string;
+  originBank: string;
+  referenceNumber: string;
+  paymentDate: string;
+  reportedAmount: string;
+}
+
+function getMethodTypeLabel(b: Pick<BankAccountConfig, 'accountType'>): string {
+  if (b.accountType === 'binance') return 'Binance Pay (USD)';
+  if (b.accountType === 'pago_movil') return 'Pago móvil (Bs)';
+  if (b.accountType === 'ahorro') return 'Transferencia · Ahorro';
+  return 'Transferencia · Corriente';
+}
+
+function sanitizeCopyValue(value: string, kind: 'numeric' | 'id' | 'text'): string {
+  if (kind === 'numeric') return value.replace(/[\s.-]/g, '');
+  if (kind === 'id') return value.replace(/[\s.]/g, '');
+  return value.trim();
+}
 
 export const ClientPayWizard: React.FC<Props> = ({
   unpaidInstallments,
@@ -37,12 +77,24 @@ export const ClientPayWizard: React.FC<Props> = ({
   maxBonusCoveragePct = 50,
   legacyFiadoDebtUsd,
   onSuccess,
+  onGoHome,
 }) => {
   const toast = useToast();
   const online = useOnlineStatus();
   const today = todayIsoDate();
+  const submitGuardRef = useRef(false);
 
-  // Sort overdue first
+  // Sort active bank accounts by order
+  const sortedBanks = useMemo(() => {
+    return [...bankAccounts].sort((a, b) => {
+      const oa = typeof a.order === 'number' ? a.order : 9999;
+      const ob = typeof b.order === 'number' ? b.order : 9999;
+      if (oa !== ob) return oa - ob;
+      return (a.label || a.bankName).localeCompare(b.label || b.bankName);
+    });
+  }, [bankAccounts]);
+
+  // Sort overdue installments first
   const sortedInstallments = useMemo(() => {
     return [...unpaidInstallments].sort((a, b) => {
       const aOver = a.dueDate < today ? 0 : 1;
@@ -52,41 +104,83 @@ export const ClientPayWizard: React.FC<Props> = ({
     });
   }, [unpaidInstallments, today]);
 
-  const [step, setStep] = useState(0);
-  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    initialSelectedIds.length > 0
-      ? initialSelectedIds
-      : sortedInstallments[0]
-        ? [sortedInstallments[0].id]
-        : []
+  // Restore saved state so leaving to banking app and returning keeps step & method
+  const restored = useMemo<Partial<PersistedPayState>>(() => {
+    try {
+      const raw = sessionStorage.getItem(STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Partial<PersistedPayState>;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }, []);
+
+  const [step, setStep] = useState<0 | 1 | 2 | 3 | 4>(() => {
+    if (typeof restored.step === 'number' && restored.step >= 0 && restored.step <= 3) {
+      return restored.step as 0 | 1 | 2 | 3;
+    }
+    return 0;
+  });
+
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => {
+    if (initialSelectedIds.length > 0) return initialSelectedIds;
+    if (Array.isArray(restored.selectedIds) && restored.selectedIds.length > 0) {
+      const valid = restored.selectedIds.filter((id) => sortedInstallments.some((i) => i.id === id));
+      if (valid.length > 0) return valid;
+    }
+    return sortedInstallments[0] ? [sortedInstallments[0].id] : [];
+  });
+
+  const [useBonus, setUseBonus] = useState<boolean>(() => Boolean(restored.useBonus));
+  const [payChannel, setPayChannel] = useState<'bs' | 'binance'>(() =>
+    restored.payChannel === 'binance' ? 'binance' : 'bs'
   );
-  const [useBonus, setUseBonus] = useState(false);
-  const [payChannel, setPayChannel] = useState<'bs' | 'binance'>('bs');
   const [lastUsedBankId, setLastUsedBankId] = useState<string>(() => {
     try {
-      return localStorage.getItem('alba_last_bank_account_id') || '';
+      return localStorage.getItem(LAST_BANK_KEY) || '';
     } catch {
       return '';
     }
   });
-  const [selectedBankId, setSelectedBankId] = useState(() => {
+  const [selectedBankId, setSelectedBankId] = useState<string>(() => {
+    if (restored.selectedBankId && sortedBanks.some((b) => b.id === restored.selectedBankId)) {
+      return restored.selectedBankId;
+    }
     try {
-      const saved = localStorage.getItem('alba_last_bank_account_id');
-      if (saved && bankAccounts.some((b) => b.id === saved)) return saved;
+      const saved = localStorage.getItem(LAST_BANK_KEY);
+      if (saved && sortedBanks.some((b) => b.id === saved)) return saved;
     } catch {
       // ignore
     }
-    return bankAccounts[0]?.id || '';
+    return sortedBanks[0]?.id || '';
   });
-  const [originBank, setOriginBank] = useState(() => (bankAccounts[0]?.accountType === 'binance' ? 'Binance Pay' : ''));
-  const [paymentDate, setPaymentDate] = useState(today);
-  const [reportedVes, setReportedVes] = useState('');
-  const [referenceNumber, setReferenceNumber] = useState('');
+
+  const [originBank, setOriginBank] = useState<string>(() => restored.originBank || '');
+  const [paymentDate, setPaymentDate] = useState<string>(() => restored.paymentDate || today);
+  const [reportedAmount, setReportedAmount] = useState<string>(() => restored.reportedAmount || '');
+  const [referenceNumber, setReferenceNumber] = useState<string>(() => restored.referenceNumber || '');
   const [receiptImage, setReceiptImage] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [gymPayOpen, setGymPayOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [doneResult, setDoneResult] = useState<{ ref: string; count: number; usdCents: number } | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [doneResult, setDoneResult] = useState<{
+    ref: string;
+    count: number;
+    usdCents: number;
+    vesCents: number;
+    methodName: string;
+    isBinance: boolean;
+  } | null>(null);
+
+  // If parent sends new initialSelectedIds (e.g. clicking "Reportar de nuevo" or "Pagar cuota")
+  useEffect(() => {
+    if (initialSelectedIds.length > 0) {
+      setSelectedIds(initialSelectedIds);
+    }
+  }, [initialSelectedIds]);
 
   const selectedList = sortedInstallments.filter((i) => selectedIds.includes(i.id));
   const rawTotalUsdCents = selectedList.reduce((s, i) => s + i.remainingUsdCents, 0);
@@ -95,25 +189,120 @@ export const ClientPayWizard: React.FC<Props> = ({
   const totalUsdCents = Math.max(0, rawTotalUsdCents - appliedBonusCents);
   const totalVesCents =
     bcvQuote?.available && bcvQuote.rate ? convertUsdCentsToVesCents(totalUsdCents, bcvQuote.rate) : null;
+
   const filteredBanks = useMemo(
-    () => bankAccounts.filter((b) => (payChannel === 'binance' ? b.accountType === 'binance' : b.accountType !== 'binance')),
-    [bankAccounts, payChannel]
+    () => sortedBanks.filter((b) => (payChannel === 'binance' ? b.accountType === 'binance' : b.accountType !== 'binance')),
+    [sortedBanks, payChannel]
   );
+
   const activeBank =
-    filteredBanks.find((b) => b.id === selectedBankId) || filteredBanks[0] || bankAccounts[0] || null;
+    filteredBanks.find((b) => b.id === selectedBankId) || filteredBanks[0] || null;
+  const isBinance = activeBank?.accountType === 'binance';
+
+  // Persist wizard state across app switches (steps 0..3)
+  useEffect(() => {
+    if (step === 4 || doneResult) return;
+    try {
+      const payload: PersistedPayState = {
+        step: step as 0 | 1 | 2 | 3,
+        selectedIds,
+        useBonus,
+        payChannel,
+        selectedBankId: activeBank?.id || selectedBankId,
+        originBank,
+        referenceNumber,
+        paymentDate,
+        reportedAmount,
+      };
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+  }, [
+    step,
+    doneResult,
+    selectedIds,
+    useBonus,
+    payChannel,
+    activeBank?.id,
+    selectedBankId,
+    originBank,
+    referenceNumber,
+    paymentDate,
+    reportedAmount,
+  ]);
+
+  // Pre-fill reported amount when entering Step 4 (Screen 4: Referencia)
+  const enterReferenceStep = () => {
+    if (isBinance) {
+      setOriginBank('Binance Pay');
+      if (!reportedAmount.trim()) {
+        setReportedAmount((totalUsdCents / 100).toFixed(2));
+      }
+    } else if (!reportedAmount.trim() && totalVesCents !== null) {
+      setReportedAmount((totalVesCents / 100).toFixed(2));
+    }
+    setSubmitError(null);
+    setStep(3);
+  };
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const handleCopyField = async (key: string, value: string, label: string) => {
+  const copyTextWithFeedback = async (key: string, textToCopy: string) => {
     try {
-      await navigator.clipboard.writeText(value);
+      await navigator.clipboard.writeText(textToCopy);
       setCopiedKey(key);
-      toast.success(`${label} copiado`);
-      setTimeout(() => setCopiedKey(null), 1800);
+      toast.success('Copiado');
+      window.setTimeout(() => {
+        setCopiedKey((curr) => (curr === key ? null : curr));
+      }, 2000);
     } catch {
-      toast.error('No se pudo copiar al portapapeles');
+      toast.info('Mantén presionado el texto para copiarlo manualmente');
+    }
+  };
+
+  const handleCopyAll = async () => {
+    if (!activeBank) return;
+    let block = '';
+    if (isBinance) {
+      block = [
+        `Método: Binance Pay`,
+        `Correo: ${activeBank.accountNumberOrPhone.trim()}`,
+        `Titular: ${activeBank.accountHolder.trim()}`,
+        `Monto: $${(totalUsdCents / 100).toFixed(2)} USD`,
+      ].join('\n');
+    } else {
+      const bankLine = activeBank.bankCode
+        ? `${activeBank.bankCode} - ${activeBank.bankName}`
+        : activeBank.bankName;
+      const numberLabel = activeBank.accountType === 'pago_movil' ? 'Teléfono' : 'Cuenta';
+      const cleanNumber = sanitizeCopyValue(activeBank.accountNumberOrPhone, 'numeric');
+      const cleanTaxId = sanitizeCopyValue(activeBank.taxOrPersonalId, 'id');
+      const amountBs = totalVesCents !== null ? (totalVesCents / 100).toFixed(2) : '0.00';
+      block = [
+        `Banco: ${bankLine}`,
+        `${numberLabel}: ${cleanNumber}`,
+        `Cédula/RIF: ${cleanTaxId}`,
+        `Titular: ${activeBank.accountHolder.trim()}`,
+        `Monto: Bs ${amountBs}`,
+      ].join('\n');
+    }
+    await copyTextWithFeedback('copy_all', block);
+  };
+
+  const handlePasteReference = async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip && clip.trim()) {
+        setReferenceNumber(clip.trim());
+        toast.success('Referencia pegada');
+      } else {
+        toast.info('El portapapeles está vacío');
+      }
+    } catch {
+      toast.info('Pega manualmente en el campo de referencia');
     }
   };
 
@@ -129,42 +318,48 @@ export const ClientPayWizard: React.FC<Props> = ({
     }
   };
 
-  const handleNext = () => {
-    if (step === 0 && selectedList.length === 0) {
-      toast.warning('Elige al menos una cuota para pagar');
+  const numericAmount = Number(reportedAmount);
+  const isStep4Valid =
+    referenceNumber.trim().length >= 4 &&
+    Number.isFinite(numericAmount) &&
+    numericAmount > 0 &&
+    Boolean(paymentDate) &&
+    (isBinance || originBank.trim().length >= 2) &&
+    Boolean(activeBank) &&
+    selectedList.length > 0;
+
+  const handleSubmit = async () => {
+    if (submitGuardRef.current || submitting) return;
+    if (!online) {
+      setSubmitError('Sin conexión a internet. Conéctate e intenta de nuevo.');
       return;
     }
-    if (step === 1 && !activeBank) {
-      toast.warning('Aún no hay cuentas bancarias configuradas');
-      return;
-    }
-    if (step === 2) {
-      const vesCents = Math.round(Number(reportedVes) * 100);
-      if (!originBank.trim() || !referenceNumber.trim() || !Number.isInteger(vesCents) || vesCents <= 0) {
-        toast.warning('Completa banco, referencia y monto');
+    if (!activeBank || selectedList.length === 0 || !isStep4Valid) return;
+
+    // Convert USD input to VES cents using BCV rate if Binance Pay, otherwise use VES directly
+    let reportedVesCents = Math.round(numericAmount * 100);
+    if (isBinance) {
+      if (bcvQuote?.available && bcvQuote.rate) {
+        reportedVesCents = convertUsdCentsToVesCents(Math.round(numericAmount * 100), bcvQuote.rate);
+      } else {
+        setSubmitError('La tasa BCV no está disponible para registrar el equivalente.');
         return;
       }
     }
-    setStep((s) => Math.min(STEPS.length - 1, s + 1));
-  };
 
-  const handleSubmit = async () => {
-    if (!online) {
-      toast.error('Sin conexión', 'Conéctate a internet para enviar tu pago.');
-      return;
-    }
-    if (!activeBank || selectedList.length === 0) return;
-    const vesCents = Math.round(Number(reportedVes) * 100);
+    submitGuardRef.current = true;
     setSubmitting(true);
+    setSubmitError(null);
     try {
+      const finalOrigin = isBinance ? 'Binance Pay' : originBank.trim();
       const idemKey = `${selectedList.map((i) => i.id).join('_').slice(0, 24)}_${referenceNumber.trim()}_${Date.now()}`;
       if (selectedList.length === 1) {
         await albaCreditApi.submitPaymentReport({
           installmentId: selectedList[0].id,
           bankAccountId: activeBank.id,
-          originBank: originBank.trim(),
+          originBank: finalOrigin,
           referenceNumber: referenceNumber.trim(),
-          reportedAmountVesCents: vesCents,
+          reportedAmountVesCents: reportedVesCents,
           bonusAppliedCents: appliedBonusCents,
           paymentDate,
           receiptImageDataUrl: receiptImage,
@@ -174,300 +369,601 @@ export const ClientPayWizard: React.FC<Props> = ({
         await albaCreditApi.submitBatchPaymentReport({
           installmentIds: selectedList.map((i) => i.id),
           bankAccountId: activeBank.id,
-          originBank: originBank.trim(),
+          originBank: finalOrigin,
           referenceNumber: referenceNumber.trim(),
-          reportedAmountVesCents: vesCents,
+          reportedAmountVesCents: reportedVesCents,
           bonusAppliedCents: appliedBonusCents,
           paymentDate,
           receiptImageDataUrl: receiptImage,
           idempotencyKey: idemKey,
         });
       }
+
       try {
-        localStorage.setItem('alba_last_bank_account_id', activeBank.id);
+        localStorage.setItem(LAST_BANK_KEY, activeBank.id);
         setLastUsedBankId(activeBank.id);
+        sessionStorage.removeItem(STORAGE_KEY);
       } catch {
         // ignore
       }
-      setDoneResult({ ref: referenceNumber.trim(), count: selectedList.length, usdCents: totalUsdCents });
-      toast.success('Pago reportado', 'Tu comprobante quedó En revisión.');
+
+      setDoneResult({
+        ref: referenceNumber.trim(),
+        count: selectedList.length,
+        usdCents: totalUsdCents,
+        vesCents: reportedVesCents,
+        methodName: activeBank.label || activeBank.bankName,
+        isBinance,
+      });
+      setStep(4);
+      toast.success('Pago enviado', 'Tu reporte quedó En revisión.');
     } catch (err) {
-      toast.error('No se pudo reportar el pago', err instanceof Error ? err.message : 'Error de red');
+      const msg = err instanceof Error ? err.message : 'Error de red al enviar el pago';
+      setSubmitError(msg);
+      toast.error('No se pudo enviar el pago', msg);
     } finally {
       setSubmitting(false);
+      submitGuardRef.current = false;
     }
   };
 
-  if (doneResult) {
+  const screenMeta = [
+    { title: '¿Qué deseas pagar?', help: 'Marca una o varias cuotas pendientes. Si tienes bono disponible, puedes aplicarlo aquí.' },
+    { title: 'Selecciona un método de pago', help: 'Elige si pagarás en Bolívares (Bs) o Binance Pay y toca la cuenta que prefieras.' },
+    { title: 'Realiza tu pago', help: 'Copia los datos exactos, haz el pago en tu banco y al volver toca "Ya pagué".' },
+    { title: 'Confirma tu pago', help: 'Escribe la referencia o ID de la orden. El comprobante es opcional.' },
+    { title: 'Pago en revisión', help: 'El administrador verificará tu referencia para bajar tu deuda y sumar tus puntos.' },
+  ][step];
+
+  // Screen 5: ESTADO
+  if (step === 4 && doneResult) {
     return (
-      <Card className="space-y-4 text-center">
-        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-400">
-          <CheckCircle2 className="h-8 w-8" />
-        </div>
-        <Badge tone="warning">En revisión</Badge>
-        <h2 className="text-xl font-extrabold text-white">¡Recibimos tu reporte!</h2>
-        <p className="text-sm text-[#94a3b8]">
-          Referencia <strong className="text-white">{doneResult.ref}</strong> por{' '}
-          <strong className="text-orange-300">{formatUsdCents(doneResult.usdCents)}</strong> ({doneResult.count}{' '}
-          cuota{doneResult.count > 1 ? 's' : ''}). Te avisaremos en la campana apenas se confirme en banco.
-        </p>
-        <Button variant="primary" onClick={onSuccess} className="w-full">
-          Ver en Actividad
-        </Button>
-      </Card>
-    );
-  }
+      <div className="space-y-4 pb-8 transition-all duration-300">
+        <Card className="space-y-5 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-6 text-center">
+          <div className="mx-auto flex h-16 w-16 animate-bounce items-center justify-center rounded-full bg-emerald-500/15 text-emerald-400">
+            <CheckCircle2 className="h-9 w-9" />
+          </div>
+          <div className="space-y-1">
+            <Badge tone="warning">En revisión</Badge>
+            <h2 className="pt-1 text-[24px] font-extrabold leading-tight text-[#f1f5f9]">Pago en revisión</h2>
+            <p className="text-xs text-[#94a3b8]">
+              Tu deuda bajará y tus puntos se sumarán apenas el administrador confirme el pago.
+            </p>
+          </div>
 
-  return (
-    <div className="space-y-5">
-      <Stepper steps={STEPS} current={step} />
-
-      <Card className="space-y-5">
-        {step === 0 && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-extrabold text-white">Elige qué cuotas pagar</h2>
-              {sortedInstallments.length > 1 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => setSelectedIds(sortedInstallments.map((i) => i.id))}
-                >
-                  Liquidar todo ({sortedInstallments.length})
-                </Button>
-              )}
+          <div className="space-y-2 rounded-[16px] border border-[#1e293b] bg-[#090b10] p-4 text-left text-xs tabular-nums">
+            <div className="flex justify-between gap-2">
+              <span className="text-[#94a3b8]">Método</span>
+              <strong className="text-[#f1f5f9]">{doneResult.methodName}</strong>
             </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#94a3b8]">{doneResult.isBinance ? 'ID de orden' : 'Referencia'}</span>
+              <strong className="text-[#f97316]">{doneResult.ref}</strong>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#94a3b8]">Cuotas</span>
+              <strong className="text-[#f1f5f9]">{doneResult.count}</strong>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#94a3b8]">Monto</span>
+              <strong className="text-[#f1f5f9]">
+                {doneResult.isBinance
+                  ? formatUsdCents(doneResult.usdCents)
+                  : `${formatVesCents(doneResult.vesCents)} (${formatUsdCents(doneResult.usdCents)})`}
+              </strong>
+            </div>
+          </div>
 
-            {sortedInstallments.length === 0 ? (
-              <p className="text-sm text-emerald-300">¡Estás al día! No tienes cuotas pendientes de Alba Credit.</p>
-            ) : (
-              <div className="space-y-2.5">
-                {sortedInstallments.map((inst) => {
-                  const checked = selectedIds.includes(inst.id);
-                  const overdue = inst.dueDate < today;
-                  const ves =
-                    bcvQuote?.available && bcvQuote.rate
-                      ? convertUsdCentsToVesCents(inst.remainingUsdCents, bcvQuote.rate)
-                      : null;
-                  return (
-                    <label
-                      key={inst.id}
-                      className={`flex cursor-pointer items-center justify-between gap-3 rounded-2xl border p-4 transition ${
-                        checked ? 'border-[#f97316] bg-orange-500/10' : 'border-[#1e293b] bg-[#090b10]'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleId(inst.id)}
-                          className="h-5 w-5 accent-[#f97316]"
-                        />
-                        <div>
-                          <p className="text-sm font-bold text-white">
-                            Cuota {inst.installmentNumber}/{inst.totalInstallments}
-                          </p>
-                          <p className="text-xs text-[#94a3b8]">Vence {formatShortDate(inst.dueDate)}</p>
-                        </div>
-                      </div>
-                      <div className="text-right tabular-nums">
-                        <p className="text-sm font-extrabold text-white">{formatUsdCents(inst.remainingUsdCents)}</p>
-                        {ves !== null && <p className="text-xs text-[#94a3b8]">{formatVesCents(ves)}</p>}
-                        {overdue && <Badge tone="danger" className="mt-1">Vencida</Badge>}
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-
-            {legacyFiadoDebtUsd > 0 && (
-              <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
-                Tienes un <strong>Fiado anterior</strong> pendiente de <strong>${legacyFiadoDebtUsd.toFixed(2)} USD</strong>. Puedes abonarlo directamente en caja en el gimnasio.
-              </div>
-            )}
-
-            {rawTotalUsdCents > 0 && maxBonusCents > 0 && (
-              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 text-xs">
-                <div>
-                  <p className="font-bold text-emerald-200">🎁 Usar mi bono de regalo (opcional)</p>
-                  <p className="text-[11px] text-emerald-200/80">
-                    Descuenta hasta {formatUsdCents(maxBonusCents)} (máx. {maxBonusCoveragePct}% del pago)
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={useBonus}
-                  onChange={(e) => setUseBonus(e.target.checked)}
-                  className="h-5 w-5 accent-emerald-500"
-                />
-              </label>
-            )}
-
-            {totalUsdCents > 0 && (
-              <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 tabular-nums transition-all duration-300">
-                <p className="text-xs text-[#94a3b8]">
-                  Total a pagar ({selectedList.length} cuota/s)
-                  {appliedBonusCents > 0 ? ` · Bono aplicado -${formatUsdCents(appliedBonusCents)}` : ''}
-                </p>
-                <p className="mt-0.5 text-2xl font-extrabold text-white">{formatUsdCents(totalUsdCents)}</p>
-                <p className="text-xs font-semibold text-orange-300">
-                  {totalVesCents !== null && bcvQuote?.rate
-                    ? `${formatVesCents(totalVesCents)} · Tasa BCV Bs. ${bcvQuote.rate.toFixed(4)} (${formatShortDate(bcvQuote.effectiveDate)})`
-                    : 'Tasa BCV no disponible en este momento'}
-                </p>
-              </div>
-            )}
-
-            {totalUsdCents > 0 && (
-              <Button type="button" variant="secondary" onClick={() => setGymPayOpen(true)} className="w-full">
-                <Store className="h-4 w-4" />
-                <span>Pagaré en el gimnasio</span>
+          <div className="space-y-3">
+            <Button
+              type="button"
+              variant="primary"
+              onClick={onSuccess}
+              className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
+            >
+              Ver mi actividad
+            </Button>
+            {onGoHome && (
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={onGoHome}
+                className="min-h-[52px] w-full rounded-[16px] text-sm font-bold"
+              >
+                <Home className="h-4 w-4" />
+                <span>Volver al inicio</span>
               </Button>
             )}
           </div>
-        )}
+        </Card>
+      </div>
+    );
+  }
 
-        {step === 1 && (
-          <div className="space-y-4">
-            <h2 className="flex items-center gap-2 text-base font-extrabold text-white">
-              <Building2 className="h-5 w-5 text-orange-400" />
-              Datos bancarios de Alba Fitness
-            </h2>
-            {bankAccounts.length === 0 ? (
-              <div className="space-y-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 text-xs text-amber-200">
-                <p className="font-bold">El gym aún no publicó cuentas bancarias activas.</p>
-                <p>Escríbenos por WhatsApp para recibir los datos actualizados de pago.</p>
-                <a
-                  href="https://wa.me/584120000000?text=Hola%20Alba%20Fitness%2C%20necesito%20los%20datos%20bancarios%20para%20pagar%20mi%20cuota"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-h-[42px] items-center justify-center rounded-xl bg-emerald-500 px-4 text-xs font-bold text-slate-950"
-                >
-                  Escribir por WhatsApp
-                </a>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPayChannel('bs');
-                      const firstBs = bankAccounts.find((x) => x.accountType !== 'binance');
-                      if (firstBs) {
-                        setSelectedBankId(firstBs.id);
-                        setOriginBank('');
-                      }
-                    }}
-                    className={`min-h-[42px] rounded-xl text-xs font-extrabold transition ${
-                      payChannel === 'bs' ? 'bg-[#f97316] text-slate-950' : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    Bolívares (Bs)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPayChannel('binance');
-                      const firstBin = bankAccounts.find((x) => x.accountType === 'binance');
-                      if (firstBin) {
-                        setSelectedBankId(firstBin.id);
-                        setOriginBank('Binance Pay');
-                        if (totalVesCents !== null) setReportedVes((totalVesCents / 100).toFixed(2));
-                      }
-                    }}
-                    className={`min-h-[42px] rounded-xl text-xs font-extrabold transition ${
-                      payChannel === 'binance' ? 'bg-[#f97316] text-slate-950' : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    Binance Pay
-                  </button>
-                </div>
+  // Data rows for Screen 3 (DATOS)
+  const dataRows: { key: string; label: string; display: string; copyValue: string }[] = activeBank
+    ? isBinance
+      ? [
+          {
+            key: 'correo',
+            label: 'Correo Binance Pay',
+            display: activeBank.accountNumberOrPhone,
+            copyValue: sanitizeCopyValue(activeBank.accountNumberOrPhone, 'text'),
+          },
+          {
+            key: 'titular',
+            label: 'Titular',
+            display: activeBank.accountHolder,
+            copyValue: sanitizeCopyValue(activeBank.accountHolder, 'text'),
+          },
+          {
+            key: 'monto_usd',
+            label: 'Monto USD',
+            display: `$${(totalUsdCents / 100).toFixed(2)} USD`,
+            copyValue: (totalUsdCents / 100).toFixed(2),
+          },
+        ]
+      : [
+          {
+            key: 'beneficiario',
+            label: 'Beneficiario',
+            display: activeBank.accountHolder,
+            copyValue: sanitizeCopyValue(activeBank.accountHolder, 'text'),
+          },
+          {
+            key: 'cedula',
+            label: 'Cédula / RIF',
+            display: activeBank.taxOrPersonalId,
+            copyValue: sanitizeCopyValue(activeBank.taxOrPersonalId, 'id'),
+          },
+          {
+            key: 'banco',
+            label: 'Banco',
+            display: activeBank.bankCode ? `${activeBank.bankCode} - ${activeBank.bankName}` : activeBank.bankName,
+            copyValue: activeBank.bankCode ? `${activeBank.bankCode} - ${activeBank.bankName}` : activeBank.bankName,
+          },
+          {
+            key: 'cuenta_tel',
+            label: activeBank.accountType === 'pago_movil' ? 'Teléfono' : 'Cuenta (20 dígitos)',
+            display: activeBank.accountNumberOrPhone,
+            copyValue: sanitizeCopyValue(activeBank.accountNumberOrPhone, 'numeric'),
+          },
+          ...(totalVesCents !== null
+            ? [
+                {
+                  key: 'monto_bs',
+                  label: 'Monto en Bs',
+                  display: formatVesCents(totalVesCents),
+                  copyValue: (totalVesCents / 100).toFixed(2),
+                },
+              ]
+            : []),
+        ]
+    : [];
 
-                {filteredBanks.length === 0 ? (
-                  <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 text-center text-xs text-[#94a3b8]">
-                    No hay cuentas activas en {payChannel === 'binance' ? 'Binance Pay' : 'Bolívares'} todavía.
-                  </div>
-                ) : (
-                  filteredBanks.map((b) => {
-                    const active = (activeBank?.id || '') === b.id;
-                    const binance = b.accountType === 'binance';
-                    const isLastUsed = lastUsedBankId === b.id;
-                    const rows: [string, string][] = binance
-                      ? [['Correo Binance Pay', b.accountNumberOrPhone], ['Beneficiario', b.accountHolder]]
-                      : [['Beneficiario', b.accountHolder], ['Cédula / RIF', b.taxOrPersonalId],
-                         [b.accountType === 'pago_movil' ? 'Teléfono' : 'Número de cuenta', b.accountNumberOrPhone],
-                         ['Banco', b.bankCode ? `${b.bankCode} - ${b.bankName}` : b.bankName]];
-                    if (totalVesCents !== null && !binance) rows.push(['Monto en Bs', (totalVesCents / 100).toFixed(2)]);
-                    if (binance) rows.push(['Monto en USD', (totalUsdCents / 100).toFixed(2)]);
-                    return (
-                      <div key={b.id} className={`rounded-2xl border p-4 ${active ? 'border-[#f97316] bg-orange-500/10' : 'border-[#1e293b] bg-[#090b10]'}`}>
-                        <button type="button" className="flex min-h-[48px] w-full items-center gap-3 text-left"
-                          onClick={() => {
-                            setSelectedBankId(b.id);
-                            setOriginBank(binance ? 'Binance Pay' : '');
-                            if (binance && totalVesCents !== null) setReportedVes((totalVesCents / 100).toFixed(2));
-                            try {
-                              localStorage.setItem('alba_last_bank_account_id', b.id);
-                              setLastUsedBankId(b.id);
-                            } catch {
-                              // ignore
-                            }
-                          }}>
-                          <BankLogo code={b.bankCode} binance={binance} />
-                          <span className="min-w-0 flex-1">
-                            <span className="flex flex-wrap items-center gap-2">
-                              <span className="text-sm font-extrabold text-white">{b.label || b.bankName}</span>
-                              {isLastUsed && <Badge tone="info">Usado por última vez</Badge>}
-                            </span>
-                            <span className="block text-xs text-[#94a3b8]">{binance ? 'Binance Pay' : b.accountType.replace('_', ' ')}</span>
-                          </span>
-                        </button>
-                        {active && rows.map(([k, v]) => (
-                          <div key={k} className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[#0f172a] p-3">
-                            <div className="min-w-0">
-                              <p className="text-xs text-[#94a3b8]">{k}</p>
-                              <p className="break-all text-sm font-bold text-white">{v}</p>
-                            </div>
-                            <Button type="button" size="sm" variant="ghost" aria-label={`Copiar ${k}`}
-                              onClick={() => handleCopyField(`${k}_${b.id}`, v, k)}>
-                              {copiedKey === `${k}_${b.id}` ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
+  return (
+    <div className="space-y-4 pb-28 md:pb-6">
+      {/* Binance-style Top Bar: Back Arrow (left) · Step Indicator · Help "?" (right) */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            aria-label="Atrás"
+            onClick={() => {
+              if (step > 0) {
+                setStep((s) => (s > 0 ? ((s - 1) as 0 | 1 | 2 | 3) : 0));
+              } else if (onGoHome) {
+                onGoHome();
+              }
+            }}
+            className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#1e293b] bg-[#0f172a] text-[#f1f5f9] transition hover:border-[#f97316]"
+          >
+            <ArrowLeft className="h-5 w-5" />
+          </button>
+
+          {/* Compact progress bars (4 active steps before Estado) */}
+          <div className="flex flex-1 items-center justify-center gap-1.5 px-3">
+            {[0, 1, 2, 3].map((i) => (
+              <span
+                key={i}
+                className={`h-1.5 flex-1 rounded-full transition-all duration-200 ${
+                  i <= step ? 'bg-[#f97316]' : 'bg-[#1e293b]'
+                }`}
+              />
+            ))}
+          </div>
+
+          <button
+            type="button"
+            aria-label="Ayuda"
+            onClick={() => setHelpOpen((v) => !v)}
+            className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#1e293b] bg-[#0f172a] text-[#94a3b8] transition hover:text-[#f1f5f9]"
+          >
+            <HelpCircle className="h-5 w-5" />
+          </button>
+        </div>
+
+        <h1 className="text-[24px] font-extrabold leading-tight text-[#f1f5f9]">{screenMeta.title}</h1>
+
+        {helpOpen && (
+          <div className="rounded-[16px] border border-sky-500/30 bg-sky-500/10 p-3.5 text-xs text-sky-200">
+            {screenMeta.help}
           </div>
         )}
+      </div>
 
-        {step === 2 && (
-          <div className="space-y-4">
-            <h2 className="text-base font-extrabold text-white">Datos de tu transferencia</h2>
+      {/* SCREEN 1: QUÉ PAGAR */}
+      {step === 0 && (
+        <div className="space-y-3 transition-all duration-200">
+          {sortedInstallments.length > 1 && (
+            <div className="flex justify-end">
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => setSelectedIds(sortedInstallments.map((i) => i.id))}
+                className="rounded-[12px]"
+              >
+                Liquidar todo ({sortedInstallments.length})
+              </Button>
+            </div>
+          )}
+
+          {sortedInstallments.length === 0 ? (
+            <Card className="rounded-[16px] border-[#1e293b] bg-[#0f172a] p-5 text-center">
+              <p className="text-sm font-bold text-emerald-300">
+                ¡Estás al día! No tienes cuotas pendientes de Alba Credit.
+              </p>
+            </Card>
+          ) : (
+            <div className="space-y-3">
+              {sortedInstallments.map((inst) => {
+                const checked = selectedIds.includes(inst.id);
+                const overdue = inst.dueDate < today;
+                const ves =
+                  bcvQuote?.available && bcvQuote.rate
+                    ? convertUsdCentsToVesCents(inst.remainingUsdCents, bcvQuote.rate)
+                    : null;
+                return (
+                  <label
+                    key={inst.id}
+                    className={`flex cursor-pointer items-center justify-between gap-3 rounded-[16px] border p-4 transition duration-200 ${
+                      checked
+                        ? 'border-[#f97316] bg-orange-500/10'
+                        : 'border-[#1e293b] bg-[#0f172a]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleId(inst.id)}
+                        className="h-5 w-5 accent-[#f97316]"
+                      />
+                      <div>
+                        <p className="text-sm font-extrabold text-[#f1f5f9]">
+                          Cuota {inst.installmentNumber}/{inst.totalInstallments}
+                        </p>
+                        <p className="text-xs text-[#94a3b8]">Vence {formatShortDate(inst.dueDate)}</p>
+                      </div>
+                    </div>
+                    <div className="text-right tabular-nums">
+                      <p className="text-sm font-extrabold text-[#f1f5f9]">{formatUsdCents(inst.remainingUsdCents)}</p>
+                      {ves !== null && <p className="text-xs text-[#94a3b8]">{formatVesCents(ves)}</p>}
+                      {overdue && <Badge tone="danger" className="mt-1">Vencida</Badge>}
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+
+          {legacyFiadoDebtUsd > 0 && (
+            <div className="rounded-[16px] border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200">
+              Tienes un <strong>Fiado anterior</strong> pendiente de{' '}
+              <strong>${legacyFiadoDebtUsd.toFixed(2)} USD</strong>. Puedes abonarlo directamente en caja.
+            </div>
+          )}
+
+          {rawTotalUsdCents > 0 && maxBonusCents > 0 && (
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-[16px] border border-emerald-500/35 bg-emerald-500/10 p-4 text-xs">
+              <div>
+                <p className="font-bold text-emerald-200">🎁 Usar mi bono de regalo (opcional)</p>
+                <p className="text-[11px] text-emerald-200/80">
+                  Descuenta hasta {formatUsdCents(maxBonusCents)} (máx. {maxBonusCoveragePct}% del pago)
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={useBonus}
+                onChange={(e) => setUseBonus(e.target.checked)}
+                className="h-5 w-5 accent-emerald-500"
+              />
+            </label>
+          )}
+
+          {totalUsdCents > 0 && (
+            <Card className="rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 tabular-nums">
+              <p className="text-xs text-[#94a3b8]">
+                Total a pagar ({selectedList.length} cuota{selectedList.length > 1 ? 's' : ''})
+                {appliedBonusCents > 0 ? ` · Bono -${formatUsdCents(appliedBonusCents)}` : ''}
+              </p>
+              <p className="mt-1 text-2xl font-extrabold text-[#f1f5f9]">{formatUsdCents(totalUsdCents)}</p>
+              <p className="mt-0.5 text-xs font-semibold text-[#f97316]">
+                {totalVesCents !== null && bcvQuote?.rate
+                  ? `${formatVesCents(totalVesCents)} · Tasa BCV Bs. ${bcvQuote.rate.toFixed(4)}`
+                  : 'Tasa BCV no disponible en este momento'}
+              </p>
+            </Card>
+          )}
+
+          {totalUsdCents > 0 && (
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => setGymPayOpen(true)}
+              className="min-h-[48px] w-full rounded-[16px]"
+            >
+              <Store className="h-4 w-4" />
+              <span>Pagaré en el gimnasio</span>
+            </Button>
+          )}
+        </div>
+      )}
+
+      {/* SCREEN 2: MÉTODO */}
+      {step === 1 && (
+        <div className="space-y-4 transition-all duration-200">
+          {/* Pill Selector: Bs | Binance */}
+          <div className="grid grid-cols-2 gap-1.5 rounded-full border border-[#1e293b] bg-[#0f172a] p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setPayChannel('bs');
+                const firstBs = sortedBanks.find((x) => x.accountType !== 'binance');
+                if (firstBs) setSelectedBankId(firstBs.id);
+              }}
+              className={`min-h-[44px] rounded-full text-sm font-extrabold transition duration-200 ${
+                payChannel === 'bs' ? 'bg-[#f97316] text-slate-950 shadow' : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+              }`}
+            >
+              Bs
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPayChannel('binance');
+                const firstBin = sortedBanks.find((x) => x.accountType === 'binance');
+                if (firstBin) setSelectedBankId(firstBin.id);
+              }}
+              className={`min-h-[44px] rounded-full text-sm font-extrabold transition duration-200 ${
+                payChannel === 'binance' ? 'bg-[#f97316] text-slate-950 shadow' : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+              }`}
+            >
+              Binance
+            </button>
+          </div>
+
+          {sortedBanks.length === 0 ? (
+            <Card className="space-y-3 rounded-[16px] border-amber-500/35 bg-amber-500/10 p-4 text-xs text-amber-200">
+              <p className="font-bold">El gimnasio aún no publicó métodos de pago activos.</p>
+              <p>Escríbenos por WhatsApp para recibir los datos actualizados.</p>
+              <a
+                href="https://wa.me/584120000000?text=Hola%20Alba%20Fitness%2C%20necesito%20los%20datos%20para%20pagar%20mi%20cuota"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-emerald-500 px-4 text-xs font-bold text-slate-950"
+              >
+                Escribir por WhatsApp
+              </a>
+            </Card>
+          ) : filteredBanks.length === 0 ? (
+            <Card className="rounded-[16px] border-[#1e293b] bg-[#0f172a] p-5 text-center text-xs text-[#94a3b8]">
+              No hay métodos activos en {payChannel === 'binance' ? 'Binance Pay' : 'Bolívares (Bs)'} en este momento.
+            </Card>
+          ) : (
+            <div className="space-y-3">
+              {filteredBanks.map((b) => {
+                const selected = activeBank?.id === b.id;
+                const isLastUsed = lastUsedBankId === b.id;
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setSelectedBankId(b.id)}
+                    className={`flex w-full items-center gap-3.5 rounded-[16px] border p-4 text-left transition duration-200 ${
+                      selected
+                        ? 'border-[#f97316] bg-orange-500/10 shadow-md shadow-orange-500/10'
+                        : 'border-[#1e293b] bg-[#0f172a] hover:border-[#334155]'
+                    }`}
+                  >
+                    <BankLogo code={b.bankCode} binance={b.accountType === 'binance'} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="truncate text-sm font-extrabold text-[#f1f5f9]">{b.label || b.bankName}</p>
+                        {isLastUsed && <Badge tone="info">Usado por última vez</Badge>}
+                      </div>
+                      <p className="mt-0.5 text-xs text-[#94a3b8]">{getMethodTypeLabel(b)}</p>
+                    </div>
+                    <span
+                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                        selected ? 'border-[#f97316] bg-[#f97316] text-slate-950' : 'border-[#334155]'
+                      }`}
+                    >
+                      {selected && <Check className="h-3.5 w-3.5 stroke-[3]" />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SCREEN 3: DATOS (Binance Deposit Style) */}
+      {step === 2 && activeBank && (
+        <div className="space-y-3 transition-all duration-200">
+          {/* Large Total Header */}
+          <Card className="space-y-1 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 text-center tabular-nums">
+            <p className="text-xs font-semibold text-[#94a3b8]">Total exacto a transferir</p>
+            <p className="text-3xl font-extrabold text-[#f1f5f9]">
+              {isBinance
+                ? `${formatUsdCents(totalUsdCents)} USD`
+                : totalVesCents !== null
+                  ? formatVesCents(totalVesCents)
+                  : formatUsdCents(totalUsdCents)}
+            </p>
+            {!isBinance && totalVesCents !== null && (
+              <p className="text-xs text-[#94a3b8]">
+                Equivalente a {formatUsdCents(totalUsdCents)} · BCV Bs. {bcvQuote?.rate?.toFixed(4)}
+              </p>
+            )}
+          </Card>
+
+          {/* Method identity + Cambiar método */}
+          <div className="flex items-center justify-between gap-2 rounded-[16px] border border-[#1e293b] bg-[#0f172a] p-3.5">
+            <div className="flex min-w-0 items-center gap-3">
+              <BankLogo code={activeBank.bankCode} binance={isBinance} />
+              <div className="min-w-0">
+                <p className="truncate text-sm font-extrabold text-[#f1f5f9]">
+                  {activeBank.label || activeBank.bankName}
+                </p>
+                <p className="text-xs text-[#94a3b8]">{getMethodTypeLabel(activeBank)}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStep(1)}
+              className="shrink-0 rounded-xl border border-[#1e293b] bg-[#090b10] px-3 py-2 text-xs font-bold text-[#f97316] hover:border-[#f97316]"
+            >
+              Cambiar método
+            </button>
+          </div>
+
+          {/* Copiar todo button above individual boxes */}
+          <button
+            type="button"
+            onClick={handleCopyAll}
+            className="press-scale flex min-h-[48px] w-full items-center justify-center gap-2 rounded-[16px] border border-[#f97316]/50 bg-orange-500/10 px-4 text-sm font-extrabold text-[#f97316] transition duration-200 hover:bg-orange-500/15"
+          >
+            {copiedKey === 'copy_all' ? (
+              <>
+                <Check className="h-4 w-4 text-emerald-400" />
+                <span className="text-emerald-400">Copiado</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-4 w-4" />
+                <span>Copiar todo</span>
+              </>
+            )}
+          </button>
+
+          {/* Individual Copy Boxes */}
+          <div className="space-y-3">
+            {dataRows.map((row) => {
+              const isCopied = copiedKey === row.key;
+              return (
+                <div
+                  key={row.key}
+                  className="flex items-center justify-between gap-3 rounded-[16px] border border-[#1e293b] bg-[#0f172a] p-4"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs text-[#94a3b8]">{row.label}</p>
+                    <p className="mt-0.5 select-all break-all text-base font-extrabold text-[#f1f5f9] tabular-nums">
+                      {row.display}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`Copiar ${row.label}`}
+                    onClick={() => copyTextWithFeedback(row.key, row.copyValue)}
+                    className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition duration-200 ${
+                      isCopied
+                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                        : 'border-[#1e293b] bg-[#090b10] text-[#f1f5f9] hover:border-[#f97316]'
+                    }`}
+                  >
+                    {isCopied ? <Check className="h-5 w-5" /> : <Copy className="h-5 w-5" />}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          {activeBank.instructions && (
+            <div className="rounded-[16px] border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200">
+              {activeBank.instructions}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SCREEN 4: REFERENCIA (slides in 250ms) */}
+      {step === 3 && activeBank && (
+        <div className="animate-alba-tab space-y-4">
+          <Card className="space-y-4 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4">
+            {/* Reference / Order ID + Paste Button */}
+            <div>
+              <label className="mb-1.5 block text-xs font-semibold text-[#94a3b8]">
+                {isBinance ? 'ID de la orden Binance Pay *' : 'Número de referencia *'}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  inputMode={isBinance ? 'text' : 'numeric'}
+                  value={referenceNumber}
+                  onChange={(e) => setReferenceNumber(e.target.value)}
+                  placeholder={isBinance ? 'Ej. 283940192837' : 'Últimos dígitos o referencia completa'}
+                  className="min-h-[48px] min-w-0 flex-1 rounded-[14px] border border-[#334155] bg-[#090b10] px-3.5 text-sm font-bold text-[#f1f5f9] placeholder:text-slate-500 focus:border-[#f97316] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handlePasteReference}
+                  className="flex min-h-[48px] shrink-0 items-center gap-1.5 rounded-[14px] border border-[#334155] bg-[#090b10] px-3.5 text-xs font-extrabold text-[#f97316] hover:border-[#f97316]"
+                >
+                  <ClipboardPaste className="h-4 w-4" />
+                  <span>Pegar</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Origin Bank (Bs only, hidden for Binance) */}
+            {!isBinance && (
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-[#94a3b8]">
+                  Banco desde el que pagaste *
+                </label>
+                <select
+                  aria-label="Banco desde el que pagaste"
+                  value={originBank}
+                  onChange={(e) => setOriginBank(e.target.value)}
+                  className="min-h-[48px] w-full rounded-[14px] border border-[#334155] bg-[#090b10] px-3 text-sm text-[#f1f5f9]"
+                >
+                  <option value="">Selecciona tu banco</option>
+                  {Object.entries(VE_BANKS).map(([code, name]) => (
+                    <option key={code} value={name}>
+                      {code} · {name}
+                    </option>
+                  ))}
+                  <option value="Otro banco">Otro banco</option>
+                </select>
+              </div>
+            )}
+
             <div className="grid gap-3 sm:grid-cols-2">
-              <Input
-                label={activeBank?.accountType === 'binance' ? 'Método *' : 'Banco de origen *'}
-                value={originBank}
-                onChange={(e) => setOriginBank(e.target.value)}
-                placeholder="Ej. Banesco, BDV, Mercantil"
-              />
-              <Input
-                label="Número de referencia *"
-                value={referenceNumber}
-                onChange={(e) => setReferenceNumber(e.target.value)}
-                placeholder="Últimos dígitos o ref. completa"
-              />
               <MoneyInput
-                label="Monto transferido (Bs) *"
-                currency="VES"
-                value={reportedVes}
-                onChange={setReportedVes}
-                placeholder={totalVesCents ? (totalVesCents / 100).toFixed(2) : '0.00'}
+                label={isBinance ? 'Monto pagado (USD) *' : 'Monto pagado (Bs) *'}
+                currency={isBinance ? 'USD' : 'VES'}
+                value={reportedAmount}
+                onChange={setReportedAmount}
+                placeholder={
+                  isBinance
+                    ? (totalUsdCents / 100).toFixed(2)
+                    : totalVesCents
+                      ? (totalVesCents / 100).toFixed(2)
+                      : '0.00'
+                }
               />
               <Input
                 label="Fecha del pago *"
@@ -477,89 +973,110 @@ export const ClientPayWizard: React.FC<Props> = ({
               />
             </div>
 
-            <div className="space-y-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4">
-              <p className="text-xs font-semibold text-slate-300">
-                {receiptImage ? 'Comprobante cargado listo para enviar' : 'Comprobante (opcional)'}
+            {/* Optional Receipt */}
+            <div className="space-y-2.5 rounded-[16px] border border-[#1e293b] bg-[#090b10] p-4">
+              <p className="text-xs font-semibold text-[#94a3b8]">
+                {receiptImage ? 'Comprobante adjunto listo' : 'Comprobante (opcional)'}
               </p>
-              <div className="grid gap-2 sm:grid-cols-2">
-                <label className="press-scale flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#334155] bg-[#0f172a] text-xs font-bold text-white hover:border-orange-500">
-                  <Upload className="h-4 w-4 text-orange-400" />
-                  <span>Subir comprobante</span>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="press-scale flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-[12px] border border-[#334155] bg-[#0f172a] text-xs font-bold text-[#f1f5f9] hover:border-[#f97316]">
+                  <Upload className="h-4 w-4 text-[#f97316]" />
+                  <span>Subir</span>
                   <input type="file" accept="image/*" onChange={handleReceiptFile} className="hidden" />
                 </label>
-                <label className="press-scale flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#334155] bg-[#0f172a] text-xs font-bold text-white hover:border-orange-500">
-                  <Camera className="h-4 w-4 text-orange-400" />
-                  <span>Tomar foto</span>
-                  <input type="file" accept="image/*" capture="environment" onChange={handleReceiptFile} className="hidden" />
+                <label className="press-scale flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-[12px] border border-[#334155] bg-[#0f172a] text-xs font-bold text-[#f1f5f9] hover:border-[#f97316]">
+                  <Camera className="h-4 w-4 text-[#f97316]" />
+                  <span>Foto</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    onChange={handleReceiptFile}
+                    className="hidden"
+                  />
                 </label>
               </div>
             </div>
-          </div>
-        )}
 
-        {step === 3 && (
-          <div className="space-y-4">
-            <h2 className="text-base font-extrabold text-white">Revisa y envía tu pago</h2>
-            <div className="space-y-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 text-sm tabular-nums">
-              <div className="flex justify-between">
-                <span className="text-[#94a3b8]">Cuotas incluidas</span>
-                <strong className="text-white">{selectedList.length}</strong>
+            {submitError && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                <span>{submitError}</span>
+                <button
+                  type="button"
+                  onClick={handleSubmit}
+                  className="inline-flex items-center gap-1 font-extrabold text-white underline"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Reintentar</span>
+                </button>
               </div>
-              <div className="flex justify-between">
-                <span className="text-[#94a3b8]">Equivalente USD</span>
-                <strong className="text-white">{formatUsdCents(totalUsdCents)}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#94a3b8]">Transferido (Bs)</span>
-                <strong className="text-orange-300">Bs. {Number(reportedVes || 0).toFixed(2)}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#94a3b8]">Banco / Referencia</span>
-                <strong className="text-white">{originBank} · {referenceNumber}</strong>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#94a3b8]">Cuenta receptora</span>
-                <strong className="text-white">{activeBank?.bankName}</strong>
-              </div>
-            </div>
-            <p className="text-xs text-[#94a3b8]">
-              Tu pago pasará a <strong>En revisión</strong> y se acreditará al confirmarse en el banco.
-            </p>
-          </div>
-        )}
+            )}
+          </Card>
+        </div>
+      )}
 
-        <div className="flex items-center justify-between gap-2 pt-2">
-          <Button type="button" variant="ghost" disabled={step === 0 || submitting} onClick={() => setStep((s) => Math.max(0, s - 1))}>
-            Atrás
-          </Button>
-          {step < STEPS.length - 1 ? (
-            <Button type="button" variant="primary" disabled={selectedList.length === 0} onClick={handleNext}>
-              {step === 1 ? 'Ya pagué' : 'Continuar'}
+      {/* FIXED 56PX PRIMARY CTA ABOVE BOTTOM NAV (never covers content thanks to pb-28) */}
+      <div className="fixed bottom-[76px] left-0 right-0 z-30 border-t border-[#1e293b]/80 bg-[#090b10]/95 px-4 py-3 backdrop-blur-md md:static md:border-t-0 md:bg-transparent md:px-0 md:py-0">
+        <div className="mx-auto max-w-4xl">
+          {step === 0 && (
+            <Button
+              type="button"
+              variant="primary"
+              disabled={selectedList.length === 0}
+              onClick={() => setStep(1)}
+              className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
+            >
+              Continuar
             </Button>
-          ) : (
+          )}
+          {step === 1 && (
+            <Button
+              type="button"
+              variant="primary"
+              disabled={!activeBank}
+              onClick={() => setStep(2)}
+              className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
+            >
+              Continuar
+            </Button>
+          )}
+          {step === 2 && (
+            <Button
+              type="button"
+              variant="primary"
+              disabled={!activeBank}
+              onClick={enterReferenceStep}
+              className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
+            >
+              Ya pagué
+            </Button>
+          )}
+          {step === 3 && (
             <Button
               type="button"
               variant="primary"
               loading={submitting}
-              disabled={!online || !bcvQuote?.available}
+              disabled={!isStep4Valid || submitting || !online || !bcvQuote?.available}
               onClick={handleSubmit}
+              className="min-h-[56px] w-full rounded-[16px] text-base font-extrabold"
             >
-              Enviar pago
+              Enviar para revisión
             </Button>
           )}
         </div>
-      </Card>
+      </div>
 
+      {/* Pay at Gym Info Modal */}
       <Modal open={gymPayOpen} onClose={() => setGymPayOpen(false)} title="Pagar en el gimnasio">
         <div className="space-y-4 text-sm">
           <p className="text-[#94a3b8]">
             Muestra este monto en recepción. El encargado registrará tu pago y recibirás tu recibo al instante.
           </p>
-          <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 text-center tabular-nums">
+          <div className="rounded-[16px] border border-[#1e293b] bg-[#090b10] p-4 text-center tabular-nums">
             <p className="text-xs text-[#94a3b8]">Monto a cancelar ({selectedList.length} cuota/s)</p>
-            <p className="mt-1 text-3xl font-extrabold text-white">{formatUsdCents(totalUsdCents)}</p>
+            <p className="mt-1 text-3xl font-extrabold text-[#f1f5f9]">{formatUsdCents(totalUsdCents)}</p>
             {totalVesCents !== null && bcvQuote?.rate && (
-              <p className="mt-1 text-xs font-semibold text-orange-300">
+              <p className="mt-1 text-xs font-semibold text-[#f97316]">
                 {formatVesCents(totalVesCents)} @ BCV Bs. {bcvQuote.rate.toFixed(4)}
               </p>
             )}
@@ -567,7 +1084,7 @@ export const ClientPayWizard: React.FC<Props> = ({
           <p className="text-xs text-amber-300">
             Nota: este aviso es solo informativo y no marca tus cuotas como pagadas hasta que las canceles en caja.
           </p>
-          <Button variant="primary" onClick={() => setGymPayOpen(false)} className="w-full">
+          <Button variant="primary" onClick={() => setGymPayOpen(false)} className="min-h-[48px] w-full rounded-[16px]">
             Entendido
           </Button>
         </div>

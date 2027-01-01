@@ -987,7 +987,7 @@ export const ClientCreditHub: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 3: PAGAR (4-step wizard) */}
+      {/* TAB 3: PAGAR (5-screen Binance-style wizard) */}
       {tab === 'pagar' && (
         <div className="animate-alba-tab">
           <ClientPayWizard
@@ -999,6 +999,7 @@ export const ClientCreditHub: React.FC = () => {
             maxBonusCoveragePct={ruleVersion.bonusMaxCoveragePercent ?? 50}
             legacyFiadoDebtUsd={legacyFiadoCents / 100}
             onSuccess={() => setTab('actividad')}
+            onGoHome={() => setTab('inicio')}
           />
         </div>
       )}
@@ -1066,14 +1067,35 @@ export const ClientCreditHub: React.FC = () => {
                     key={it.id}
                     className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 text-xs"
                   >
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <p className="font-bold text-white">{it.title}</p>
                       <p className="text-[11px] text-[#94a3b8]">{formatShortDate(it.date)} · {it.subtitle}</p>
+                      {it.report?.status === 'REJECTED' && it.report.rejectionReason && (
+                        <p className="mt-1 text-[11px] font-semibold text-rose-300">
+                          Motivo de rechazo: {it.report.rejectionReason}
+                        </p>
+                      )}
                     </div>
                     <div className="flex items-center gap-2.5">
                       {it.report && (it.report.status === 'CONFIRMED' || it.report.status === 'PARTIAL') && (
                         <Button size="sm" variant="secondary" onClick={() => handlePrintReceipt(it.report!)}>
                           Recibo
+                        </Button>
+                      )}
+                      {it.report?.status === 'REJECTED' && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => {
+                            try {
+                              sessionStorage.removeItem('alba_pay_wizard_v2');
+                            } catch {
+                              // ignore
+                            }
+                            openPayWith(it.report?.installmentId ? [it.report.installmentId] : []);
+                          }}
+                        >
+                          Reportar de nuevo
                         </Button>
                       )}
                       <div className="text-right tabular-nums">

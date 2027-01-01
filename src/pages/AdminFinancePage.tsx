@@ -7,6 +7,7 @@ import {
   Bell,
   Bot,
   Briefcase,
+  Building2,
   CheckCircle2,
   CreditCard,
   DollarSign,
@@ -60,6 +61,7 @@ type AdminModuleId =
   | 'clientes'
   | 'aprobaciones'
   | 'pagos'
+  | 'metodos_pago'
   | 'cobranza'
   | 'caja'
   | 'reportes'
@@ -79,6 +81,7 @@ export const AdminFinancePage: React.FC = () => {
   const toast = useToast();
 
   const [activeMod, setActiveMod] = useState<AdminModuleId>('resumen');
+  const [pagosInitialTab, setPagosInitialTab] = useState<'revisar' | 'cuentas'>('revisar');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [period, setPeriod] = useState<PeriodKey>('mes');
   const [customFrom, setCustomFrom] = useState(todayIsoDate().slice(0, 8) + '01');
@@ -326,6 +329,7 @@ export const AdminFinancePage: React.FC = () => {
       label: 'Dinero',
       items: [
         { id: 'pagos', label: '5 Pagos y conciliación', icon: ShieldCheck, badge: pendingReportsCount },
+        { id: 'metodos_pago', label: 'Métodos de pago', icon: Building2 },
         { id: 'cobranza', label: '6 Cobranza', icon: Bell, badge: dueTodayInstCount },
         { id: 'caja', label: '7 Caja y finanzas', icon: Wallet },
       ],
@@ -398,8 +402,18 @@ export const AdminFinancePage: React.FC = () => {
     <div className="mx-auto flex min-h-[calc(100vh-64px)] max-w-[1440px]">
       <Sidebar
         groups={sidebarGroups}
-        active={activeMod}
-        onChange={setActiveMod}
+        active={activeMod === 'pagos' && pagosInitialTab === 'cuentas' ? 'metodos_pago' : activeMod}
+        onChange={(id) => {
+          if (id === 'metodos_pago') {
+            setPagosInitialTab('cuentas');
+            setActiveMod('pagos');
+          } else if (id === 'pagos') {
+            setPagosInitialTab('revisar');
+            setActiveMod('pagos');
+          } else {
+            setActiveMod(id);
+          }
+        }}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
       />
@@ -547,7 +561,7 @@ export const AdminFinancePage: React.FC = () => {
                 <div className="space-y-2 text-xs">
                   {[
                     { label: 'Servicios y precios configurados', done: true, mod: 'configuracion' as const },
-                    { label: 'Cuenta bancaria receptora activa', done: hasBankAccount, mod: 'pagos' as const },
+                    { label: 'Cuenta bancaria receptora activa', done: hasBankAccount, mod: 'metodos_pago' as const },
                     { label: 'Tasa oficial BCV registrada', done: hasBcvRate, mod: 'creditos' as const },
                     { label: 'Equipo y roles revisados', done: users.length > 0, mod: 'equipo' as const },
                   ].map((step) => (
@@ -646,9 +660,9 @@ export const AdminFinancePage: React.FC = () => {
         )}
 
         {/* MODULE 5: PAGOS Y CONCILIACIÓN */}
-        {activeMod === 'pagos' && (
+        {(activeMod === 'pagos' || activeMod === 'metodos_pago') && (
           <div className="animate-alba-tab">
-            <OwnerReconciliationModule />
+            <OwnerReconciliationModule initialSubTab={activeMod === 'metodos_pago' ? 'cuentas' : pagosInitialTab} />
           </div>
         )}
 
@@ -804,7 +818,13 @@ export const AdminFinancePage: React.FC = () => {
         {/* MODULE 10: CONFIGURACIÓN */}
         {activeMod === 'configuracion' && (
           <div className="animate-alba-tab">
-            <OwnerConfigModule creditConfig={creditConfig} onOpenBanks={() => setActiveMod('pagos')} />
+            <OwnerConfigModule
+              creditConfig={creditConfig}
+              onOpenBanks={() => {
+                setPagosInitialTab('cuentas');
+                setActiveMod('pagos');
+              }}
+            />
           </div>
         )}
       </main>
@@ -844,6 +864,19 @@ export const AdminFinancePage: React.FC = () => {
       {/* Mobile "Más" Menu Sheet */}
       <BottomSheet open={moreOpen} onClose={() => setMoreOpen(false)} title="Todos los módulos">
         <div className="grid grid-cols-2 gap-2.5">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              setPagosInitialTab('cuentas');
+              setActiveMod('pagos');
+              setMoreOpen(false);
+            }}
+            className="border-orange-500/35 bg-orange-500/10 text-orange-200"
+          >
+            <Building2 className="h-4 w-4 text-orange-400" />
+            <span>Métodos de pago</span>
+          </Button>
           {[
             { id: 'aprobaciones' as const, label: 'Aprobaciones', badge: totalApprovalsBadge },
             { id: 'pagos' as const, label: 'Pagos y CSV', badge: pendingReportsCount },
@@ -858,6 +891,7 @@ export const AdminFinancePage: React.FC = () => {
               variant="secondary"
               size="sm"
               onClick={() => {
+                if (m.id === 'pagos') setPagosInitialTab('revisar');
                 setActiveMod(m.id);
                 setMoreOpen(false);
               }}

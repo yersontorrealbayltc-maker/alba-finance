@@ -587,7 +587,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'bankName', 'accountHolder', 'taxOrPersonalId', 'accountNumberOrPhone',
-          'accountType', 'currency', 'instructions', 'active', 'updatedBy', 'updatedAt', 'label', 'bankCode'
+          'accountType', 'currency', 'instructions', 'active', 'updatedBy', 'updatedAt', 'label', 'bankCode', 'order'
         ])
         && isNonEmptyString(data.bankName, 100)
         && isNonEmptyString(data.accountHolder, 120)
@@ -597,6 +597,7 @@ service cloud.firestore {
         && data.currency in ['VES', 'USD']
         && data.get('label', '') is string && data.get('label', '').size() <= 80
         && data.get('bankCode', '') is string && data.get('bankCode', '').size() <= 4
+        && data.get('order', 0) is number && data.get('order', 0) >= 0 && data.get('order', 0) <= 10000
         && data.instructions is string && data.instructions.size() <= 300
         && data.active is bool
         && isNonEmptyString(data.updatedBy, 128)

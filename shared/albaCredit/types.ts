@@ -174,6 +174,7 @@ export interface BankAccountConfig {
   currency: 'VES' | 'USD';
   label?: string;
   bankCode?: string;
+  order?: number;
   instructions: string;
   active: boolean;
   updatedBy: string;
