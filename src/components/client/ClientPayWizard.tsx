@@ -6,6 +6,7 @@ import { albaCreditApi } from '../../services/albaCreditClient';
 import { compressImageToDataUrl, formatShortDate, todayIsoDate } from '../../utils/financeEngine';
 import { Badge, Button, Card, Input, MoneyInput, Stepper } from '../ui/Primitives';
 import { Modal } from '../ui/Overlays';
+import { BankLogo } from '../ui/BankLogo';
 import { useToast } from '../ui/ToastProvider';
 import { useOnlineStatus } from '../OfflineBanner';
 
@@ -61,7 +62,7 @@ export const ClientPayWizard: React.FC<Props> = ({
   );
   const [useBonus, setUseBonus] = useState(false);
   const [selectedBankId, setSelectedBankId] = useState(() => bankAccounts[0]?.id || '');
-  const [originBank, setOriginBank] = useState('');
+  const [originBank, setOriginBank] = useState(() => (bankAccounts[0]?.accountType === 'binance' ? 'Binance Pay' : ''));
   const [paymentDate, setPaymentDate] = useState(today);
   const [reportedVes, setReportedVes] = useState('');
   const [referenceNumber, setReferenceNumber] = useState('');
@@ -118,8 +119,8 @@ export const ClientPayWizard: React.FC<Props> = ({
     }
     if (step === 2) {
       const vesCents = Math.round(Number(reportedVes) * 100);
-      if (!originBank.trim() || !referenceNumber.trim() || !receiptImage || !Number.isInteger(vesCents) || vesCents <= 0) {
-        toast.warning('Completa banco, referencia, monto en Bs y comprobante');
+      if (!originBank.trim() || !referenceNumber.trim() || !Number.isInteger(vesCents) || vesCents <= 0) {
+        toast.warning('Completa banco, referencia y monto');
         return;
       }
     }
@@ -322,62 +323,40 @@ export const ClientPayWizard: React.FC<Props> = ({
               <div className="space-y-3">
                 {bankAccounts.map((b) => {
                   const active = (activeBank?.id || '') === b.id;
+                  const binance = b.accountType === 'binance';
+                  const rows: [string, string][] = binance
+                    ? [['Correo Binance Pay', b.accountNumberOrPhone], ['Beneficiario', b.accountHolder]]
+                    : [['Beneficiario', b.accountHolder], ['Cédula / RIF', b.taxOrPersonalId],
+                       [b.accountType === 'pago_movil' ? 'Teléfono' : 'Número de cuenta', b.accountNumberOrPhone],
+                       ['Banco', b.bankCode ? `${b.bankCode} - ${b.bankName}` : b.bankName]];
+                  if (totalVesCents !== null && !binance) rows.push(['Monto en Bs', (totalVesCents / 100).toFixed(2)]);
+                  if (binance) rows.push(['Monto en USD', (totalUsdCents / 100).toFixed(2)]);
                   return (
-                    <div
-                      key={b.id}
-                      onClick={() => setSelectedBankId(b.id)}
-                      className={`cursor-pointer space-y-3 rounded-2xl border p-4 transition ${
-                        active ? 'border-[#f97316] bg-orange-500/10' : 'border-[#1e293b] bg-[#090b10]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <p className="text-sm font-extrabold text-white">{b.bankName}</p>
-                        <Badge tone="info">{b.accountType.replace('_', ' ').toUpperCase()}</Badge>
-                      </div>
-                      <p className="text-xs text-[#94a3b8]">Titular: <strong className="text-white">{b.accountHolder}</strong></p>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="secondary"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCopyField(`acc_${b.id}`, b.accountNumberOrPhone, b.accountType === 'pago_movil' ? 'Teléfono' : 'Cuenta');
-                          }}
-                        >
-                          {copiedKey === `acc_${b.id}` ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                          <span>{b.accountType === 'pago_movil' ? 'Copiar teléfono' : 'Copiar cuenta'}</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="secondary"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCopyField(`rif_${b.id}`, b.taxOrPersonalId, 'Cédula / RIF');
-                          }}
-                        >
-                          {copiedKey === `rif_${b.id}` ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                          <span>Copiar cédula/RIF</span>
-                        </Button>
-                      </div>
-                      {totalVesCents !== null && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="secondary"
-                          className="w-full"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const val = (totalVesCents / 100).toFixed(2);
-                            setReportedVes(val);
-                            handleCopyField(`ves_${b.id}`, val, 'Monto en Bs');
-                          }}
-                        >
-                          {copiedKey === `ves_${b.id}` ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                          <span>Copiar monto en Bs ({formatVesCents(totalVesCents)})</span>
-                        </Button>
-                      )}
+                    <div key={b.id} className={`rounded-2xl border p-4 ${active ? 'border-[#f97316] bg-orange-500/10' : 'border-[#1e293b] bg-[#090b10]'}`}>
+                      <button type="button" className="flex min-h-[48px] w-full items-center gap-3 text-left"
+                        onClick={() => {
+                          setSelectedBankId(b.id);
+                          setOriginBank(binance ? 'Binance Pay' : '');
+                          if (binance && totalVesCents !== null) setReportedVes((totalVesCents / 100).toFixed(2));
+                        }}>
+                        <BankLogo code={b.bankCode} binance={binance} />
+                        <span>
+                          <span className="block text-sm font-extrabold text-white">{b.label || b.bankName}</span>
+                          <span className="block text-xs text-[#94a3b8]">{binance ? 'Binance Pay' : b.accountType.replace('_', ' ')}</span>
+                        </span>
+                      </button>
+                      {active && rows.map(([k, v]) => (
+                        <div key={k} className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[#0f172a] p-3">
+                          <div className="min-w-0">
+                            <p className="text-xs text-[#94a3b8]">{k}</p>
+                            <p className="break-all text-sm font-bold text-white">{v}</p>
+                          </div>
+                          <Button type="button" size="sm" variant="ghost" aria-label={`Copiar ${k}`}
+                            onClick={() => handleCopyField(`${k}_${b.id}`, v, k)}>
+                            {copiedKey === `${k}_${b.id}` ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
+                          </Button>
+                        </div>
+                      ))}
                     </div>
                   );
                 })}
@@ -391,7 +370,7 @@ export const ClientPayWizard: React.FC<Props> = ({
             <h2 className="text-base font-extrabold text-white">Datos de tu transferencia</h2>
             <div className="grid gap-3 sm:grid-cols-2">
               <Input
-                label="Banco de origen *"
+                label={activeBank?.accountType === 'binance' ? 'Método *' : 'Banco de origen *'}
                 value={originBank}
                 onChange={(e) => setOriginBank(e.target.value)}
                 placeholder="Ej. Banesco, BDV, Mercantil"
@@ -419,7 +398,7 @@ export const ClientPayWizard: React.FC<Props> = ({
 
             <div className="space-y-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4">
               <p className="text-xs font-semibold text-slate-300">
-                {receiptImage ? 'Comprobante cargado listo para enviar' : 'Adjunta tu comprobante *'}
+                {receiptImage ? 'Comprobante cargado listo para enviar' : 'Comprobante (opcional)'}
               </p>
               <div className="grid gap-2 sm:grid-cols-2">
                 <label className="press-scale flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#334155] bg-[#0f172a] text-xs font-bold text-white hover:border-orange-500">
@@ -474,7 +453,7 @@ export const ClientPayWizard: React.FC<Props> = ({
           </Button>
           {step < STEPS.length - 1 ? (
             <Button type="button" variant="primary" disabled={selectedList.length === 0} onClick={handleNext}>
-              Continuar
+              {step === 1 ? 'Ya pagué' : 'Continuar'}
             </Button>
           ) : (
             <Button

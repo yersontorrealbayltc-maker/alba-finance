@@ -587,14 +587,16 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'bankName', 'accountHolder', 'taxOrPersonalId', 'accountNumberOrPhone',
-          'accountType', 'currency', 'instructions', 'active', 'updatedBy', 'updatedAt'
+          'accountType', 'currency', 'instructions', 'active', 'updatedBy', 'updatedAt', 'label', 'bankCode'
         ])
         && isNonEmptyString(data.bankName, 100)
         && isNonEmptyString(data.accountHolder, 120)
         && isNonEmptyString(data.taxOrPersonalId, 40)
         && isNonEmptyString(data.accountNumberOrPhone, 60)
-        && data.accountType in ['corriente', 'ahorro', 'pago_movil']
-        && data.currency == 'VES'
+        && data.accountType in ['corriente', 'ahorro', 'pago_movil', 'binance']
+        && data.currency in ['VES', 'USD']
+        && data.get('label', '') is string && data.get('label', '').size() <= 80
+        && data.get('bankCode', '') is string && data.get('bankCode', '').size() <= 4
         && data.instructions is string && data.instructions.size() <= 300
         && data.active is bool
         && isNonEmptyString(data.updatedBy, 128)

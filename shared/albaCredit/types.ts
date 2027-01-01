@@ -166,8 +166,10 @@ export interface BankAccountConfig {
   accountHolder: string;
   taxOrPersonalId: string;
   accountNumberOrPhone: string;
-  accountType: 'corriente' | 'ahorro' | 'pago_movil';
-  currency: 'VES';
+  accountType: 'corriente' | 'ahorro' | 'pago_movil' | 'binance';
+  currency: 'VES' | 'USD';
+  label?: string;
+  bankCode?: string;
   instructions: string;
   active: boolean;
   updatedBy: string;

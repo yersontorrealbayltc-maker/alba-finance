@@ -58,10 +58,10 @@ export function createPaymentReport(params: {
   if (!params.originBank.trim() || !params.referenceNumber.trim()) {
     throw new Error('Debes indicar el banco de origen y el número de referencia bancaria.');
   }
-  if (!params.receiptImageDataUrl || !params.receiptImageDataUrl.startsWith('data:image/')) {
+  if (params.receiptImageDataUrl && !params.receiptImageDataUrl.startsWith('data:image/')) {
     throw new Error('Debes adjuntar un comprobante de transferencia en formato imagen válido.');
   }
-  if (params.receiptImageDataUrl.length > 350000) {
+  if ((params.receiptImageDataUrl || '').length > 350000) {
     throw new Error('El comprobante excede el tamaño máximo permitido.');
   }
   if (!Number.isInteger(params.reportedAmountVesCents) || params.reportedAmountVesCents <= 0) {

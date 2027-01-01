@@ -659,7 +659,7 @@ export function createAlbaCreditRouter(options = {}) {
         idempotencyKey,
       } = req.body || {};
 
-      if (!installmentId || !bankAccountId || !originBank || !referenceNumber || !receiptImageDataUrl || !idempotencyKey) {
+      if (!installmentId || !bankAccountId || !originBank || !referenceNumber || !idempotencyKey) {
         res.status(400).json({ error: 'Faltan datos obligatorios del reporte de pago.' });
         return;
       }
@@ -730,7 +730,7 @@ export function createAlbaCreditRouter(options = {}) {
           appliedBcvRate: latestBcv.rate,
           appliedBcvEffectiveDate: latestBcv.effectiveDate,
           paymentDate: paymentDate || todayIsoDate(),
-          receiptImageDataUrl: String(receiptImageDataUrl).slice(0, 350000),
+          receiptImageDataUrl: String(receiptImageDataUrl || '').slice(0, 350000),
           status: 'PENDING',
           rejectionReason: null,
           reviewedBy: null,
@@ -1275,7 +1275,7 @@ export function createAlbaCreditRouter(options = {}) {
         res.status(400).json({ error: 'Selecciona entre 1 y 12 cuotas para reportar.' });
         return;
       }
-      if (!bankAccountId || !originBank || !referenceNumber || !receiptImageDataUrl || !idempotencyKey) {
+      if (!bankAccountId || !originBank || !referenceNumber || !idempotencyKey) {
         res.status(400).json({ error: 'Faltan datos obligatorios del reporte de pago.' });
         return;
       }
@@ -1367,7 +1367,7 @@ export function createAlbaCreditRouter(options = {}) {
           appliedBcvRate: latestBcv.rate,
           appliedBcvEffectiveDate: latestBcv.effectiveDate,
           paymentDate: String(paymentDate || todayIso),
-          receiptImageDataUrl: String(receiptImageDataUrl),
+          receiptImageDataUrl: String(receiptImageDataUrl || ''),
           status: 'IN_REVIEW',
           idempotencyKey: String(idempotencyKey),
           createdAt: now,

@@ -1,3 +1,4 @@
+import { VE_BANKS, detectBankCode } from '../../../shared/albaCredit/bankCatalog';
 import React, { useEffect, useState } from 'react';
 import { addDoc, collection, doc, onSnapshot, updateDoc } from 'firebase/firestore';
 import { ArrowRight, Building2, CheckCircle2, Link2, RotateCcw, Unlink, Upload, XCircle } from 'lucide-react';
@@ -51,7 +52,9 @@ export const OwnerReconciliationModule: React.FC = () => {
   const [holder, setHolder] = useState('');
   const [taxId, setTaxId] = useState('');
   const [accNum, setAccNum] = useState('');
-  const [accType, setAccType] = useState<'pago_movil' | 'corriente' | 'ahorro'>('pago_movil');
+  const [label, setLabel] = useState('');
+  const [bankCode, setBankCode] = useState('');
+  const [accType, setAccType] = useState<'pago_movil' | 'corriente' | 'ahorro' | 'binance'>('pago_movil');
 
   useEffect(() => {
     const unsubs: (() => void)[] = [];
@@ -171,12 +174,14 @@ export const OwnerReconciliationModule: React.FC = () => {
     setBusy(true);
     try {
       const payload = {
-        bankName: bankName.trim(),
+        label: label.trim(),
+        bankCode: accType === 'binance' ? '' : detectBankCode(accNum) || bankCode,
+        bankName: accType === 'binance' ? 'Binance Pay' : VE_BANKS[detectBankCode(accNum) || bankCode] || bankName.trim(),
         accountHolder: holder.trim(),
-        taxOrPersonalId: taxId.trim(),
+        taxOrPersonalId: accType === 'binance' ? 'N/A' : taxId.trim(),
         accountNumberOrPhone: accNum.trim(),
         accountType: accType,
-        currency: 'VES' as const,
+        currency: accType === 'binance' ? ('USD' as const) : ('VES' as const),
         instructions: '',
         updatedBy: firebaseUser.uid,
         updatedAt: new Date().toISOString(),
@@ -193,6 +198,8 @@ export const OwnerReconciliationModule: React.FC = () => {
       setHolder('');
       setTaxId('');
       setAccNum('');
+      setLabel('');
+      setBankCode('');
     } catch (err) {
       toast.error('Error guardando cuenta', err instanceof Error ? err.message : '');
     } finally {
@@ -414,18 +421,26 @@ export const OwnerReconciliationModule: React.FC = () => {
                 <Building2 className="h-4 w-4 text-orange-400" />
                 Agregar cuenta receptora
               </h3>
-              <Input label="Banco *" required value={bankName} onChange={(e) => setBankName(e.target.value)} />
+              <Input label="Nombre a mostrar *" required placeholder="Ej. Banco de Venezuela sede Chivacoa" maxLength={80} value={label} onChange={(e) => setLabel(e.target.value)} />
+              {accType !== 'binance' && (
+                <select required aria-label="Banco" value={detectBankCode(accNum) || bankCode} onChange={(e) => setBankCode(e.target.value)}
+                  className="min-h-[48px] w-full rounded-[14px] border border-[#334155] bg-[#090b10] px-3 text-sm text-white">
+                  <option value="">Selecciona el banco</option>
+                  {Object.entries(VE_BANKS).map(([c, n]) => <option key={c} value={c}>{c} · {n}</option>)}
+                </select>
+              )}
               <Input label="Titular *" required value={holder} onChange={(e) => setHolder(e.target.value)} />
-              <Input label="Cédula / RIF *" required value={taxId} onChange={(e) => setTaxId(e.target.value)} />
-              <Input label="Teléfono Pago Móvil o Cuenta *" required value={accNum} onChange={(e) => setAccNum(e.target.value)} />
+              {accType !== 'binance' && <Input label="Cédula / RIF *" required value={taxId} onChange={(e) => setTaxId(e.target.value)} />}
+              <Input label={accType === 'binance' ? 'Correo de Binance Pay *' : 'Teléfono Pago Móvil o cuenta de 20 dígitos *'} type={accType === 'binance' ? 'email' : 'text'} required value={accNum} onChange={(e) => setAccNum(e.target.value)} />
               <select
                 value={accType}
-                onChange={(e) => setAccType(e.target.value as 'pago_movil' | 'corriente' | 'ahorro')}
+                onChange={(e) => setAccType(e.target.value as 'pago_movil' | 'corriente' | 'ahorro' | 'binance')}
                 className="min-h-[48px] w-full rounded-[14px] border border-[#334155] bg-[#090b10] px-3 text-sm text-white"
               >
                 <option value="pago_movil">Pago Móvil (VES)</option>
                 <option value="corriente">Cuenta Corriente</option>
                 <option value="ahorro">Cuenta Ahorro</option>
+                <option value="binance">Binance Pay</option>
               </select>
               <div className="flex gap-2">
                 <Button type="submit" variant="primary" loading={busy} className="flex-1">
@@ -463,10 +478,12 @@ export const OwnerReconciliationModule: React.FC = () => {
                       onClick={() => {
                         setEditingBankId(b.id);
                         setBankName(b.bankName);
+                        setLabel(b.label || b.bankName);
+                        setBankCode(b.bankCode || '');
                         setHolder(b.accountHolder);
                         setTaxId(b.taxOrPersonalId);
                         setAccNum(b.accountNumberOrPhone);
-                        setAccType((b.accountType as 'pago_movil' | 'corriente' | 'ahorro') || 'pago_movil');
+                        setAccType((b.accountType as 'pago_movil' | 'corriente' | 'ahorro' | 'binance') || 'pago_movil');
                       }}
                     >
                       Editar
