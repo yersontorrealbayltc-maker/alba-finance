@@ -39,6 +39,7 @@ import { convertUsdCentsToVesCents, formatUsdCents, formatVesCents } from '../..
 import {
   assignInstallmentMonthAndDays,
   computeInstallmentLateFeeCents,
+  computeInstallmentSurchargeBps,
   previewCreditPlan,
 } from '../../shared/albaCredit/installmentEngine';
 import {
@@ -1227,21 +1228,29 @@ export const ClientCreditHub: React.FC = () => {
           {simStep === 1 && (
             <div className="space-y-4">
               <div className="grid grid-cols-3 gap-2">
-                {[1, 2, 3].map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    onClick={() => {
-                      setSimCount(n);
-                      setSimSelectedDays([]);
-                    }}
-                    className={`min-h-[48px] rounded-xl border text-sm font-extrabold ${
-                      simCount === n ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
-                    }`}
-                  >
-                    {n} cuota{n > 1 ? 's' : ''}
-                  </button>
-                ))}
+                {[1, 2, 3].map((n) => {
+                  const { feeBps } = computeInstallmentSurchargeBps(n, ruleVersion);
+                  return (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => {
+                        setSimCount(n);
+                        setSimSelectedDays([]);
+                      }}
+                      className={`min-h-[56px] rounded-xl border px-2 py-2 text-center transition ${
+                        simCount === n ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                      }`}
+                    >
+                      <span className="block text-sm font-extrabold">
+                        {n} cuota{n > 1 ? 's' : ''}
+                      </span>
+                      <span className="block text-[10px] font-bold text-orange-300 tabular-nums">
+                        {n * 15}d · +{(feeBps / 100).toFixed(1)}%
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-xs space-y-2">

@@ -17,6 +17,7 @@ import { albaCreditApi } from '../../services/albaCreditClient';
 import { addDaysIso, computePeriodKey, formatShortDate, todayIsoDate } from '../../utils/financeEngine';
 import type { UserProfile } from '../../types';
 import {
+  INFLACION_MENSUAL_BCV,
   SERVICE_CASH_PRICES_CENTS,
   SIMULATION_DEFAULT_RULE_VERSION,
   type BankAccountConfig,
@@ -29,7 +30,7 @@ import {
   type ServiceModality,
 } from '../../../shared/albaCredit/types';
 import { formatUsdCents, formatVesCents } from '../../../shared/albaCredit/money';
-import { previewCreditPlan } from '../../../shared/albaCredit/installmentEngine';
+import { computeInstallmentSurchargeBps, previewCreditPlan } from '../../../shared/albaCredit/installmentEngine';
 import { evaluateInflationMonitor } from '../../../shared/albaCredit/inflationMonitor';
 import { summarizeDoubleLedger } from '../../../shared/albaCredit/paymentVerificationEngine';
 import { Client360AndRequestsSection } from './Client360AndRequestsSection';
@@ -695,6 +696,67 @@ export const AlbaCreditAdminPanel: React.FC = () => {
               </div>
             ))}
           </div>
+          {/* Dynamic 15-day surcharge & BCV monthly inflation controls */}
+          <div className="space-y-3 rounded-2xl border border-orange-500/25 bg-slate-950/70 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-extrabold text-white">
+                Ajuste mensual de recargos por inflación BCV (1/2/3 cuotas cada 15 días)
+              </p>
+              {(rules.bcvMonthlyInflationRate ?? INFLACION_MENSUAL_BCV) > 0.1 && (
+                <span className="rounded-full bg-rose-500/20 px-2.5 py-0.5 text-[10px] font-extrabold text-rose-300">
+                  Inflación &gt;10%: +5% automático aplicado
+                </span>
+              )}
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block">
+                <span className="text-[11px] text-slate-400">Inflación mensual BCV (%)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="100"
+                  value={Number(((rules.bcvMonthlyInflationRate ?? INFLACION_MENSUAL_BCV) * 100).toFixed(2))}
+                  onChange={(e) => {
+                    const pct = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                    setRules({ ...rules, bcvMonthlyInflationRate: Math.round(pct * 100) / 10000 });
+                  }}
+                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-bold text-white tabular-nums"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] text-slate-400">Mora cada 15 días sobre cuota vencida (%)</span>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0"
+                  max="10"
+                  value={Number(((rules.lateFeeRatePer15DaysBps ?? 75) / 100).toFixed(2))}
+                  onChange={(e) => {
+                    const pct = Math.max(0, Math.min(10, Number(e.target.value) || 0));
+                    setRules({ ...rules, lateFeeRatePer15DaysBps: Math.round(pct * 100) });
+                  }}
+                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-bold text-white tabular-nums"
+                />
+              </label>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-center text-[11px] tabular-nums">
+              {[1, 2, 3].map((n) => {
+                const s = computeInstallmentSurchargeBps(n, rules);
+                return (
+                  <div key={n} className="rounded-xl border border-slate-800 bg-slate-900/80 p-2">
+                    <span className="block text-slate-400">
+                      {n} cuota{n > 1 ? 's' : ''} ({n * 15}d)
+                    </span>
+                    <strong className="text-sm font-extrabold text-orange-300">
+                      {(s.feeBps / 100).toFixed(1)}%
+                    </strong>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
           <button type="submit" disabled={busy} className="rounded-xl border border-orange-500/40 bg-orange-500/15 px-4 py-2 text-xs font-bold text-orange-300">
             Guardar nueva versión de reglas
           </button>
