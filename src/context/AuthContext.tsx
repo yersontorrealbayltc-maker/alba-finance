@@ -26,7 +26,13 @@ interface AuthContextValue {
   clearAuthError: () => void;
 }
 
-const AuthContext = createContext<AuthContextValue | null>(null);
+const AUTH_CONTEXT_KEY = '__ALBA_FINANCE_AUTH_CONTEXT__';
+const authContextStore = globalThis as typeof globalThis & {
+  [AUTH_CONTEXT_KEY]?: React.Context<AuthContextValue | null>;
+};
+const AuthContext: React.Context<AuthContextValue | null> =
+  authContextStore[AUTH_CONTEXT_KEY] ??
+  (authContextStore[AUTH_CONTEXT_KEY] = createContext<AuthContextValue | null>(null));
 
 function isEmbeddedIframe(): boolean {
   try {
