@@ -246,7 +246,32 @@ export function assignInstallmentMonthAndDays(params: {
   };
 }
 
-export function previewCreditPlan(params: {
+export const DEFAULT_DOWN_PAYMENT_PERCENT: Record<CreditProfile['tierId'], number> = {
+  bronce: 60,
+  plata: 50,
+  oro: 40,
+  platino: 30,
+};
+
+export function getTierDownPaymentPercent(
+  tierId: CreditProfile['tierId'],
+  ruleVersion?: CreditRuleVersion | null
+): number {
+  const configured = ruleVersion?.tiers?.[tierId]?.downPaymentPercent;
+  if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 0 && configured <= 95) {
+    return Math.round(configured);
+  }
+  return DEFAULT_DOWN_PAYMENT_PERCENT[tierId] ?? 60;
+}
+
+/**
+ * Exact integer-cent down payment breakdown:
+ * 1) Deduct optional gift bonus first (max 50% of cashPriceCents)
+ * 2) Compute mandatory down payment on what remains after bonus (Bronce 60%, Plata 50%, Oro 40%, Platino 30%)
+ * 3) Financed principal = remainder after down payment
+ * 4) Surcharge applies ONLY to financedPrincipalCents (never to the down payment)
+ */
+export function computeDownPaymentBreakdown(params: {
   cashPriceCents: number;
   bonusAppliedCents?: number;
   tierId: CreditProfile['tierId'];
@@ -256,12 +281,102 @@ export function previewCreditPlan(params: {
 }): {
   cashPriceCents: number;
   bonusAppliedCents: number;
-  netPrincipalCents: number;
+  netAfterBonusCents: number;
+  downPaymentPercent: number;
+  downPaymentCents: number;
+  financedPrincipalCents: number;
   financingFeeBps: number;
   financingFeeCents: number;
   totalFinancedCents: number;
+  totalCustomerPayableCents: number;
   installments: { installmentNumber: number; dueDate: string; dueMonth: string; amountUsdCents: number }[];
 } {
+  const { cashPriceCents, tierId, installmentCount, ruleVersion, dueDates } = params;
+  if (!Number.isInteger(cashPriceCents) || cashPriceCents <= 0) {
+    throw new Error('El precio de contado debe ser mayor a $0.00.');
+  }
+  if (installmentCount < 1 || installmentCount > ruleVersion.maxInstallmentsPerCredit || installmentCount > 3) {
+    throw new Error(`Cada financiamiento admite como máximo ${Math.min(3, ruleVersion.maxInstallmentsPerCredit)} cuotas.`);
+  }
+  if (dueDates.length !== installmentCount) {
+    throw new Error('Debes indicar una fecha de vencimiento explícita por cada cuota.');
+  }
+
+  const maxPct = ruleVersion.bonusMaxCoveragePercent ?? 50;
+  const maxBonus = Math.floor((cashPriceCents * maxPct) / 100);
+  const bonusAppliedCents = Math.max(0, Math.min(maxBonus, Math.round(params.bonusAppliedCents || 0)));
+  const netAfterBonusCents = Math.max(0, cashPriceCents - bonusAppliedCents);
+
+  const downPaymentPercent = getTierDownPaymentPercent(tierId, ruleVersion);
+  const downPaymentCents = Math.round((netAfterBonusCents * downPaymentPercent) / 100);
+  const financedPrincipalCents = Math.max(0, netAfterBonusCents - downPaymentCents);
+
+  const { feeBps } = computeInstallmentSurchargeBps(installmentCount, ruleVersion);
+  const financingFeeCents = financedPrincipalCents > 0 ? computeFeeCents(financedPrincipalCents, feeBps) : 0;
+  const totalFinancedCents = financedPrincipalCents + financingFeeCents;
+  const totalCustomerPayableCents = downPaymentCents + totalFinancedCents;
+  const amounts = totalFinancedCents > 0
+    ? splitInstallmentsExact(totalFinancedCents, installmentCount)
+    : Array.from({ length: installmentCount }, () => 0);
+
+  return {
+    cashPriceCents,
+    bonusAppliedCents,
+    netAfterBonusCents,
+    downPaymentPercent,
+    downPaymentCents,
+    financedPrincipalCents,
+    financingFeeBps: feeBps,
+    financingFeeCents,
+    totalFinancedCents,
+    totalCustomerPayableCents,
+    installments: amounts.map((amountUsdCents, idx) => ({
+      installmentNumber: idx + 1,
+      dueDate: dueDates[idx],
+      dueMonth: extractYearMonth(dueDates[idx]),
+      amountUsdCents,
+    })),
+  };
+}
+
+export function previewCreditPlan(params: {
+  cashPriceCents: number;
+  bonusAppliedCents?: number;
+  tierId: CreditProfile['tierId'];
+  installmentCount: number;
+  ruleVersion: CreditRuleVersion;
+  dueDates: string[];
+  includeDownPayment?: boolean;
+}): {
+  cashPriceCents: number;
+  bonusAppliedCents: number;
+  netPrincipalCents: number;
+  downPaymentPercent: number;
+  downPaymentCents: number;
+  financedPrincipalCents: number;
+  financingFeeBps: number;
+  financingFeeCents: number;
+  totalFinancedCents: number;
+  totalCustomerPayableCents: number;
+  installments: { installmentNumber: number; dueDate: string; dueMonth: string; amountUsdCents: number }[];
+} {
+  if (params.includeDownPayment) {
+    const bd = computeDownPaymentBreakdown(params);
+    return {
+      cashPriceCents: bd.cashPriceCents,
+      bonusAppliedCents: bd.bonusAppliedCents,
+      netPrincipalCents: bd.netAfterBonusCents,
+      downPaymentPercent: bd.downPaymentPercent,
+      downPaymentCents: bd.downPaymentCents,
+      financedPrincipalCents: bd.financedPrincipalCents,
+      financingFeeBps: bd.financingFeeBps,
+      financingFeeCents: bd.financingFeeCents,
+      totalFinancedCents: bd.totalFinancedCents,
+      totalCustomerPayableCents: bd.totalCustomerPayableCents,
+      installments: bd.installments,
+    };
+  }
+
   const { cashPriceCents, installmentCount, ruleVersion, dueDates } = params;
   if (!Number.isInteger(cashPriceCents) || cashPriceCents <= 0) {
     throw new Error('El precio de contado debe ser mayor a $0.00.');
@@ -273,11 +388,9 @@ export function previewCreditPlan(params: {
     throw new Error('Debes indicar una fecha de vencimiento explícita por cada cuota.');
   }
 
-  // Rule 1B-A Protection 1: bonus covers at most 50% (configurable) of purchase
   const maxPct = ruleVersion.bonusMaxCoveragePercent ?? 50;
   const maxBonus = Math.floor((cashPriceCents * maxPct) / 100);
   const bonusAppliedCents = Math.max(0, Math.min(maxBonus, Math.round(params.bonusAppliedCents || 0)));
-  // Rule 1B-B: simple surcharge is calculated on (price - bonusUsed), never compound
   const netPrincipalCents = Math.max(1, cashPriceCents - bonusAppliedCents);
 
   const { feeBps } = computeInstallmentSurchargeBps(installmentCount, ruleVersion);
@@ -289,9 +402,13 @@ export function previewCreditPlan(params: {
     cashPriceCents,
     bonusAppliedCents,
     netPrincipalCents,
+    downPaymentPercent: 0,
+    downPaymentCents: 0,
+    financedPrincipalCents: netPrincipalCents,
     financingFeeBps: feeBps,
     financingFeeCents: feeCents,
     totalFinancedCents,
+    totalCustomerPayableCents: totalFinancedCents,
     installments: amounts.map((amountUsdCents, idx) => ({
       installmentNumber: idx + 1,
       dueDate: dueDates[idx],

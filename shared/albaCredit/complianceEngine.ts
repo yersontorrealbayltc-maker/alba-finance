@@ -24,7 +24,7 @@ export const DEFAULT_COMPLIANCE_CONFIG: ComplianceConfig = {
   dayTierDowngrade: 21,
   dayFormalNoticeAndSuspend: 30,
   dayCashOnlyAndOwnerReview: 60,
-  bronzeRequiresFirstInstallmentUpfront: true,
+  bronzeRequiresFirstInstallmentUpfront: false, // Replaced by mandatory tier down payment (60/50/40/30%)
   bronzeMaxActiveCredits: 1,
 };
 

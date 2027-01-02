@@ -452,14 +452,59 @@ const DEFAULT_RULE_VERSION = {
   bonusPointsEarlyPayment: 5,
   penaltyPointsLatePayment: 15,
   tiers: {
-    bronce: { tierId: 'bronce', label: 'Bronce', creditLimitCents: 600, financingFeeBps: 1800, minPointsRequired: 0, minCompletedCredits: 0, maxAllowedLatePayments: 0 },
-    plata: { tierId: 'plata', label: 'Plata', creditLimitCents: 900, financingFeeBps: 1500, minPointsRequired: 30, minCompletedCredits: 1, maxAllowedLatePayments: 0 },
-    oro: { tierId: 'oro', label: 'Oro', creditLimitCents: 1800, financingFeeBps: 1200, minPointsRequired: 70, minCompletedCredits: 2, maxAllowedLatePayments: 0 },
-    platino: { tierId: 'platino', label: 'Platino', creditLimitCents: 2700, financingFeeBps: 1000, minPointsRequired: 120, minCompletedCredits: 4, maxAllowedLatePayments: 0 },
+    bronce: { tierId: 'bronce', label: 'Bronce', creditLimitCents: 600, downPaymentPercent: 60, financingFeeBps: 1800, minPointsRequired: 0, minCompletedCredits: 0, maxAllowedLatePayments: 0 },
+    plata: { tierId: 'plata', label: 'Plata', creditLimitCents: 900, downPaymentPercent: 50, financingFeeBps: 1500, minPointsRequired: 30, minCompletedCredits: 1, maxAllowedLatePayments: 0 },
+    oro: { tierId: 'oro', label: 'Oro', creditLimitCents: 1800, downPaymentPercent: 40, financingFeeBps: 1200, minPointsRequired: 70, minCompletedCredits: 2, maxAllowedLatePayments: 0 },
+    platino: { tierId: 'platino', label: 'Platino', creditLimitCents: 2700, downPaymentPercent: 30, financingFeeBps: 1000, minPointsRequired: 120, minCompletedCredits: 4, maxAllowedLatePayments: 0 },
   },
   updatedBy: 'system-simulation',
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
+
+const DEFAULT_DOWN_PAYMENT_PCT = { bronce: 60, plata: 50, oro: 40, platino: 30 };
+const SERVER_SERVICE_CASH_PRICES_CENTS = { sesion: 150, semana: 500, mensualidad: 1800 };
+
+function computeServerDownPaymentPlan(cashPriceCents, bonusCents, tierId, installmentCount, rules) {
+  const maxPct = Number(rules?.bonusMaxCoveragePercent ?? 50);
+  const maxBonus = Math.floor((cashPriceCents * maxPct) / 100);
+  const bonusAppliedCents = Math.max(0, Math.min(maxBonus, Math.round(Number(bonusCents || 0))));
+  const netAfterBonusCents = Math.max(0, cashPriceCents - bonusAppliedCents);
+
+  const configuredPct = rules?.tiers?.[tierId]?.downPaymentPercent;
+  const downPaymentPercent =
+    typeof configuredPct === 'number' && Number.isFinite(configuredPct) && configuredPct >= 0 && configuredPct <= 95
+      ? Math.round(configuredPct)
+      : DEFAULT_DOWN_PAYMENT_PCT[tierId] ?? 60;
+
+  const downPaymentCents = Math.round((netAfterBonusCents * downPaymentPercent) / 100);
+  const financedPrincipalCents = Math.max(0, netAfterBonusCents - downPaymentCents);
+
+  // Surcharge applies ONLY to financedPrincipalCents (never to downPaymentCents)
+  const inf = Number(rules?.bcvMonthlyInflationRate ?? 0.037);
+  const baseMap = rules?.installmentFeeBaseBps || { 1: 630, 2: 1060, 3: 1490 };
+  const factorMap = rules?.installmentInflationFactor || { 1: 1, 2: 2, 3: 3 };
+  const baseBps = Number(baseMap[installmentCount] ?? 1490);
+  const factor = Number(factorMap[installmentCount] ?? installmentCount);
+  const extraBps = inf > Number(rules?.highInflationThreshold ?? 0.1) ? Number(rules?.highInflationExtraBps ?? 500) : 0;
+  const financingFeeBps = Math.round(baseBps + Math.round(inf * 10000) * factor + extraBps);
+
+  const financingFeeCents = financedPrincipalCents > 0 ? Math.round((financedPrincipalCents * financingFeeBps) / 10000) : 0;
+  const totalFinancedCents = financedPrincipalCents + financingFeeCents;
+  const totalCustomerPayableCents = downPaymentCents + totalFinancedCents;
+
+  return {
+    cashPriceCents,
+    bonusAppliedCents,
+    netAfterBonusCents,
+    downPaymentPercent,
+    downPaymentCents,
+    financedPrincipalCents,
+    financingFeeBps,
+    financingFeeCents,
+    totalFinancedCents,
+    totalCustomerPayableCents,
+  };
+}
 
 const rateBuckets = new Map();
 function checkRateLimit(key, maxRequests = 120, windowMs = 60_000) {
@@ -1598,6 +1643,234 @@ export function createAlbaCreditRouter(options = {}) {
           throw new Error('No se puede confirmar un pago rechazado.');
         }
 
+        // Branch for Inicial Obligatoria: enters Finanzas as cobro, gives 0.5 pt/$1 real, consumes reserved bonus,
+        // and ONLY NOW activates the credit contract, installments (for financed amount only), and gym access!
+        if (report.paymentKind === 'inicial') {
+          const reqId = String(report.creditRequestId || '');
+          if (!reqId) throw new Error('Reporte de inicial sin solicitud de crédito asociada.');
+          const reqRef = adminDb.collection('credit_requests').doc(reqId);
+          const profileRef = adminDb.collection('credit_profiles').doc(report.customerId);
+          const exposureRef = adminDb.collection('gym_exposure').doc('summary');
+          const curYm = caracasTodayIso().slice(0, 7);
+          const budgetRef = adminDb.collection('bonus_monthly_budgets').doc(curYm);
+
+          const [reqSnap, profileSnap, exposureSnap, budgetSnap] = await Promise.all([
+            tx.get(reqRef),
+            tx.get(profileRef),
+            tx.get(exposureRef),
+            tx.get(budgetRef),
+          ]);
+          if (!reqSnap.exists) throw new Error('Solicitud de crédito asociada no encontrada.');
+          const reqDoc = reqSnap.data();
+
+          const downPaymentCents = Math.round(Number(reqDoc.downPaymentCents || report.expectedAmountUsdCents || 0));
+          const financedPrincipalCents = Math.round(Number(reqDoc.financedPrincipalCents || 0));
+          const financingFeeCents = Math.round(Number(reqDoc.financingFeeCents || 0));
+          const totalFinancedCents = Math.round(Number(reqDoc.totalFinancedCents || financedPrincipalCents + financingFeeCents));
+          const installmentCount = Math.max(1, Math.min(3, Number(reqDoc.installmentCount || 1)));
+          const dueDates = Array.isArray(reqDoc.dueDates) && reqDoc.dueDates.length === installmentCount
+            ? reqDoc.dueDates
+            : Array.from({ length: installmentCount }, (_, idx) => {
+                const d = new Date();
+                d.setUTCDate(d.getUTCDate() + (idx + 1) * 15);
+                return d.toISOString().slice(0, 10);
+              });
+          const bonusReserved = Math.max(0, Math.round(Number(reqDoc.bonusReservedCents || 0)));
+
+          const contractId = `CR_${crypto.createHash('sha256').update(`${reqId}_${now}`).digest('hex').slice(0, 16)}`;
+          const baseInstAmount = Math.floor(totalFinancedCents / installmentCount);
+          const remainder = totalFinancedCents - baseInstAmount * installmentCount;
+
+          // Create active contract (ONLY for financed amount, never including the down payment)
+          const contractDoc = {
+            id: contractId,
+            customerId: report.customerId,
+            customerName: report.customerName || reqDoc.customerName || 'Cliente',
+            creditRequestId: reqId,
+            downPaymentReportId: reportId,
+            downPaymentPercent: Number(reqDoc.downPaymentPercent || 60),
+            downPaymentCents,
+            serviceModality: reqDoc.serviceModality || 'mensualidad',
+            servicePeriodKey: reqDoc.servicePeriodKey || `${reqDoc.serviceModality}_${caracasTodayIso()}`,
+            cashPriceCents: Number(reqDoc.cashPriceCents || downPaymentCents + financedPrincipalCents),
+            bonusAppliedCents: bonusReserved,
+            tierId: reqDoc.tierId || (profileSnap.exists ? profileSnap.data().tierId : 'bronce'),
+            ruleVersionId: rules.versionId || 'active',
+            financingFeeBpsApplied: Number(reqDoc.financingFeeBps || 0),
+            financingFeeCents,
+            totalFinancedCents,
+            paidUsdCents: 0,
+            remainingUsdCents: totalFinancedCents,
+            installmentCount,
+            fecha_inicio: caracasTodayIso(),
+            fecha_vencimiento: dueDates[dueDates.length - 1],
+            fechas_vencimiento: dueDates,
+            status: totalFinancedCents > 0 ? 'activo' : 'saldado',
+            acceptedByCustomerAt: reqDoc.createdAt || now,
+            createdBy: req.albaAuth.uid,
+            createdAt: now,
+          };
+          tx.set(adminDb.collection('credit_contracts').doc(contractId), contractDoc);
+
+          const installmentIds = [];
+          for (let i = 0; i < installmentCount; i += 1) {
+            const amt = baseInstAmount + (i === installmentCount - 1 ? remainder : 0);
+            const instId = `${contractId}_I${i + 1}`;
+            installmentIds.push(instId);
+            tx.set(adminDb.collection('credit_installments').doc(instId), {
+              id: instId,
+              contractId,
+              customerId: report.customerId,
+              installmentNumber: i + 1,
+              totalInstallments: installmentCount,
+              dueDate: dueDates[i],
+              dueMonth: String(dueDates[i]).slice(0, 7),
+              amountUsdCents: amt,
+              paidUsdCents: 0,
+              remainingUsdCents: amt,
+              status: amt > 0 ? 'pendiente' : 'pagada',
+              createdAt: now,
+            });
+          }
+
+          // Award 0.5 points per $1 real on the down payment (preserves decimals)
+          const ptsEarned = Math.round((downPaymentCents / 100) * 0.5 * 100) / 100;
+          const profile = profileSnap.exists ? profileSnap.data() : {
+            customerId: report.customerId,
+            customerName: report.customerName || 'Cliente',
+            customerEmail: '',
+            tierId: reqDoc.tierId || 'bronce',
+            points: 0,
+            creditLimitCents: rules.tiers.bronce.creditLimitCents,
+            usedCreditCents: 0,
+            availableCreditCents: rules.tiers.bronce.creditLimitCents,
+            bonusBalanceCents: rules.tiers.bronce.creditLimitCents,
+            bonusReservedCents: 0,
+            status: 'activo',
+            punctualPayments: 0,
+            onTimeStreak: 0,
+            latePayments: 0,
+            completedCredits: 0,
+            gymAccessStatus: 'al_dia',
+          };
+
+          const prevBonus = typeof profile.bonusBalanceCents === 'number' ? profile.bonusBalanceCents : profile.creditLimitCents ?? 0;
+          const nextBonus = Math.max(0, prevBonus - bonusReserved);
+          const nextReserved = Math.max(0, Number(profile.bonusReservedCents || 0) - bonusReserved);
+          const nextPoints = Math.round((Number(profile.points || 0) + ptsEarned) * 100) / 100;
+          const nextUsed = Math.max(0, Number(profile.usedCreditCents || 0) + totalFinancedCents);
+
+          tx.set(profileRef, {
+            ...profile,
+            points: nextPoints,
+            bonusBalanceCents: nextBonus,
+            bonusReservedCents: nextReserved,
+            bonusDepletedAt: nextBonus === 0 && !profile.bonusDepletedAt ? now : profile.bonusDepletedAt ?? null,
+            usedCreditCents: nextUsed,
+            availableCreditCents: Math.max(0, nextBonus - nextReserved),
+            gymAccessStatus: 'al_dia',
+            pointsHistory: [
+              ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-19) : []),
+              ...(ptsEarned > 0 ? [{ delta: ptsEarned, reason: `Inicial aprobada ($${(downPaymentCents / 100).toFixed(2)} × 0.5 pts/$1)`, createdAt: now }] : []),
+            ],
+            lastReviewedAt: now,
+          });
+
+          if (bonusReserved > 0 && budgetSnap.exists) {
+            const b = budgetSnap.data();
+            tx.update(budgetRef, {
+              reservedCents: Math.max(0, Number(b.reservedCents || 0) - bonusReserved),
+              usedCents: Number(b.usedCents || 0) + bonusReserved,
+              updatedAt: now,
+            });
+            tx.set(adminDb.collection('bonus_events').doc(), {
+              customerId: report.customerId,
+              type: 'USE',
+              amountCents: bonusReserved,
+              contractId,
+              paymentReportId: reportId,
+              description: `Bono aplicado al activar crédito ${contractId}`,
+              actorUid: req.albaAuth.uid,
+              createdAt: now,
+            });
+          }
+
+          const curExp = exposureSnap.exists ? Number(exposureSnap.data().totalUsedCreditCents || 0) : 0;
+          tx.set(exposureRef, {
+            totalUsedCreditCents: curExp + totalFinancedCents,
+            updatedAt: now,
+          });
+
+          tx.update(reportRef, {
+            status: 'CONFIRMED',
+            contractId,
+            confirmedUsdCents: downPaymentCents,
+            reviewedBy: req.albaAuth.uid,
+            reviewedAt: now,
+          });
+
+          tx.update(reqRef, {
+            status: 'aprobada',
+            contractId,
+            activatedAt: now,
+          });
+
+          // Unified Finanzas ledger entry: cobro confirmado en caja
+          tx.set(adminDb.collection('alba_finance_ledger').doc(`MOV_REP_${reportId}`), {
+            id: `MOV_REP_${reportId}`,
+            kind: 'ingreso',
+            origin: 'contado_app',
+            category: 'Inicial Alba Credit',
+            serviceModality: reqDoc.serviceModality || null,
+            customerId: report.customerId,
+            customerName: report.customerName || 'Cliente',
+            contractId,
+            paymentReportId: reportId,
+            method: report.originBank || 'Banco',
+            amount: Number((downPaymentCents / 100).toFixed(2)),
+            amountUsdCents: downPaymentCents,
+            amountVesCents: Number(report.reportedAmountVesCents || 0),
+            bcvRate: Number(report.appliedBcvRate || 0) || null,
+            capitalUsdCents: downPaymentCents,
+            surchargeUsdCents: 0,
+            lateFeeUsdCents: 0,
+            bonusDiscountUsdCents: bonusReserved,
+            status: 'pagado',
+            date: report.paymentDate || caracasTodayIso(),
+            description: `Inicial (${reqDoc.downPaymentPercent}%) · ${report.customerName} · Ref. ${report.referenceNumber}`,
+            createdBy: req.albaAuth.uid,
+            createdAt: now,
+          });
+
+          tx.set(adminDb.collection('notifications').doc(), {
+            recipientUid: report.customerId,
+            title: '¡Inicial aprobada! Crédito y acceso activos',
+            body: `Confirmamos tu inicial de $${(downPaymentCents / 100).toFixed(2)} USD (+${ptsEarned} pts). Tu plan de ${installmentCount} cuota(s) y tu acceso al gimnasio ya están activos.`,
+            category: 'inicial_aprobada',
+            read: false,
+            createdAt: now,
+          });
+
+          tx.set(adminDb.collection('audit_logs').doc(), {
+            actorUid: req.albaAuth.uid,
+            actorEmail: req.albaAuth.email,
+            action: 'CONFIRM_DOWN_PAYMENT',
+            targetId: reportId,
+            details: `Inicial $${(downPaymentCents / 100).toFixed(2)} confirmada -> contrato ${contractId} activado ($${(totalFinancedCents / 100).toFixed(2)} en ${installmentCount} cuota(s), +${ptsEarned} pts).`,
+            createdAt: now,
+          });
+
+          return {
+            status: 'CONFIRMED',
+            paymentKind: 'inicial',
+            confirmedUsdCents: downPaymentCents,
+            pointsEarned: ptsEarned,
+            contractId,
+            installmentIds,
+            customerId: report.customerId,
+          };
+        }
+
         // Branch for Pago de Contado: NO debt reduction; registers income, marks period paid, consumes bonus, awards 0.5 pt/$1 real
         if (report.paymentKind === 'contado') {
           const profileRef = adminDb.collection('credit_profiles').doc(report.customerId);
@@ -2345,7 +2618,38 @@ export function createAlbaCreditRouter(options = {}) {
             });
           }
         }
-        if (!isContado && rep.installmentId && rep.installmentId !== 'CONTADO') {
+        const isInicial = rep.paymentKind === 'inicial';
+        if (isInicial && rep.creditRequestId) {
+          const freshExpires = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+          tx.update(adminDb.collection('credit_requests').doc(rep.creditRequestId), {
+            status: 'pendiente_inicial',
+            downPaymentExpiresAt: freshExpires,
+            lastDownPaymentRejectionReason: String(reason).trim(),
+          });
+          if (rep.referenceNumber) {
+            tx.set(adminDb.collection('payment_reference_locks').doc(`REF_${rep.referenceNumber}`), {
+              referenceNumber: rep.referenceNumber,
+              reportId,
+              status: 'REJECTED',
+              updatedAt: now,
+            });
+          }
+          tx.set(adminDb.collection('alba_finance_ledger').doc(`MOV_REP_${reportId}`), {
+            id: `MOV_REP_${reportId}`,
+            kind: 'ingreso',
+            origin: 'contado_app',
+            category: 'Inicial Alba Credit',
+            customerId: rep.customerId,
+            customerName: rep.customerName || 'Cliente',
+            amount: 0,
+            amountUsdCents: 0,
+            status: 'rechazado',
+            date: rep.paymentDate || caracasTodayIso(),
+            description: `Inicial rechazada · Ref. ${rep.referenceNumber}: ${String(reason).trim()}`,
+            createdBy: req.albaAuth.uid,
+            createdAt: now,
+          });
+        } else if (!isContado && rep.installmentId && rep.installmentId !== 'CONTADO' && rep.installmentId !== 'INICIAL') {
           tx.update(adminDb.collection('credit_installments').doc(rep.installmentId), {
             status: 'pendiente',
           });
@@ -2369,8 +2673,10 @@ export function createAlbaCreditRouter(options = {}) {
         });
         tx.set(adminDb.collection('notifications').doc(), {
           recipientUid: rep.customerId,
-          title: 'Reporte de pago rechazado',
-          body: `Tu reporte ref. ${rep.referenceNumber} fue rechazado. Motivo: ${String(reason).trim()}`,
+          title: isInicial ? 'Pago de inicial rechazado · Puedes reportarlo de nuevo' : 'Reporte de pago rechazado',
+          body: isInicial
+            ? `Tu pago de inicial ref. ${rep.referenceNumber} fue rechazado (${String(reason).trim()}). Puedes volver a reportarlo desde Inicio.`
+            : `Tu reporte ref. ${rep.referenceNumber} fue rechazado. Motivo: ${String(reason).trim()}`,
           category: 'pago_rechazado',
           read: false,
           createdAt: now,
@@ -2417,7 +2723,123 @@ export function createAlbaCreditRouter(options = {}) {
             (rep.paymentKind === 'contado' ? 0 : Number(rep.bonusAppliedCents || 0))
         );
         const totalAppliedCents = Number(rep.confirmedUsdCents || rep.expectedAmountUsdCents || 0);
+        const isInicial = rep.paymentKind === 'inicial';
         const isContado = rep.paymentKind === 'contado' || rep.contractId === 'CONTADO';
+
+        if (isInicial) {
+          const contractId = rep.contractId && rep.contractId !== 'INICIAL' ? rep.contractId : null;
+          const contractRef = contractId ? adminDb.collection('credit_contracts').doc(contractId) : null;
+          const reqRef = rep.creditRequestId ? adminDb.collection('credit_requests').doc(rep.creditRequestId) : null;
+          const profileRef = adminDb.collection('credit_profiles').doc(rep.customerId);
+          const exposureRef = adminDb.collection('gym_exposure').doc('summary');
+
+          const [contractSnap, reqSnap, profileSnap, exposureSnap] = await Promise.all([
+            contractRef ? tx.get(contractRef) : Promise.resolve(null),
+            reqRef ? tx.get(reqRef) : Promise.resolve(null),
+            tx.get(profileRef),
+            tx.get(exposureRef),
+          ]);
+
+          const contractData = contractSnap?.exists ? contractSnap.data() : null;
+          const financedToCancel = contractData ? Number(contractData.remainingUsdCents || 0) : 0;
+          const bonusToRestore = contractData ? Number(contractData.bonusAppliedCents || 0) : 0;
+          const instCount = contractData ? Number(contractData.installmentCount || 0) : 0;
+
+          tx.update(reportRef, {
+            status: 'REJECTED',
+            rejectionReason: `REVERSADO: ${String(reason).trim()}`,
+            reversedAt: now,
+            reversedBy: req.albaAuth.uid,
+          });
+
+          if (contractRef && contractData) {
+            tx.update(contractRef, {
+              status: 'cancelado',
+              remainingUsdCents: 0,
+              cancelledAt: now,
+              cancelledReason: `Reverso de inicial: ${String(reason).trim()}`,
+            });
+            for (let i = 1; i <= instCount; i += 1) {
+              tx.update(adminDb.collection('credit_installments').doc(`${contractId}_I${i}`), {
+                status: 'cancelada',
+                remainingUsdCents: 0,
+                updatedAt: now,
+              });
+            }
+          }
+
+          if (reqRef && reqSnap?.exists) {
+            tx.update(reqRef, {
+              status: 'reversada',
+              reversedAt: now,
+              rejectionReason: `Inicial reversada: ${String(reason).trim()}`,
+            });
+          }
+
+          if (profileSnap.exists) {
+            const p = profileSnap.data();
+            const nextUsed = Math.max(0, Number(p.usedCreditCents || 0) - financedToCancel);
+            const prevBonus = typeof p.bonusBalanceCents === 'number' ? p.bonusBalanceCents : p.creditLimitCents ?? 0;
+            const nextBonus = prevBonus + bonusToRestore;
+            tx.update(profileRef, {
+              usedCreditCents: nextUsed,
+              bonusBalanceCents: nextBonus,
+              availableCreditCents: Math.max(0, nextBonus - Number(p.bonusReservedCents || 0)),
+              lastReviewedAt: now,
+            });
+          }
+
+          if (exposureSnap.exists && financedToCancel > 0) {
+            const curExp = Number(exposureSnap.data().totalUsedCreditCents || 0);
+            tx.set(exposureRef, {
+              totalUsedCreditCents: Math.max(0, curExp - financedToCancel),
+              updatedAt: now,
+            });
+          }
+
+          tx.set(adminDb.collection('alba_finance_ledger').doc(`MOV_REV_${reportId}`), {
+            id: `MOV_REV_${reportId}`,
+            kind: 'reverso',
+            origin: 'reverso',
+            category: 'Reverso inicial',
+            serviceModality: rep.serviceModality || null,
+            customerId: rep.customerId,
+            customerName: rep.customerName || 'Cliente',
+            contractId: contractId || 'INICIAL',
+            paymentReportId: reportId,
+            method: rep.originBank || 'Banco',
+            amount: Number((amountToReverse / 100).toFixed(2)),
+            amountUsdCents: amountToReverse,
+            amountVesCents: Number(rep.reportedAmountVesCents || 0),
+            bcvRate: Number(rep.appliedBcvRate || 0) || null,
+            status: 'pagado',
+            date: caracasTodayIso(),
+            description: `Reverso inicial · ${rep.customerName} · Ref. ${rep.referenceNumber}: ${String(reason).trim()}`,
+            reversedEntryId: `MOV_REP_${reportId}`,
+            reversedKind: 'ingreso',
+            reversalReason: String(reason).trim(),
+            createdBy: req.albaAuth.uid,
+            createdAt: now,
+          });
+
+          tx.set(adminDb.collection('audit_logs').doc(), {
+            actorUid: req.albaAuth.uid,
+            actorEmail: req.albaAuth.email,
+            action: 'REVERSE_DOWN_PAYMENT',
+            targetId: reportId,
+            details: `Reverso inicial $${(amountToReverse / 100).toFixed(2)} USD · Contrato ${contractId || 'N/A'} cancelado · Motivo: ${String(reason).trim()}`,
+            createdAt: now,
+          });
+
+          return {
+            reversed: true,
+            reportId,
+            paymentKind: 'inicial',
+            contractCancelled: contractId,
+            amountReversedUsdCents: amountToReverse,
+            bonusRestoredCents: bonusToRestore,
+          };
+        }
 
         if (isContado) {
           const periodKey = String(rep.servicePeriodKey || '').trim();
@@ -3162,43 +3584,57 @@ export function createAlbaCreditRouter(options = {}) {
         const curReserved = Math.max(0, Number(profile.bonusReservedCents || 0));
         const availBonus = Math.max(0, rawBonus - curReserved);
         const requestedBonus = Math.max(0, Math.round(Number(bonusReservedCents || 0)));
-        const maxBy50 = Math.floor((Math.max(0, Number(estimatedTotalUsdCents || 0)) * (rules.bonusMaxCoveragePercent ?? 50)) / 100);
+
+        // Server ALWAYS computes price, bonus cap, down payment, financed principal, and surcharge in integer cents
+        const cashPriceCents = SERVER_SERVICE_CASH_PRICES_CENTS[serviceModality] || 1800;
+        const maxBy50 = Math.floor((cashPriceCents * (rules.bonusMaxCoveragePercent ?? 50)) / 100);
         const effectiveReserve = Math.min(requestedBonus, availBonus, maxBy50, liveRemaining);
+        const tierId = profile.tierId || 'bronce';
+        const dpPlan = computeServerDownPaymentPlan(cashPriceCents, effectiveReserve, tierId, installmentCount, rules);
 
         const reqRef = adminDb.collection('credit_requests').doc();
         const requestDoc = {
           customerId,
           customerName: user.fullName || req.albaAuth.email,
+          tierId,
           serviceModality,
           servicePeriodKey: String(servicePeriodKey || ''),
           installmentCount,
           dueDates,
-          estimatedTotalUsdCents: Math.round(Number(estimatedTotalUsdCents || 0)),
-          bonusReservedCents: effectiveReserve,
+          cashPriceCents: dpPlan.cashPriceCents,
+          bonusReservedCents: dpPlan.bonusAppliedCents,
+          netAfterBonusCents: dpPlan.netAfterBonusCents,
+          downPaymentPercent: dpPlan.downPaymentPercent,
+          downPaymentCents: dpPlan.downPaymentCents,
+          financedPrincipalCents: dpPlan.financedPrincipalCents,
+          financingFeeBps: dpPlan.financingFeeBps,
+          financingFeeCents: dpPlan.financingFeeCents,
+          totalFinancedCents: dpPlan.totalFinancedCents,
+          estimatedTotalUsdCents: dpPlan.totalCustomerPayableCents,
           status: 'pendiente',
           createdAt: now,
         };
         tx.set(reqRef, requestDoc);
 
-        if (effectiveReserve > 0) {
+        if (dpPlan.bonusAppliedCents > 0) {
           tx.set(profileRef, {
             ...profile,
             bonusBalanceCents: rawBonus,
-            bonusReservedCents: curReserved + effectiveReserve,
-            availableCreditCents: Math.max(0, rawBonus - (curReserved + effectiveReserve)),
+            bonusReservedCents: curReserved + dpPlan.bonusAppliedCents,
+            availableCreditCents: Math.max(0, rawBonus - (curReserved + dpPlan.bonusAppliedCents)),
             lastReviewedAt: now,
           });
           tx.set(budgetRef, {
             month: curYm,
             budgetCents: liveBudgetCents,
             usedCents: Number(bDoc.usedCents || 0),
-            reservedCents: Number(bDoc.reservedCents || 0) + effectiveReserve,
+            reservedCents: Number(bDoc.reservedCents || 0) + dpPlan.bonusAppliedCents,
             updatedAt: now,
           });
           tx.set(adminDb.collection('bonus_events').doc(), {
             customerId,
             type: 'RESERVE',
-            amountCents: effectiveReserve,
+            amountCents: dpPlan.bonusAppliedCents,
             requestId: reqRef.id,
             description: `Reserva de bono al solicitar crédito (${serviceModality})`,
             actorUid: customerId,
@@ -3212,6 +3648,327 @@ export function createAlbaCreditRouter(options = {}) {
       res.status(201).json(out);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Error creando solicitud de crédito.' });
+    }
+  });
+
+  // 12B. Owner approves credit request -> transitions to 'pendiente_inicial' with 24h deadline ("Aprobado, paga tu inicial")
+  router.post('/credit-requests/:requestId/approve', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede aprobar solicitudes de crédito.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { requestId } = req.params;
+      const rules = await getActiveRuleVersion(adminDb);
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
+
+      const out = await adminDb.runTransaction(async (tx) => {
+        const reqRef = adminDb.collection('credit_requests').doc(requestId);
+        const reqSnap = await tx.get(reqRef);
+        if (!reqSnap.exists) throw new Error('Solicitud de crédito no encontrada.');
+        const reqDoc = reqSnap.data();
+        if (reqDoc.status !== 'pendiente') {
+          throw new Error(`La solicitud ya está en estado "${reqDoc.status}".`);
+        }
+
+        const profSnap = await tx.get(adminDb.collection('credit_profiles').doc(reqDoc.customerId));
+        const tierId = (profSnap.exists ? profSnap.data().tierId : reqDoc.tierId) || 'bronce';
+        const cashPriceCents =
+          Number(reqDoc.cashPriceCents || 0) || SERVER_SERVICE_CASH_PRICES_CENTS[reqDoc.serviceModality] || 1800;
+        const dpPlan = computeServerDownPaymentPlan(
+          cashPriceCents,
+          Number(reqDoc.bonusReservedCents || 0),
+          tierId,
+          Number(reqDoc.installmentCount || 1),
+          rules
+        );
+
+        const patch = {
+          tierId,
+          cashPriceCents: dpPlan.cashPriceCents,
+          netAfterBonusCents: dpPlan.netAfterBonusCents,
+          downPaymentPercent: dpPlan.downPaymentPercent,
+          downPaymentCents: dpPlan.downPaymentCents,
+          financedPrincipalCents: dpPlan.financedPrincipalCents,
+          financingFeeBps: dpPlan.financingFeeBps,
+          financingFeeCents: dpPlan.financingFeeCents,
+          totalFinancedCents: dpPlan.totalFinancedCents,
+          estimatedTotalUsdCents: dpPlan.totalCustomerPayableCents,
+          status: 'pendiente_inicial',
+          approvedAt: now,
+          approvedBy: req.albaAuth.uid,
+          downPaymentExpiresAt: expiresAt,
+        };
+        tx.update(reqRef, patch);
+
+        tx.set(adminDb.collection('notifications').doc(), {
+          recipientUid: reqDoc.customerId,
+          title: 'Aprobado, paga tu inicial',
+          body: `Tu solicitud de ${reqDoc.serviceModality} fue aprobada. Paga tu inicial de $${(dpPlan.downPaymentCents / 100).toFixed(2)} USD (${dpPlan.downPaymentPercent}%) en las próximas 24 horas para activar tu crédito y acceso.`,
+          category: 'inicial_pendiente',
+          read: false,
+          createdAt: now,
+        });
+
+        tx.set(adminDb.collection('audit_logs').doc(), {
+          actorUid: req.albaAuth.uid,
+          actorEmail: req.albaAuth.email,
+          action: 'APPROVE_CREDIT_REQUEST_PENDING_INITIAL',
+          targetId: requestId,
+          details: `Solicitud aprobada esperando inicial $${(dpPlan.downPaymentCents / 100).toFixed(2)} (${dpPlan.downPaymentPercent}% · nivel ${tierId}). Vence ${expiresAt}.`,
+          createdAt: now,
+        });
+
+        return { id: requestId, ...reqDoc, ...patch };
+      });
+
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error aprobando solicitud.' });
+    }
+  });
+
+  // 12C. Helper & Endpoint: Expire credit requests in 'pendiente_inicial' past 24h (stops if 'inicial_en_revision')
+  async function expireOverdueDownPayments(adminDb, nowIsoOverride = null) {
+    const nowIso = nowIsoOverride || new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
+    const snap = await adminDb.collection('credit_requests').get();
+    let expiredCount = 0;
+
+    for (const d of snap.docs) {
+      const r = d.data();
+      // 'inicial_en_revision' STOPS the 24h clock! Only expire 'pendiente_inicial'.
+      if (r.status !== 'pendiente_inicial') continue;
+      if (!r.downPaymentExpiresAt || Date.parse(r.downPaymentExpiresAt) > nowMs) continue;
+
+      const curYm = nowIso.slice(0, 7);
+      await adminDb.runTransaction(async (tx) => {
+        const reqRef = adminDb.collection('credit_requests').doc(d.id);
+        const freshSnap = await tx.get(reqRef);
+        if (!freshSnap.exists) return;
+        const fresh = freshSnap.data();
+        if (fresh.status !== 'pendiente_inicial') return;
+
+        const reserved = Math.max(0, Number(fresh.bonusReservedCents || 0));
+        const profRef = adminDb.collection('credit_profiles').doc(fresh.customerId);
+        const budgetRef = adminDb.collection('bonus_monthly_budgets').doc(curYm);
+        const [profSnap, budgetSnap] = await Promise.all([tx.get(profRef), tx.get(budgetRef)]);
+
+        tx.update(reqRef, {
+          status: 'expirada',
+          expiredAt: nowIso,
+          rejectionReason: 'Venció el plazo de 24 horas sin reportar el pago de la inicial.',
+        });
+
+        if (reserved > 0 && profSnap.exists) {
+          const p = profSnap.data();
+          const nextRes = Math.max(0, Number(p.bonusReservedCents || 0) - reserved);
+          const rawBonus = typeof p.bonusBalanceCents === 'number' ? p.bonusBalanceCents : p.creditLimitCents ?? 0;
+          tx.update(profRef, {
+            bonusReservedCents: nextRes,
+            availableCreditCents: Math.max(0, rawBonus - nextRes),
+            lastReviewedAt: nowIso,
+          });
+          if (budgetSnap.exists) {
+            const b = budgetSnap.data();
+            tx.update(budgetRef, {
+              reservedCents: Math.max(0, Number(b.reservedCents || 0) - reserved),
+              updatedAt: nowIso,
+            });
+          }
+          tx.set(adminDb.collection('bonus_events').doc(), {
+            customerId: fresh.customerId,
+            type: 'RELEASE',
+            amountCents: reserved,
+            requestId: d.id,
+            description: 'Bono devuelto por vencimiento de 24h sin pago de inicial',
+            actorUid: 'system',
+            createdAt: nowIso,
+          });
+        }
+
+        tx.set(adminDb.collection('notifications').doc(), {
+          recipientUid: fresh.customerId,
+          title: 'Solicitud cancelada por vencimiento de 24 horas',
+          body: 'No se reportó el pago de la inicial en 24 horas. La solicitud fue cancelada y tu bono reservado volvió a tu cuenta.',
+          category: 'solicitud_expirada',
+          read: false,
+          createdAt: nowIso,
+        });
+
+        expiredCount += 1;
+      });
+    }
+
+    return { expiredCount, checkedAt: nowIso };
+  }
+
+  router.post('/credit-requests/expire-overdue', async (req, res) => {
+    const cronSecret = process.env.ALBA_CRON_SECRET || '';
+    const hasSecret = Boolean(cronSecret && req.headers['x-cron-secret'] === cronSecret);
+    if (!hasSecret && req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Permiso denegado.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const out = await expireOverdueDownPayments(adminDb, req.body?.nowIso || null);
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error expirando solicitudes vencidas.' });
+    }
+  });
+
+  // 12D. Client reports payment for the mandatory down payment ("Inicial") -> stops 24h clock ('inicial_en_revision')
+  router.post('/payments/report-downpayment', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const {
+        creditRequestId,
+        bankAccountId,
+        originBank = '',
+        referenceNumber,
+        reportedAmountVesCents,
+        paymentDate,
+        receiptImageDataUrl = '',
+        idempotencyKey,
+      } = req.body || {};
+
+      if (!creditRequestId || !bankAccountId || !referenceNumber || !paymentDate) {
+        res.status(400).json({ error: 'Faltan campos obligatorios para reportar la inicial.' });
+        return;
+      }
+
+      const bankSnap = await adminDb.collection('bank_accounts').doc(bankAccountId).get();
+      if (!bankSnap.exists || bankSnap.data().active === false) {
+        res.status(400).json({ error: 'El método de pago seleccionado no está activo.' });
+        return;
+      }
+      const bankDoc = bankSnap.data();
+      const isBinance = bankDoc.accountType === 'binance' || bankDoc.currency === 'USD';
+      const normRef = String(referenceNumber).trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+      const digitCount = normRef.replace(/\D/g, '').length;
+      if (isBinance ? normRef.length < 4 : digitCount < 4) {
+        res.status(400).json({ error: isBinance ? 'El ID de orden Binance debe tener al menos 4 caracteres.' : 'La referencia debe tener al menos 4 dígitos.' });
+        return;
+      }
+      if (!isBinance && String(originBank).trim().length < 2) {
+        res.status(400).json({ error: 'Indica el banco desde el que pagaste.' });
+        return;
+      }
+
+      const latestBcv = isBinance ? null : await getLatestOfficialBcvRate(adminDb, paymentDate);
+      const bcv = isBinance
+        ? { available: true, rate: 1, effectiveDate: paymentDate }
+        : latestBcv && Number(latestBcv.rate) > 0
+          ? { available: true, rate: Number(latestBcv.rate), effectiveDate: latestBcv.effectiveDate || paymentDate }
+          : { available: false, rate: null, effectiveDate: null, warning: 'Tasa BCV no disponible.' };
+      if (!isBinance && (!bcv.available || !bcv.rate)) {
+        res.status(400).json({ error: bcv.warning || 'Tasa BCV no disponible.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const result = await adminDb.runTransaction(async (tx) => {
+        const reqRef = adminDb.collection('credit_requests').doc(creditRequestId);
+        const reqSnap = await tx.get(reqRef);
+        if (!reqSnap.exists) throw new Error('Solicitud de crédito no encontrada.');
+        const reqDoc = reqSnap.data();
+        if (reqDoc.customerId !== req.albaAuth.uid && req.albaAuth.role !== 'owner') {
+          throw new Error('No puedes reportar la inicial de otro cliente.');
+        }
+        if (reqDoc.status !== 'pendiente_inicial') {
+          throw new Error(`Esta solicitud no espera inicial (estado actual: ${reqDoc.status}).`);
+        }
+        if (reqDoc.downPaymentExpiresAt && Date.parse(reqDoc.downPaymentExpiresAt) < Date.now()) {
+          throw new Error('El plazo de 24 horas para pagar la inicial ya venció.');
+        }
+
+        const lockId = `REF_${normRef}`;
+        const lockRef = adminDb.collection('payment_reference_locks').doc(lockId);
+        const lockSnap = await tx.get(lockRef);
+        if (lockSnap.exists && lockSnap.data()?.status !== 'REJECTED') {
+          throw new Error(`La referencia ${normRef} ya fue registrada anteriormente.`);
+        }
+
+        const downPaymentCents = Math.round(Number(reqDoc.downPaymentCents || 0));
+        const expectedVesCents = isBinance ? downPaymentCents : Math.round(downPaymentCents * bcv.rate);
+        const reportedVes = Number.isFinite(Number(reportedAmountVesCents)) && Number(reportedAmountVesCents) > 0
+          ? Math.round(Number(reportedAmountVesCents))
+          : expectedVesCents;
+
+        const reportRef = adminDb.collection('payment_reports').doc();
+        const reportDoc = {
+          id: reportRef.id,
+          paymentKind: 'inicial',
+          creditRequestId,
+          customerId: reqDoc.customerId,
+          customerName: reqDoc.customerName || req.albaAuth.email,
+          contractId: 'INICIAL',
+          installmentId: 'INICIAL',
+          serviceModality: reqDoc.serviceModality,
+          servicePeriodKey: reqDoc.servicePeriodKey,
+          cashPriceUsdCents: reqDoc.cashPriceCents,
+          bankAccountId,
+          originBank: isBinance ? 'Binance Pay' : String(originBank).trim(),
+          referenceNumber: normRef,
+          reportedAmountVesCents: reportedVes,
+          expectedAmountVesCents: expectedVesCents,
+          expectedAmountUsdCents: downPaymentCents,
+          bonusAppliedCents: 0,
+          appliedBcvRate: bcv.rate,
+          appliedBcvEffectiveDate: bcv.effectiveDate,
+          paymentDate,
+          receiptImageDataUrl: String(receiptImageDataUrl || ''),
+          status: 'IN_REVIEW',
+          idempotencyKey: String(idempotencyKey || `init_${creditRequestId}_${normRef}`),
+          createdAt: now,
+        };
+
+        tx.set(lockRef, { referenceNumber: normRef, reportId: reportRef.id, customerId: reqDoc.customerId, createdAt: now });
+        tx.set(reportRef, reportDoc);
+        // Stop 24h clock immediately by transitioning to 'inicial_en_revision'
+        tx.update(reqRef, {
+          status: 'inicial_en_revision',
+          downPaymentReportId: reportRef.id,
+          downPaymentReportedAt: now,
+        });
+        // Unified ledger pending confirmation entry
+        tx.set(adminDb.collection('alba_finance_ledger').doc(`MOV_REP_${reportRef.id}`), {
+          id: `MOV_REP_${reportRef.id}`,
+          kind: 'ingreso',
+          origin: 'contado_app',
+          category: 'Inicial Alba Credit',
+          serviceModality: reqDoc.serviceModality || null,
+          customerId: reqDoc.customerId,
+          customerName: reqDoc.customerName || 'Cliente',
+          contractId: 'INICIAL',
+          paymentReportId: reportRef.id,
+          method: isBinance ? 'Binance Pay' : String(originBank).trim(),
+          amount: Number((downPaymentCents / 100).toFixed(2)),
+          amountUsdCents: downPaymentCents,
+          amountVesCents: reportedVes,
+          bcvRate: bcv.rate,
+          capitalUsdCents: downPaymentCents,
+          surchargeUsdCents: 0,
+          lateFeeUsdCents: 0,
+          bonusDiscountUsdCents: 0,
+          status: 'por_confirmar',
+          date: paymentDate,
+          description: `Inicial (${reqDoc.downPaymentPercent}%) · ${reqDoc.customerName} · Ref. ${normRef}`,
+          createdBy: req.albaAuth.uid,
+          createdAt: now,
+        });
+
+        return reportDoc;
+      });
+
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error reportando inicial.' });
     }
   });
 
@@ -4081,6 +4838,7 @@ export function createAlbaCreditRouter(options = {}) {
 
       // 1. Run full Compliance & Collections Ladder (replaces old percentage mora with unique $1 fixed fee at Day 3)
       const ladderStats = await runComplianceLadderEvaluation(adminDb, todayIso, 'cron_daily');
+      await expireOverdueDownPayments(adminDb);
       const markedOverdue = ladderStats.markedOverdue;
       const moraUpdated = ladderStats.fixedFeesApplied;
       const remindersSent = ladderStats.remindersSent;

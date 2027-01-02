@@ -184,9 +184,52 @@ export const albaCreditApi = {
     bonusReservedCents?: number;
     contractAccepted?: boolean;
   }) {
-    return apiRequest<{ id: string; bonusReservedCents: number; budgetExhausted?: boolean }>('/credit-requests', {
+    return apiRequest<{
+      id: string;
+      bonusReservedCents: number;
+      downPaymentPercent: number;
+      downPaymentCents: number;
+      financedPrincipalCents: number;
+      totalFinancedCents: number;
+      budgetExhausted?: boolean;
+    }>('/credit-requests', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+
+  approveCreditRequest(requestId: string) {
+    return apiRequest<{
+      id: string;
+      status: string;
+      downPaymentPercent: number;
+      downPaymentCents: number;
+      downPaymentExpiresAt: string;
+    }>(`/credit-requests/${encodeURIComponent(requestId)}/approve`, {
+      method: 'POST',
+    });
+  },
+
+  reportDownPayment(payload: {
+    creditRequestId: string;
+    bankAccountId: string;
+    originBank: string;
+    referenceNumber: string;
+    reportedAmountVesCents: number;
+    paymentDate: string;
+    receiptImageDataUrl: string;
+    idempotencyKey: string;
+  }) {
+    return apiRequest<{ id: string; status: string; paymentKind: string }>('/payments/report-downpayment', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  expireOverdueDownPayments(nowIso?: string) {
+    return apiRequest<{ ok: boolean; expiredCount: number }>('/credit-requests/expire-overdue', {
+      method: 'POST',
+      body: JSON.stringify(nowIso ? { nowIso } : {}),
     });
   },
 

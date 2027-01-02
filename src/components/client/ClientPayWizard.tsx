@@ -25,7 +25,14 @@ import { useToast } from '../ui/ToastProvider';
 import { useOnlineStatus } from '../OfflineBanner';
 
 interface Props {
-  mode?: 'cuotas' | 'contado';
+  mode?: 'cuotas' | 'contado' | 'inicial';
+  pendingDownPayment?: {
+    creditRequestId: string;
+    downPaymentCents: number;
+    downPaymentPercent: number;
+    serviceModality: ServiceModality;
+    servicePeriodKey: string;
+  } | null;
   unpaidInstallments: CreditInstallment[];
   initialSelectedIds: string[];
   initialContadoService?: ServiceModality;
@@ -106,6 +113,7 @@ function sanitizeCopyValue(value: string, kind: 'numeric' | 'id' | 'text'): stri
 
 export const ClientPayWizard: React.FC<Props> = ({
   mode = 'cuotas',
+  pendingDownPayment = null,
   unpaidInstallments,
   initialSelectedIds,
   initialContadoService,
@@ -121,7 +129,12 @@ export const ClientPayWizard: React.FC<Props> = ({
   onCancelContado,
 }) => {
   const isContado = mode === 'contado';
-  const storageKey = isContado ? STORAGE_KEY_CONTADO : STORAGE_KEY_CUOTAS;
+  const isInicial = mode === 'inicial' && Boolean(pendingDownPayment);
+  const storageKey = isInicial
+    ? `alba_pay_inicial_${pendingDownPayment?.creditRequestId || 'v1'}`
+    : isContado
+      ? STORAGE_KEY_CONTADO
+      : STORAGE_KEY_CUOTAS;
   const toast = useToast();
   const online = useOnlineStatus();
   const today = todayIsoDate();
@@ -160,6 +173,12 @@ export const ClientPayWizard: React.FC<Props> = ({
   }, [storageKey]);
 
   const [step, setStep] = useState<WizardStep>(() => {
+    if (isInicial) {
+      if (typeof restored.step === 'number' && restored.step >= 2 && restored.step <= 4) {
+        return restored.step as WizardStep;
+      }
+      return 2;
+    }
     if (typeof restored.step === 'number' && restored.step >= 0 && restored.step <= 4) {
       if (!isContado && restored.step === 1) return 2;
       return restored.step as WizardStep;
@@ -253,11 +272,15 @@ export const ClientPayWizard: React.FC<Props> = ({
   };
 
   const selectedList = sortedInstallments.filter((i) => selectedIds.includes(i.id));
-  const rawTotalUsdCents = isContado
-    ? SERVICE_CASH_PRICES_CENTS[contadoService]
-    : selectedList.reduce((s, i) => s + i.remainingUsdCents, 0);
-  const maxBonusCents = Math.min(availableBonusCents, Math.floor((rawTotalUsdCents * maxBonusCoveragePct) / 100));
-  const appliedBonusCents = useBonus ? maxBonusCents : 0;
+  const rawTotalUsdCents = isInicial
+    ? Math.round(Number(pendingDownPayment?.downPaymentCents || 0))
+    : isContado
+      ? SERVICE_CASH_PRICES_CENTS[contadoService]
+      : selectedList.reduce((s, i) => s + i.remainingUsdCents, 0);
+  const maxBonusCents = isInicial
+    ? 0
+    : Math.min(availableBonusCents, Math.floor((rawTotalUsdCents * maxBonusCoveragePct) / 100));
+  const appliedBonusCents = isInicial ? 0 : useBonus ? maxBonusCents : 0;
   const totalUsdCents = Math.max(0, rawTotalUsdCents - appliedBonusCents);
   const totalVesCents =
     bcvQuote?.available && bcvQuote.rate ? convertUsdCentsToVesCents(totalUsdCents, bcvQuote.rate) : null;
@@ -419,7 +442,7 @@ export const ClientPayWizard: React.FC<Props> = ({
 
   const missingFields: string[] = [];
   if (!activeBank) missingFields.push('método de pago');
-  if (!isContado && selectedList.length === 0) missingFields.push('cuota a pagar');
+  if (!isContado && !isInicial && selectedList.length === 0) missingFields.push('cuota a pagar');
   if (isContado && !contadoPeriod.trim()) missingFields.push('período');
   if (!hasValidReference) {
     missingFields.push(isBinance ? 'ID de la orden (mín. 4 caracteres)' : 'referencia (mín. 4 dígitos)');
@@ -443,7 +466,7 @@ export const ClientPayWizard: React.FC<Props> = ({
       setSubmitError('Sin conexión a internet. Conéctate e intenta de nuevo.');
       return;
     }
-    if (!activeBank || (!isContado && selectedList.length === 0) || !isStep4Valid) return;
+    if (!activeBank || (!isContado && !isInicial && selectedList.length === 0) || !isStep4Valid) return;
 
     // Convert USD input to VES cents using BCV rate if Binance Pay, otherwise use VES directly
     let reportedVesCents = Math.round(numericAmount * 100);
@@ -463,7 +486,19 @@ export const ClientPayWizard: React.FC<Props> = ({
     setSubmitError(null);
     try {
       const finalOrigin = isBinance ? 'Binance Pay' : originBank.trim();
-      if (isContado) {
+      if (isInicial && pendingDownPayment) {
+        const idemKey = `INIT_${pendingDownPayment.creditRequestId}_${referenceNumber.trim()}`;
+        await albaCreditApi.reportDownPayment({
+          creditRequestId: pendingDownPayment.creditRequestId,
+          bankAccountId: activeBank.id,
+          originBank: finalOrigin,
+          referenceNumber: referenceNumber.trim(),
+          reportedAmountVesCents: reportedVesCents,
+          paymentDate,
+          receiptImageDataUrl: receiptImage,
+          idempotencyKey: idemKey,
+        });
+      } else if (isContado) {
         const periodKey = contadoPeriod.trim() || computePeriodKey(contadoService);
         const idemKey = `CASH_${contadoService}_${periodKey}_${referenceNumber.trim()}`;
         await albaCreditApi.submitCashPaymentReport({
@@ -517,16 +552,27 @@ export const ClientPayWizard: React.FC<Props> = ({
 
       setDoneResult({
         ref: referenceNumber.trim(),
-        count: isContado ? 1 : selectedList.length,
-        serviceLabel: isContado ? getServiceDisplayLabel(contadoService) : undefined,
-        periodKey: isContado ? (contadoPeriod.trim() || computePeriodKey(contadoService)) : undefined,
+        count: isContado || isInicial ? 1 : selectedList.length,
+        serviceLabel: isInicial && pendingDownPayment
+          ? `Inicial (${pendingDownPayment.downPaymentPercent}%) · ${getServiceDisplayLabel(pendingDownPayment.serviceModality)}`
+          : isContado
+            ? getServiceDisplayLabel(contadoService)
+            : undefined,
+        periodKey: isInicial && pendingDownPayment
+          ? pendingDownPayment.servicePeriodKey
+          : isContado
+            ? (contadoPeriod.trim() || computePeriodKey(contadoService))
+            : undefined,
         usdCents: totalUsdCents,
         vesCents: reportedVesCents,
         methodName: activeBank.label || activeBank.bankName,
         isBinance,
       });
       setStep(5);
-      toast.success('Pago enviado', 'Tu reporte quedó En revisión.');
+      toast.success(
+        isInicial ? 'Inicial enviada para revisión' : 'Pago enviado',
+        isInicial ? 'El reloj de 24h quedó detenido mientras validamos tu pago.' : 'Tu reporte quedó En revisión.'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error de red al enviar el pago';
       setSubmitError(msg);

@@ -64,27 +64,15 @@ export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensi
 
   const totalCount = creditRequests.length + pendingKyc.length + pendingExt.length;
 
-  const approveCredit = async (req: CreditRequestDoc) => {
+  const approveCredit = async (req: CreditRequestDoc & { downPaymentCents?: number; downPaymentPercent?: number; totalFinancedCents?: number }) => {
     if (!firebaseUser) return;
     setBusyId(req.id);
     try {
-      await albaCreditApi.originateContract({
-        customerId: req.customerId,
-        serviceModality: req.serviceModality,
-        servicePeriodKey: req.servicePeriodKey,
-        cashPriceCents: SERVICE_CASH_PRICES_CENTS[req.serviceModality],
-        bonusAppliedCents: req.bonusReservedCents || 0,
-        installmentCount: req.installmentCount,
-        dueDates: req.dueDates,
-        acceptedByCustomerAt: req.createdAt,
-        idempotencyKey: `REQ_${req.id}`,
-      });
-      await updateDoc(doc(db, 'credit_requests', req.id), {
-        status: 'aprobada',
-        reviewedBy: firebaseUser.uid,
-        reviewedAt: new Date().toISOString(),
-      });
-      toast.success('Crédito aprobado', `Contrato formalizado para ${req.customerName}.`);
+      const res = await albaCreditApi.approveCreditRequest(req.id);
+      toast.success(
+        'Aprobado · Esperando inicial',
+        `${req.customerName} tiene 24h para pagar su inicial de ${formatUsdCents(res.downPaymentCents)} (${res.downPaymentPercent}%).`
+      );
     } catch (err) {
       toast.error('Error aprobando crédito', err instanceof Error ? err.message : '');
     } finally {
@@ -151,12 +139,23 @@ export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensi
           {(chip === 'todo' || chip === 'credito') &&
             creditRequests.map((req) => {
               const curDebt = accountByUid[req.customerId]?.currentDebt || 0;
+              const extReq = req as CreditRequestDoc & {
+                downPaymentCents?: number;
+                downPaymentPercent?: number;
+                totalFinancedCents?: number;
+              };
+              const dpPct = extReq.downPaymentPercent ?? 60;
+              const dpCents =
+                typeof extReq.downPaymentCents === 'number'
+                  ? extReq.downPaymentCents
+                  : Math.round(((SERVICE_CASH_PRICES_CENTS[req.serviceModality] - (req.bonusReservedCents || 0)) * dpPct) / 100);
               return (
                 <Card key={req.id} className="space-y-3">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge tone="warning">Solicitud de crédito</Badge>
+                        <Badge tone="info">Inicial ({dpPct}%): {formatUsdCents(dpCents)}</Badge>
                         {req.bonusReservedCents ? (
                           <Badge tone="success">🎁 Bono reservado: {formatUsdCents(req.bonusReservedCents)}</Badge>
                         ) : null}
@@ -165,7 +164,8 @@ export const OwnerApprovalsModule: React.FC<Props> = ({ users, accounts, extensi
                         {req.customerName} · {req.serviceModality.toUpperCase()} ({req.installmentCount} cuotas)
                       </h3>
                       <p className="text-xs text-[#94a3b8]">
-                        Deuda actual: <strong className="text-white">${curDebt.toFixed(2)}</strong> · Total financiado:{' '}
+                        Inicial a cobrar hoy: <strong className="text-[#f97316]">{formatUsdCents(dpCents)}</strong> ·
+                        Deuda actual: <strong className="text-white">${curDebt.toFixed(2)}</strong> · Total plan:{' '}
                         <strong className="text-orange-300">{formatUsdCents(req.estimatedTotalUsdCents)}</strong> · Fechas:{' '}
                         {req.dueDates.map(formatShortDate).join(', ')}
                       </p>

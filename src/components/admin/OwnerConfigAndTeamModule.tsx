@@ -395,6 +395,32 @@ export const OwnerConfigModule: React.FC<{
         </div>
 
         <div className="grid gap-3 sm:grid-cols-4">
+          {(['bronce', 'plata', 'oro', 'platino'] as const).map((tid) => {
+            const fallbackPct = tid === 'bronce' ? 60 : tid === 'plata' ? 50 : tid === 'oro' ? 40 : 30;
+            return (
+              <Input
+                key={`dp_${tid}`}
+                label={`Inicial ${tid.toUpperCase()} (%)`}
+                type="number"
+                step="1"
+                value={String(ruleForm.tiers[tid].downPaymentPercent ?? fallbackPct)}
+                onChange={(e) => {
+                  const pct = Math.min(95, Math.max(0, Math.round(Number(e.target.value) || 0)));
+                  setRuleForm({
+                    ...ruleForm,
+                    tiers: {
+                      ...ruleForm.tiers,
+                      [tid]: { ...ruleForm.tiers[tid], downPaymentPercent: pct },
+                    },
+                  });
+                  setDirtyRule(true);
+                }}
+              />
+            );
+          })}
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-4">
           <Input
             label="Tope por pago (%)"
             type="number"

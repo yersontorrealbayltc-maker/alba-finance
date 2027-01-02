@@ -1369,4 +1369,199 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     const dossier = await dossierRes.json();
     expect(dossier.complianceEvents.length).toBeGreaterThanOrEqual(5);
   });
+
+  it('Inicial obligatoria HTTP E2E: solicitar -> aprobar (24h) -> reportar (detiene reloj) -> rechazar/re-reportar -> confirmar (Finanzas + 0.5 pts/$1 + activa contrato) -> reverso y vencimiento 24h', async () => {
+    // Prepare clean Bronce user (client-1) with $6 bonus and 0 overdue installments
+    const users = adminDb._store.get('users') || new Map();
+    users.set('client-1', {
+      ...(users.get('client-1') || {}),
+      uid: 'client-1',
+      fullName: 'Cliente Inicial',
+      email: 'cliente@test.com',
+      role: 'client',
+      verificationStatus: 'aprobado',
+      termsAccepted: true,
+    });
+    adminDb._store.set('users', users);
+
+    // Clear overdue/active contracts for client-1 so Bronce 1-active-credit rule passes cleanly
+    const contracts = adminDb._store.get('credit_contracts') || new Map();
+    for (const [k, v] of contracts.entries()) {
+      if (v.customerId === 'client-1') contracts.delete(k);
+    }
+    const insts = adminDb._store.get('credit_installments') || new Map();
+    for (const [k, v] of insts.entries()) {
+      if (v.customerId === 'client-1') insts.delete(k);
+    }
+
+    const profiles = adminDb._store.get('credit_profiles') || new Map();
+    profiles.set('client-1', {
+      customerId: 'client-1',
+      customerName: 'Cliente Inicial',
+      customerEmail: 'cliente@test.com',
+      tierId: 'bronce',
+      points: 0,
+      creditLimitCents: 600,
+      usedCreditCents: 0,
+      availableCreditCents: 600,
+      bonusBalanceCents: 600,
+      bonusReservedCents: 0,
+      status: 'activo',
+      gymAccessStatus: 'al_dia',
+      cashOnly: false,
+      punctualPayments: 0,
+      latePayments: 0,
+      completedCredits: 0,
+    });
+    adminDb._store.set('credit_profiles', profiles);
+
+    // 1. Client requests Mensualidad ($18) with $6 bonus -> server computes net $12, Bronce 60% = $7.20 (720c), financed = $4.80 (480c)
+    const reqRes = await fetch(`${baseUrl}/credit-requests`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceModality: 'mensualidad',
+        servicePeriodKey: 'mensualidad_2027-08',
+        installmentCount: 2,
+        dueDates: ['2027-08-15', '2027-08-30'],
+        estimatedTotalUsdCents: 99999, // Server MUST ignore client-sent totals!
+        bonusReservedCents: 600,
+        contractAccepted: true,
+      }),
+    });
+    expect(reqRes.status).toBe(201);
+    const reqBody = await reqRes.json();
+    expect(reqBody.downPaymentPercent).toBe(60);
+    expect(reqBody.downPaymentCents).toBe(720);
+    expect(reqBody.financedPrincipalCents).toBe(480);
+    expect(reqBody.bonusReservedCents).toBe(600);
+
+    // 2. Owner approves -> status becomes 'pendiente_inicial' with 24h deadline
+    const appRes = await fetch(`${baseUrl}/credit-requests/${reqBody.id}/approve`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    expect(appRes.status).toBe(200);
+    const appBody = await appRes.json();
+    expect(appBody.status).toBe('pendiente_inicial');
+    expect(appBody.downPaymentCents).toBe(720);
+    expect(appBody.downPaymentExpiresAt).toBeTruthy();
+
+    // 3. Client reports down payment -> status becomes 'inicial_en_revision' (stops 24h clock!)
+    const repRes = await fetch(`${baseUrl}/payments/report-downpayment`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        creditRequestId: reqBody.id,
+        bankAccountId: 'bank-1',
+        originBank: 'Banesco',
+        referenceNumber: '77889900',
+        reportedAmountVesCents: 38232,
+        paymentDate: '2027-01-01',
+        receiptImageDataUrl: '',
+        idempotencyKey: 'init-test-1',
+      }),
+    });
+    expect(repRes.status).toBe(201);
+    const repBody = await repRes.json();
+    expect(repBody.paymentKind).toBe('inicial');
+    expect(adminDb._store.get('credit_requests')?.get(reqBody.id)?.status).toBe('inicial_en_revision');
+
+    // Verify 24h clock is STOPPED while 'inicial_en_revision' (even 48h later it does NOT expire!)
+    const future48h = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+    const expWhileReview = await (
+      await fetch(`${baseUrl}/credit-requests/expire-overdue`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nowIso: future48h }),
+      })
+    ).json();
+    expect(expWhileReview.expiredCount).toBe(0);
+    expect(adminDb._store.get('credit_requests')?.get(reqBody.id)?.status).toBe('inicial_en_revision');
+
+    // 4. Owner rejects initial payment -> returns to 'pendiente_inicial' so client can re-report!
+    const rejRes = await fetch(`${baseUrl}/payments/${repBody.id}/reject`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Referencia borrosa, reenviar' }),
+    });
+    expect(rejRes.status).toBe(200);
+    expect(adminDb._store.get('credit_requests')?.get(reqBody.id)?.status).toBe('pendiente_inicial');
+
+    // 5. Client re-reports & Owner confirms -> enters Finanzas, awards 0.5 pts/$1 ($7.20 -> 3.6 pts), activates contract & 2 installments!
+    const rep2Res = await fetch(`${baseUrl}/payments/report-downpayment`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        creditRequestId: reqBody.id,
+        bankAccountId: 'bank-1',
+        originBank: 'Banesco',
+        referenceNumber: '77889901',
+        reportedAmountVesCents: 38232,
+        paymentDate: '2027-01-01',
+        receiptImageDataUrl: '',
+        idempotencyKey: 'init-test-2',
+      }),
+    });
+    expect(rep2Res.status).toBe(201);
+    const rep2Body = await rep2Res.json();
+
+    const confRes = await fetch(`${baseUrl}/payments/${rep2Body.id}/confirm`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(confRes.status).toBe(200);
+    const confBody = await confRes.json();
+    expect(confBody.paymentKind).toBe('inicial');
+    expect(confBody.confirmedUsdCents).toBe(720);
+    expect(confBody.pointsEarned).toBe(3.6); // $7.20 * 0.5 pts/$1
+    expect(confBody.contractId).toBeTruthy();
+    expect(adminDb._store.get('alba_finance_ledger')?.get(`MOV_REP_${rep2Body.id}`)?.status).toBe('pagado');
+    expect(adminDb._store.get('credit_contracts')?.get(confBody.contractId)?.status).toBe('activo');
+
+    // 6. Reverse down payment -> writes MOV_REV, cancels contract & installments, restores $6 bonus!
+    const revRes = await fetch(`${baseUrl}/payments/${rep2Body.id}/reverse`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Banco reversó el pago móvil' }),
+    });
+    expect(revRes.status).toBe(200);
+    const revBody = await revRes.json();
+    expect(revBody.paymentKind).toBe('inicial');
+    expect(revBody.bonusRestoredCents).toBe(600);
+    expect(adminDb._store.get('credit_contracts')?.get(confBody.contractId)?.status).toBe('cancelado');
+    expect(adminDb._store.get('alba_finance_ledger')?.has(`MOV_REV_${rep2Body.id}`)).toBe(true);
+
+    // 7. 24h expiry test: new request approved to 'pendiente_inicial' expires after 24h and refunds reserved bonus!
+    const reqExpRes = await fetch(`${baseUrl}/credit-requests`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer client-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serviceModality: 'mensualidad',
+        servicePeriodKey: 'mensualidad_2027-09',
+        installmentCount: 2,
+        dueDates: ['2027-09-15', '2027-09-30'],
+        estimatedTotalUsdCents: 1800,
+        bonusReservedCents: 600,
+        contractAccepted: true,
+      }),
+    });
+    expect(reqExpRes.status).toBe(201);
+    const reqExp = await reqExpRes.json();
+    await fetch(`${baseUrl}/credit-requests/${reqExp.id}/approve`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    const expRes = await (
+      await fetch(`${baseUrl}/credit-requests/expire-overdue`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nowIso: new Date(Date.now() + 26 * 3600 * 1000).toISOString() }),
+      })
+    ).json();
+    expect(expRes.expiredCount).toBe(1);
+    expect(adminDb._store.get('credit_requests')?.get(reqExp.id)?.status).toBe('expirada');
+    expect(adminDb._store.get('credit_profiles')?.get('client-1')?.bonusReservedCents).toBe(0);
+  });
 });

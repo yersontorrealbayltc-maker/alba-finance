@@ -55,8 +55,8 @@ describe('Sistema de Cumplimiento y Cobranza — Escalera día por día', () => 
       }).allowed
     ).toBe(false);
 
-    // Bronce without upfront 1st installment is blocked
-    const bronzeNoUpfront = evaluatePreLendingEligibility({
+    // Old Bronce first-installment upfront rule is now replaced by mandatory tier down payment (60/50/40/30%)
+    const bronzeDefault = evaluatePreLendingEligibility({
       verificationStatus: 'aprobado',
       termsAccepted: true,
       tierId: 'bronce',
@@ -65,8 +65,8 @@ describe('Sistema de Cumplimiento y Cobranza — Escalera día por día', () => 
       creditStatus: 'activo',
       firstInstallmentPaidUpfront: false,
     });
-    expect(bronzeNoUpfront.allowed).toBe(false);
-    expect(bronzeNoUpfront.requiresFirstInstallmentUpfront).toBe(true);
+    expect(bronzeDefault.allowed).toBe(true);
+    expect(bronzeDefault.requiresFirstInstallmentUpfront).toBe(false);
 
     // Bronce eligible
     const bronzeOk = evaluatePreLendingEligibility({

@@ -625,6 +625,7 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab, init
             <div className="space-y-3">
               {filteredPending.map((rep) => {
                 const isContado = rep.paymentKind === 'contado';
+                const isInicial = rep.paymentKind === 'inicial';
                 const methodLabel =
                   bankById[rep.bankAccountId]?.label ||
                   bankById[rep.bankAccountId]?.bankName ||
@@ -650,14 +651,14 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab, init
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <p className="truncate text-sm font-extrabold text-[#f1f5f9]">{rep.customerName}</p>
-                        <Badge tone={isContado ? 'info' : 'neutral'}>
-                          {isContado ? 'Contado' : 'Cuota'}
+                        <Badge tone={isInicial ? 'warning' : isContado ? 'info' : 'neutral'}>
+                          {isInicial ? 'Inicial' : isContado ? 'Contado' : 'Cuota'}
                         </Badge>
                         {rep.receiptImageDataUrl && <Badge tone="success">Comprobante</Badge>}
                       </div>
-                      {isContado && rep.serviceModality && (
+                      {(isContado || isInicial) && rep.serviceModality && (
                         <p className="text-xs font-semibold text-orange-300">
-                          {modLabel} {rep.servicePeriodKey ? `· ${rep.servicePeriodKey}` : ''}
+                          {isInicial ? 'Inicial · ' : ''}{modLabel} {rep.servicePeriodKey ? `· ${rep.servicePeriodKey}` : ''}
                         </p>
                       )}
                       <p className="truncate text-xs text-[#94a3b8]">
@@ -694,13 +695,16 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab, init
               selectedReviewReport
                 ? selectedReviewReport.paymentKind === 'contado'
                   ? 'Revisar pago de contado'
-                  : 'Revisar pago de cuota'
+                  : selectedReviewReport.paymentKind === 'inicial'
+                    ? 'Revisar pago de inicial'
+                    : 'Revisar pago de cuota'
                 : ''
             }
           >
             {selectedReviewReport && (() => {
               const rep = selectedReviewReport;
               const isContado = rep.paymentKind === 'contado';
+              const isInicial = rep.paymentKind === 'inicial';
               const modLabel =
                 rep.serviceModality === 'mensualidad'
                   ? 'Mensualidad'
@@ -711,8 +715,8 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab, init
                 <div className="space-y-4 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-base font-extrabold text-[#f1f5f9]">{rep.customerName}</h3>
-                    <Badge tone={isContado ? 'info' : 'warning'}>
-                      {isContado ? 'Contado' : 'Cuota'}
+                    <Badge tone={isInicial ? 'warning' : isContado ? 'info' : 'neutral'}>
+                      {isInicial ? 'Inicial' : isContado ? 'Contado' : 'Cuota'}
                     </Badge>
                   </div>
 

@@ -28,6 +28,7 @@ export interface CreditTierRule {
   tierId: CreditTierId;
   label: string;
   creditLimitCents: number; // Integer USD cents (Gift Bonus amount per tier: $6/$9/$18/$27)
+  downPaymentPercent?: number; // Mandatory initial down payment % (Bronce 60, Plata 50, Oro 40, Platino 30)
   financingFeeBps: number; // Basis points: 1500 = 15.00%
   minPointsRequired: number;
   minCompletedCredits: number;
@@ -225,7 +226,8 @@ export interface BankAccountConfig {
 
 export interface PaymentReport {
   id: string;
-  paymentKind?: 'cuota' | 'contado';
+  paymentKind?: 'cuota' | 'contado' | 'inicial';
+  creditRequestId?: string;
   customerId: string;
   customerName: string;
   contractId: string;
@@ -329,6 +331,7 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
       tierId: 'bronce',
       label: 'Bronce',
       creditLimitCents: 600, // $6.00 Gift Bonus
+      downPaymentPercent: 60,
       financingFeeBps: 1800,
       minPointsRequired: 0,
       minCompletedCredits: 0,
@@ -338,6 +341,7 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
       tierId: 'plata',
       label: 'Plata',
       creditLimitCents: 900, // $9.00 Gift Bonus
+      downPaymentPercent: 50,
       financingFeeBps: 1500,
       minPointsRequired: 30,
       minCompletedCredits: 0,
@@ -347,6 +351,7 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
       tierId: 'oro',
       label: 'Oro',
       creditLimitCents: 1800, // $18.00 Gift Bonus
+      downPaymentPercent: 40,
       financingFeeBps: 1200,
       minPointsRequired: 100,
       minCompletedCredits: 0,
@@ -355,7 +360,8 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
     platino: {
       tierId: 'platino',
       label: 'Platino',
-      creditLimitCents: 2700, // $27.00 Gift Bonus (+ $6 regen every 90d after $0)
+      creditLimitCents: 2700, // $27.00 Gift Bonus (+ $9 regen after 6m & $108)
+      downPaymentPercent: 30,
       financingFeeBps: 1000,
       minPointsRequired: 220,
       minCompletedCredits: 0,

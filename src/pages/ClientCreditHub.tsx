@@ -73,13 +73,23 @@ interface CreditRequestDoc {
   id: string;
   customerId: string;
   customerName: string;
+  tierId?: CreditTierId;
   serviceModality: ServiceModality;
   servicePeriodKey: string;
   installmentCount: number;
   dueDates: string[];
-  estimatedTotalUsdCents: number;
+  cashPriceCents?: number;
   bonusReservedCents?: number;
-  status: 'pendiente' | 'aprobada' | 'rechazada';
+  netAfterBonusCents?: number;
+  downPaymentPercent?: number;
+  downPaymentCents?: number;
+  financedPrincipalCents?: number;
+  financingFeeCents?: number;
+  totalFinancedCents?: number;
+  estimatedTotalUsdCents: number;
+  downPaymentExpiresAt?: string | null;
+  lastDownPaymentRejectionReason?: string | null;
+  status: 'pendiente' | 'pendiente_inicial' | 'inicial_en_revision' | 'aprobada' | 'rechazada' | 'expirada' | 'reversada';
   rejectionReason?: string | null;
   createdAt: string;
 }
@@ -177,6 +187,7 @@ export const ClientCreditHub: React.FC = () => {
   const [agreementDate, setAgreementDate] = useState(() => addDaysIso(todayIsoDate(), 5));
   const [agreementNote, setAgreementNote] = useState('');
   const [agreementSaving, setAgreementSaving] = useState(false);
+  const [payDownPaymentReq, setPayDownPaymentReq] = useState<CreditRequestDoc | null>(null);
 
   const uid = firebaseUser?.uid || null;
   const hasProfile = Boolean(profile);
@@ -430,6 +441,7 @@ export const ClientCreditHub: React.FC = () => {
         installmentCount: simCount,
         ruleVersion,
         dueDates: activeSimDates,
+        includeDownPayment: true,
       });
     } catch {
       return null;
@@ -437,7 +449,7 @@ export const ClientCreditHub: React.FC = () => {
   })();
 
   // Rule 1B-G: 300ms animated count-down when adjusting Gift Bonus
-  const targetSimTotal = simPreview?.totalFinancedCents ?? 0;
+  const targetSimTotal = simPreview?.totalCustomerPayableCents ?? simPreview?.totalFinancedCents ?? 0;
   useEffect(() => {
     if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       setAnimatedSimTotal(targetSimTotal);
@@ -796,6 +808,73 @@ export const ClientCreditHub: React.FC = () => {
             </Card>
           )}
 
+          {/* Tarjeta "Paga tu inicial" (cuando el dueño aprobó la solicitud y falta la inicial en 24h) */}
+          {(() => {
+            const pendingInit = creditRequests.find((r) => r.status === 'pendiente_inicial');
+            const inReviewInit = creditRequests.find((r) => r.status === 'inicial_en_revision');
+            if (pendingInit) {
+              const dpCents = Number(pendingInit.downPaymentCents || 0);
+              const dpPct = Number(pendingInit.downPaymentPercent || 60);
+              const dpVes = bcvQuote?.available && bcvQuote.rate ? convertUsdCentsToVesCents(dpCents, bcvQuote.rate) : null;
+              const remMs = pendingInit.downPaymentExpiresAt
+                ? Math.max(0, Date.parse(pendingInit.downPaymentExpiresAt) - Date.now())
+                : 0;
+              const remHrs = Math.floor(remMs / 3600000);
+              const remMins = Math.floor((remMs % 3600000) / 60000);
+              return (
+                <Card className="space-y-3 rounded-[16px] border-[#f97316] bg-orange-500/15 p-4 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-extrabold uppercase tracking-wider text-orange-300">
+                        Aprobado · Paga tu inicial ({dpPct}%)
+                      </p>
+                      <p className="mt-1 text-2xl font-extrabold text-[#f97316] tabular-nums">
+                        {formatUsdCents(dpCents)}
+                      </p>
+                      {dpVes !== null && bcvQuote?.rate && (
+                        <p className="text-xs font-semibold text-orange-200 tabular-nums">
+                          {formatVesCents(dpVes)} · BCV Bs. {bcvQuote.rate.toFixed(2)}
+                        </p>
+                      )}
+                    </div>
+                    <Badge tone="warning">
+                      {remMs > 0 ? `${remHrs}h ${remMins}m` : 'Por vencer'}
+                    </Badge>
+                  </div>
+                  <p className="text-[11px] text-slate-200">
+                    Al aprobarse tu inicial se activa tu crédito ({pendingInit.installmentCount} cuota(s)) y tu acceso al gimnasio. Si pasan 24h sin reportarla, la solicitud se cancela y tu bono vuelve.
+                  </p>
+                  {pendingInit.lastDownPaymentRejectionReason && (
+                    <div className="rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-[11px] text-rose-200">
+                      <strong>Pago anterior rechazado:</strong> {pendingInit.lastDownPaymentRejectionReason}. Puedes reportarlo de nuevo.
+                    </div>
+                  )}
+                  <Button
+                    variant="primary"
+                    className="min-h-[48px] w-full rounded-[14px]"
+                    onClick={() => {
+                      setPayDownPaymentReq(pendingInit);
+                      setTab('pagar');
+                    }}
+                  >
+                    Pagar ahora
+                  </Button>
+                </Card>
+              );
+            }
+            if (inReviewInit) {
+              return (
+                <Card className="rounded-[16px] border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-100">
+                  <p className="font-extrabold">Inicial en revisión · Reloj de 24h detenido</p>
+                  <p className="mt-0.5 text-amber-200/90">
+                    Recibimos el reporte de tu inicial ({formatUsdCents(Number(inReviewInit.downPaymentCents || 0))}). Apenas administración la confirme, se activará tu crédito y tu acceso.
+                  </p>
+                </Card>
+              );
+            }
+            return null;
+          })()}
+
           {/* 1. Próximo pago (Single Primary Orange CTA) */}
           <Card className="border-orange-500/35 bg-orange-500/10">
             {nextInstallment ? (
@@ -1127,15 +1206,23 @@ export const ClientCreditHub: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="space-y-2">
-                  <h3 className="text-sm font-extrabold text-white">Niveles y Bono de regalo</h3>
+                <div className="space-y-2.5">
+                  <h3 className="text-sm font-extrabold text-white">Niveles, inicial y Bono de regalo</h3>
                   <p className="text-xs text-[#94a3b8]">
-                    1 punto por cada $1 real pagado a tiempo (+5 por plan completado, -10 por atraso). El bono es un descuento opcional (máx. {ruleVersion.bonusMaxCoveragePercent ?? 50}%).
+                    1 punto por cada $1 real pagado a tiempo (+5 por plan completado, 0,5 pts/$1 en inicial y contado). A mayor nivel, menor inicial pagas hoy.
                   </p>
+                  {nextTierRule.tierId !== currentTierId && (
+                    <div className="rounded-2xl border border-orange-500/40 bg-orange-500/15 px-3.5 py-2.5 text-xs font-extrabold text-orange-200">
+                      En {nextTierRule.label} pagas solo {nextTierRule.downPaymentPercent ?? (nextTierRule.tierId === 'plata' ? 50 : nextTierRule.tierId === 'oro' ? 40 : 30)}% de inicial
+                    </div>
+                  )}
                   <div className="grid gap-2.5 sm:grid-cols-2">
                     {TIER_ORDER.map((tId) => {
                       const t = ruleVersion.tiers[tId];
                       const isCurrent = tId === currentTierId;
+                      const dpPct =
+                        t.downPaymentPercent ??
+                        (tId === 'bronce' ? 60 : tId === 'plata' ? 50 : tId === 'oro' ? 40 : 30);
                       return (
                         <div
                           key={tId}
@@ -1145,14 +1232,21 @@ export const ClientCreditHub: React.FC = () => {
                         >
                           <div className="flex items-center justify-between">
                             <span className="font-extrabold text-white">{t.label}</span>
-                            {isCurrent && <Badge tone="warning">Tu nivel</Badge>}
+                            {isCurrent ? (
+                              <Badge tone="warning">Tu nivel</Badge>
+                            ) : (
+                              <Badge tone="neutral">Inicial {dpPct}%</Badge>
+                            )}
                           </div>
-                          <p className="mt-1 text-base font-extrabold text-emerald-300 tabular-nums">
-                            🎁 Bono {formatUsdCents(t.creditLimitCents)}
-                          </p>
+                          <div className="mt-1.5 flex items-baseline justify-between gap-2 tabular-nums">
+                            <p className="text-sm font-extrabold text-[#f97316]">Inicial {dpPct}%</p>
+                            <p className="text-sm font-extrabold text-emerald-300">
+                              🎁 Bono {formatUsdCents(t.creditLimitCents)}
+                            </p>
+                          </div>
                           <p className="mt-0.5 text-[11px] text-[#94a3b8]">
-                            Desde {t.minPointsRequired} pts · Sin atrasos en 90 días
-                            {tId === 'platino' ? ' · Regenera $6 cada 90d tras llegar a $0' : ''}
+                            Desde {t.minPointsRequired} pts
+                            {tId === 'platino' ? ' · Reintegro $9 tras 6m y $108 a tiempo' : ''}
                           </p>
                         </div>
                       );
@@ -1312,7 +1406,49 @@ export const ClientCreditHub: React.FC = () => {
             </button>
           </div>
 
-          {payMode === 'cuotas' ? (
+          {payDownPaymentReq ? (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between rounded-2xl border border-[#f97316]/50 bg-orange-500/15 px-3.5 py-2.5 text-xs">
+                <span className="font-extrabold text-orange-200">
+                  Pagando inicial ({payDownPaymentReq.downPaymentPercent ?? 60}%) · {formatUsdCents(Number(payDownPaymentReq.downPaymentCents || 0))}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPayDownPaymentReq(null)}
+                  className="font-bold text-slate-300 underline"
+                >
+                  Cancelar
+                </button>
+              </div>
+              <ClientPayWizard
+                key={`inicial_${payDownPaymentReq.id}`}
+                mode="inicial"
+                pendingDownPayment={{
+                  creditRequestId: payDownPaymentReq.id,
+                  downPaymentCents: Number(payDownPaymentReq.downPaymentCents || 0),
+                  downPaymentPercent: Number(payDownPaymentReq.downPaymentPercent || 60),
+                  serviceModality: payDownPaymentReq.serviceModality,
+                  servicePeriodKey: payDownPaymentReq.servicePeriodKey,
+                }}
+                unpaidInstallments={unpaidInstallments}
+                initialSelectedIds={[]}
+                bankAccounts={bankAccounts}
+                bcvQuote={bcvQuote}
+                availableBonusCents={0}
+                maxBonusCoveragePct={0}
+                legacyFiadoDebtUsd={0}
+                onRetryBcv={handleRetryBcv}
+                onSuccess={() => {
+                  setPayDownPaymentReq(null);
+                  setTab('inicio');
+                }}
+                onGoHome={() => {
+                  setPayDownPaymentReq(null);
+                  setTab('inicio');
+                }}
+              />
+            </div>
+          ) : payMode === 'cuotas' ? (
             <ClientPayWizard
               key="cuotas"
               mode="cuotas"
@@ -1704,24 +1840,50 @@ export const ClientCreditHub: React.FC = () => {
                 </div>
               )}
 
-              <div className="grid grid-cols-3 gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 tabular-nums transition-all duration-300">
-                <div>
-                  <p className="text-[#94a3b8]">Precio</p>
-                  <p className="font-bold text-white">{formatUsdCents(simPreview.cashPriceCents)}</p>
-                  {simPreview.bonusAppliedCents > 0 && (
-                    <p className="text-[10px] text-emerald-400">Bono -{formatUsdCents(simPreview.bonusAppliedCents)}</p>
-                  )}
+              {/* Desglose con Inicial Obligatoria */}
+              <div className="space-y-3 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 tabular-nums transition-all duration-300">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[#94a3b8]">Precio</span>
+                  <strong className="text-white">{formatUsdCents(simPreview.cashPriceCents)}</strong>
                 </div>
-                <div>
-                  <p className="text-[#94a3b8]">Cargo ({(simPreview.financingFeeBps / 100).toFixed(1)}%)</p>
-                  <p className="font-bold text-amber-300">{formatUsdCents(simPreview.financingFeeCents)}</p>
+                {simPreview.bonusAppliedCents > 0 && (
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-emerald-300">🎁 Bono aplicado</span>
+                    <strong className="text-emerald-400">-{formatUsdCents(simPreview.bonusAppliedCents)}</strong>
+                  </div>
+                )}
+                <div className="rounded-2xl border border-[#f97316]/60 bg-orange-500/15 px-3.5 py-3">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-xs font-extrabold uppercase tracking-wide text-orange-200">
+                      Pagas hoy ({simPreview.downPaymentPercent}%)
+                    </span>
+                    <span className="text-2xl font-extrabold text-[#f97316]">
+                      {formatUsdCents(simPreview.downPaymentCents)}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-orange-200/80">
+                    Inicial obligatoria nivel {activeTierRule.label} · Sin recargo · +{(Math.round((simPreview.downPaymentCents / 100) * 0.5 * 100) / 100)} pts al aprobarse
+                  </p>
                 </div>
-                <div>
-                  <p className="text-[#94a3b8]">Total</p>
-                  <p className="font-extrabold text-orange-400">{formatUsdCents(animatedSimTotal || simPreview.totalFinancedCents)}</p>
+                <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
+                  <div>
+                    <p className="text-[#94a3b8]">Financiado</p>
+                    <p className="font-bold text-white">{formatUsdCents(simPreview.financedPrincipalCents)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[#94a3b8]">Recargo ({(simPreview.financingFeeBps / 100).toFixed(1)}%)</p>
+                    <p className="font-bold text-amber-300">{formatUsdCents(simPreview.financingFeeCents)}</p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-[#94a3b8]">Total</p>
+                    <p className="font-extrabold text-white">{formatUsdCents(animatedSimTotal || simPreview.totalCustomerPayableCents)}</p>
+                  </div>
                 </div>
               </div>
               <div className="space-y-1 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3 tabular-nums">
+                <p className="mb-1 text-[11px] font-bold text-[#94a3b8]">
+                  Resto en {simCount} cuota{simCount === 1 ? '' : 's'} ({formatUsdCents(simPreview.totalFinancedCents)}):
+                </p>
                 {simPreview.installments.map((inst) => (
                   <div key={inst.installmentNumber} className="flex justify-between">
                     <span className="text-[#94a3b8]">Cuota {inst.installmentNumber} · {formatShortDate(inst.dueDate)}</span>
@@ -1731,11 +1893,12 @@ export const ClientCreditHub: React.FC = () => {
               </div>
 
               <div className="space-y-1.5 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3 text-[11px] text-[#94a3b8]">
-                <p className="font-extrabold text-white">Reglas de cumplimiento y cobranza</p>
+                <p className="font-extrabold text-white">Reglas de inicial y cumplimiento</p>
+                <p className="text-orange-300">
+                  • <strong>Inicial obligatoria ({simPreview.downPaymentPercent}%):</strong> al aprobarse tu solicitud tendrás 24 horas para reportar tu inicial y activar el crédito y acceso.
+                </p>
                 {activeTierRule.tierId === 'bronce' && (
-                  <p className="text-orange-300">
-                    • <strong>Nivel Bronce:</strong> pagas la 1.ª cuota al inscribirte y puedes tener 1 crédito activo a la vez.
-                  </p>
+                  <p>• Nivel Bronce: máximo {complianceCfg.bronzeMaxActiveCredits} crédito activo a la vez.</p>
                 )}
                 <p>• Recordatorios 3 y 1 días antes y el día del vencimiento.</p>
                 <p>• Día {complianceCfg.dayBlockNewCreditAndBonus} de atraso: sin crédito nuevo ni uso de bono.</p>
