@@ -49,6 +49,7 @@ interface MembershipRow {
 
 interface Props {
   onCollect: (customerId: string) => void;
+  onSpecialPrice?: (client: { uid: string; fullName: string }) => void;
 }
 
 const PLAN_LABELS: Record<string, string> = {
@@ -75,7 +76,7 @@ function sanitizeWhatsAppPhone(phone: string): string {
   return digits;
 }
 
-export const OwnerMembershipsSummaryWidget: React.FC<Props> = ({ onCollect }) => {
+export const OwnerMembershipsSummaryWidget: React.FC<Props> = ({ onCollect, onSpecialPrice }) => {
   const toast = useToast();
   const [summary, setSummary] = useState<{
     date: string;
@@ -673,6 +674,22 @@ export const OwnerMembershipsSummaryWidget: React.FC<Props> = ({ onCollect }) =>
                 WhatsApp
               </Button>
             </div>
+
+            {onSpecialPrice && (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="w-full border-orange-500/40 bg-orange-500/10 text-orange-200"
+                onClick={() => {
+                  const target = { uid: selectedClient.uid, fullName: selectedClient.fullName };
+                  setSelectedClient(null);
+                  setListOpen(false);
+                  onSpecialPrice(target);
+                }}
+              >
+                Precio especial para {selectedClient.fullName}
+              </Button>
+            )}
 
             {/* Owner manual +1 / -1 day adjustment */}
             {selectedClient.plan && selectedClient.plan !== 'sesion' && (

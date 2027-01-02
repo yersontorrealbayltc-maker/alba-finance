@@ -70,6 +70,7 @@ export const albaCreditApi = {
     paymentDate: string;
     receiptImageDataUrl: string;
     idempotencyKey: string;
+    offerId?: string;
   }) {
     return apiRequest('/payments/report-cash', {
       method: 'POST',
@@ -243,16 +244,23 @@ export const albaCreditApi = {
   recordCashSale(payload: {
     customerId: string;
     serviceName: string;
+    serviceModality?: 'sesion' | 'semana' | 'mensualidad';
     amountUsdCents: number;
     paymentMethod: string;
     idempotencyKey?: string;
+    offerId?: string;
+    customAmountMode?: boolean;
+    customReason?: string;
   }) {
     return apiRequest<{
-      receiptId: string;
-      pointsEarned: number;
-      tierId: string;
-      upgraded: boolean;
-      bonusBalanceCents: number;
+      receiptId?: string;
+      pointsEarned?: number;
+      tierId?: string;
+      upgraded?: boolean;
+      bonusBalanceCents?: number;
+      pendingOwnerApproval?: boolean;
+      reportId?: string;
+      message?: string;
     }>('/sales/cash', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -725,7 +733,83 @@ export const albaCreditApi = {
       items: ClientActivityItemDto[];
     }>(`/activity/items?${qs.toString()}`);
   },
+
+  getAvailableOffers(customerId?: string) {
+    const qs = customerId ? `?customerId=${encodeURIComponent(customerId)}` : '';
+    return apiRequest<{
+      serverTodayCaracas: string;
+      items: AvailableOfferDto[];
+    }>(`/offers/available${qs}`);
+  },
+
+  getAdminOffers() {
+    return apiRequest<{
+      serverTodayCaracas: string;
+      items: AdminOfferDto[];
+    }>('/offers/admin');
+  },
+
+  createOffer(payload: OfferFormPayload) {
+    return apiRequest<AdminOfferDto>('/offers', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  updateOffer(offerId: string, payload: OfferFormPayload) {
+    return apiRequest<AdminOfferDto>(`/offers/${encodeURIComponent(offerId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  toggleOfferPause(offerId: string) {
+    return apiRequest<{ id: string; paused: boolean }>(`/offers/${encodeURIComponent(offerId)}/toggle-pause`, {
+      method: 'POST',
+    });
+  },
+
+  duplicateOffer(offerId: string) {
+    return apiRequest<AdminOfferDto>(`/offers/${encodeURIComponent(offerId)}/duplicate`, {
+      method: 'POST',
+    });
+  },
 };
+
+export interface OfferFormPayload {
+  name: string;
+  serviceModality: 'mensualidad' | 'semana' | 'sesion';
+  specialPriceUsdCents: number;
+  durationDays: number;
+  startDate: string;
+  endDate: string;
+  audienceType: 'all' | 'tier' | 'clients';
+  targetTierId?: 'bronce' | 'plata' | 'oro' | 'platino' | null;
+  targetClientIds?: string[];
+  maxUsesPerClient: number;
+  note?: string;
+}
+
+export interface AvailableOfferDto {
+  id: string;
+  name: string;
+  serviceModality: 'mensualidad' | 'semana' | 'sesion';
+  regularPriceUsdCents: number;
+  specialPriceUsdCents: number;
+  savingsUsdCents: number;
+  durationDays: number;
+  startDate: string;
+  endDate: string;
+  note: string;
+  remainingUses: number;
+  maxUsesPerClient: number;
+}
+
+export interface AdminOfferDto extends OfferFormPayload {
+  id: string;
+  regularPriceUsdCents: number;
+  paused: boolean;
+  totalUsesCount: number;
+  computedStatus?: 'activa' | 'programada' | 'vencida' | 'pausada';
+  createdAt: string;
+}
 
 export interface ClientActivityItemDto {
   id: string;

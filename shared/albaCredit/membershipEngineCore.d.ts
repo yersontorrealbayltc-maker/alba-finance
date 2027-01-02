@@ -13,6 +13,7 @@ export interface MembershipActivationRecord {
   activatedOnCaracas: string;
   startDate: string;
   computedEndDate: string;
+  customDurationDays?: number | null;
   preservedFloorEndDate?: string | null;
   revertedAt?: string | null;
   revertReason?: string | null;

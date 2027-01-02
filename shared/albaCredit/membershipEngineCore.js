@@ -188,9 +188,14 @@ export function computeCalendarMonthBaseEndDate(startIso) {
  * Computes end date for a single segment, extending automatically for any
  * closed days inside [start, baseEnd] and chaining to next open day if extension lands on closed day.
  */
-export function computeSegmentEndDate(plan, startIso, config = DEFAULT_GYM_CLOSED_CONFIG) {
+export function computeSegmentEndDate(plan, startIso, config = DEFAULT_GYM_CLOSED_CONFIG, customDurationDays = null) {
   const start = String(startIso).slice(0, 10);
   if (plan === 'sesion') return start;
+
+  if (typeof customDurationDays === 'number' && Number.isFinite(customDurationDays) && customDurationDays > 0) {
+    const firstOpen = nextOpenDate(start, config);
+    return shiftByOpenDays(firstOpen, Math.max(0, Math.trunc(customDurationDays) - 1), config);
+  }
 
   if (plan === 'semana') {
     const firstOpen = nextOpenDate(start, config);
@@ -310,7 +315,7 @@ export function recomputeMembershipFromHistory({
         runningEnd && runningEnd >= act.activatedOnCaracas
           ? addDaysIso(runningEnd, 1)
           : act.startDate || act.activatedOnCaracas;
-      let segEnd = computeSegmentEndDate(act.plan, segStart, config);
+      let segEnd = computeSegmentEndDate(act.plan, segStart, config, act.customDurationDays ?? null);
       if (act.preservedFloorEndDate && act.preservedFloorEndDate > segEnd) {
         segEnd = act.preservedFloorEndDate;
       }
@@ -388,6 +393,7 @@ export function applyMembershipActivation({
   plan,
   serverTodayCaracas,
   config = DEFAULT_GYM_CLOSED_CONFIG,
+  customDurationDays = null,
   nowIso,
 }) {
   const now = nowIso || new Date().toISOString();
@@ -463,7 +469,7 @@ export function applyMembershipActivation({
 
   // Early renewal starts the DAY AFTER current endDate!
   const segStart = isEarlyRenewal ? addDaysIso(currentSnap.endDate, 1) : serverTodayCaracas;
-  const segEnd = computeSegmentEndDate(plan, segStart, config);
+  const segEnd = computeSegmentEndDate(plan, segStart, config, customDurationDays);
 
   activations.push({
     id: sourceId,
@@ -472,6 +478,7 @@ export function applyMembershipActivation({
     activatedOnCaracas: serverTodayCaracas,
     startDate: segStart,
     computedEndDate: segEnd,
+    ...(typeof customDurationDays === 'number' && customDurationDays > 0 ? { customDurationDays: Math.trunc(customDurationDays) } : {}),
     createdAt: now,
   });
 

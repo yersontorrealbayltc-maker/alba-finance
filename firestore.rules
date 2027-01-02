@@ -993,5 +993,16 @@ service cloud.firestore {
       allow get, list: if isOwner();
       allow write: if false;
     }
+
+    match /special_offers/{offerId} {
+      allow get, list: if isOwner();
+      allow write: if false;
+    }
+
+    match /offer_usages/{usageId} {
+      allow get: if isOwner() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
+      allow list: if isOwner();
+      allow write: if false;
+    }
   }
 }

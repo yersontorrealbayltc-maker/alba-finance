@@ -16,7 +16,7 @@ import type { BankAccountConfig, CreditInstallment, ServiceModality } from '../.
 import { SERVICE_CASH_PRICES_CENTS } from '../../../shared/albaCredit/types';
 import { VE_BANKS } from '../../../shared/albaCredit/bankCatalog';
 import { convertUsdCentsToVesCents, formatUsdCents, formatVesCents } from '../../../shared/albaCredit/money';
-import { albaCreditApi } from '../../services/albaCreditClient';
+import { albaCreditApi, type AvailableOfferDto } from '../../services/albaCreditClient';
 import { addDaysIso, compressImageToDataUrl, computePeriodKey, formatShortDate, todayIsoDate } from '../../utils/financeEngine';
 import { Badge, Button, Card, Input, MoneyInput } from '../ui/Primitives';
 import { Modal } from '../ui/Overlays';
@@ -266,21 +266,51 @@ export const ClientPayWizard: React.FC<Props> = ({
     }
   }, [initialContadoService, initialContadoPeriod]);
 
+  const [availableOffers, setAvailableOffers] = useState<AvailableOfferDto[]>([]);
+  const [selectedOffer, setSelectedOffer] = useState<AvailableOfferDto | null>(null);
+
+  useEffect(() => {
+    if (!isContado) return;
+    let cancelled = false;
+    albaCreditApi
+      .getAvailableOffers()
+      .then((res) => {
+        if (!cancelled) setAvailableOffers(res.items || []);
+      })
+      .catch(() => {
+        if (!cancelled) setAvailableOffers([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isContado]);
+
   const handleSelectContadoService = (mod: ServiceModality) => {
+    setSelectedOffer(null);
     setContadoService(mod);
     setContadoPeriod(computePeriodKey(mod));
+  };
+
+  const handleSelectOffer = (offer: AvailableOfferDto) => {
+    setSelectedOffer(offer);
+    setContadoService(offer.serviceModality);
+    setContadoPeriod(computePeriodKey(offer.serviceModality));
+    setUseBonus(false);
   };
 
   const selectedList = sortedInstallments.filter((i) => selectedIds.includes(i.id));
   const rawTotalUsdCents = isInicial
     ? Math.round(Number(pendingDownPayment?.downPaymentCents || 0))
     : isContado
-      ? SERVICE_CASH_PRICES_CENTS[contadoService]
+      ? selectedOffer
+        ? selectedOffer.specialPriceUsdCents
+        : SERVICE_CASH_PRICES_CENTS[contadoService]
       : selectedList.reduce((s, i) => s + i.remainingUsdCents, 0);
-  const maxBonusCents = isInicial
-    ? 0
-    : Math.min(availableBonusCents, Math.floor((rawTotalUsdCents * maxBonusCoveragePct) / 100));
-  const appliedBonusCents = isInicial ? 0 : useBonus ? maxBonusCents : 0;
+  const maxBonusCents =
+    isInicial || Boolean(selectedOffer)
+      ? 0
+      : Math.min(availableBonusCents, Math.floor((rawTotalUsdCents * maxBonusCoveragePct) / 100));
+  const appliedBonusCents = isInicial || Boolean(selectedOffer) ? 0 : useBonus ? maxBonusCents : 0;
   const totalUsdCents = Math.max(0, rawTotalUsdCents - appliedBonusCents);
   const totalVesCents =
     bcvQuote?.available && bcvQuote.rate ? convertUsdCentsToVesCents(totalUsdCents, bcvQuote.rate) : null;
@@ -508,10 +538,11 @@ export const ClientPayWizard: React.FC<Props> = ({
           originBank: finalOrigin,
           referenceNumber: referenceNumber.trim(),
           reportedAmountVesCents: reportedVesCents,
-          bonusAppliedCents: appliedBonusCents,
+          bonusAppliedCents: selectedOffer ? 0 : appliedBonusCents,
           paymentDate,
           receiptImageDataUrl: receiptImage,
           idempotencyKey: idemKey,
+          ...(selectedOffer ? { offerId: selectedOffer.id } : {}),
         });
       } else {
         const idemKey = `${selectedList.map((i) => i.id).join('_').slice(0, 24)}_${referenceNumber.trim()}_${Date.now()}`;
@@ -556,7 +587,9 @@ export const ClientPayWizard: React.FC<Props> = ({
         serviceLabel: isInicial && pendingDownPayment
           ? `Inicial (${pendingDownPayment.downPaymentPercent}%) · ${getServiceDisplayLabel(pendingDownPayment.serviceModality)}`
           : isContado
-            ? getServiceDisplayLabel(contadoService)
+            ? selectedOffer
+              ? `${selectedOffer.name} (${getServiceDisplayLabel(contadoService)})`
+              : getServiceDisplayLabel(contadoService)
             : undefined,
         periodKey: isInicial && pendingDownPayment
           ? pendingDownPayment.servicePeriodKey
@@ -801,9 +834,67 @@ export const ClientPayWizard: React.FC<Props> = ({
       {/* CONTADO SCREEN 1: ¿QUÉ VAS A PAGAR? */}
       {isContado && step === 0 && (
         <div className="space-y-4 transition-all duration-200">
+          {availableOffers.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-[#f97316]">
+                  🏷️ Tus ofertas
+                </p>
+                <span className="text-[11px] text-[#94a3b8]">Solo contado · sin bono</span>
+              </div>
+              {availableOffers.map((offer) => {
+                const isSelected = selectedOffer?.id === offer.id;
+                const vesCents =
+                  bcvQuote?.available && bcvQuote.rate
+                    ? convertUsdCentsToVesCents(offer.specialPriceUsdCents, bcvQuote.rate)
+                    : null;
+                return (
+                  <button
+                    key={offer.id}
+                    type="button"
+                    onClick={() => handleSelectOffer(offer)}
+                    className={`flex w-full items-center justify-between gap-3 rounded-[16px] border p-4 text-left transition duration-200 ${
+                      isSelected
+                        ? 'border-[#f97316] bg-orange-500/15 shadow-md shadow-orange-500/15'
+                        : 'border-orange-500/35 bg-[#0f172a] hover:border-[#f97316]/70'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-base font-extrabold text-[#f1f5f9]">{offer.name}</p>
+                        {offer.savingsUsdCents > 0 && (
+                          <Badge tone="success">Ahorras {formatUsdCents(offer.savingsUsdCents)}</Badge>
+                        )}
+                      </div>
+                      <p className="text-xs text-[#94a3b8]">
+                        {getServiceDisplayLabel(offer.serviceModality)} · {offer.durationDays}{' '}
+                        {offer.serviceModality === 'sesion' ? 'sesión' : 'días'} · Válida hasta {offer.endDate}
+                      </p>
+                      {offer.note && <p className="text-[11px] text-orange-200/80">{offer.note}</p>}
+                    </div>
+                    <div className="shrink-0 text-right tabular-nums">
+                      <p className="text-[11px] text-[#94a3b8] line-through">
+                        {formatUsdCents(offer.regularPriceUsdCents)}
+                      </p>
+                      <p className="text-lg font-extrabold text-[#f97316]">
+                        {formatUsdCents(offer.specialPriceUsdCents)}
+                      </p>
+                      {vesCents !== null && <p className="text-[11px] text-slate-300">{formatVesCents(vesCents)}</p>}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="space-y-3">
+            {availableOffers.length > 0 && (
+              <p className="text-xs font-bold uppercase tracking-wider text-[#94a3b8]">
+                Tarifas normales
+              </p>
+            )}
             {CONTADO_SERVICE_OPTIONS.map((opt) => {
-              const selected = contadoService === opt.id;
+              const selected = !selectedOffer && contadoService === opt.id;
               const priceCents = SERVICE_CASH_PRICES_CENTS[opt.id];
               const vesCents =
                 bcvQuote?.available && bcvQuote.rate
@@ -888,15 +979,32 @@ export const ClientPayWizard: React.FC<Props> = ({
           <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 text-xs tabular-nums">
             <div className="flex items-center justify-between">
               <span className="text-[#94a3b8]">Servicio</span>
-              <strong className="text-sm text-[#f1f5f9]">{getServiceDisplayLabel(contadoService)}</strong>
+              <strong className="text-sm text-[#f1f5f9]">
+                {selectedOffer ? `${selectedOffer.name} (${getServiceDisplayLabel(contadoService)})` : getServiceDisplayLabel(contadoService)}
+              </strong>
             </div>
+            {selectedOffer && (
+              <div className="flex items-center justify-between">
+                <span className="text-[#94a3b8]">Días que activa</span>
+                <Badge tone="warning">
+                  {selectedOffer.durationDays} {contadoService === 'sesion' ? 'sesión' : 'días'} · Oferta
+                </Badge>
+              </div>
+            )}
             <div className="flex items-center justify-between">
               <span className="text-[#94a3b8]">Período</span>
               <strong className="text-[#f1f5f9]">{contadoPeriod || computePeriodKey(contadoService)}</strong>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-[#94a3b8]">Precio oficial</span>
-              <strong className="text-[#f1f5f9]">{formatUsdCents(rawTotalUsdCents)}</strong>
+              <span className="text-[#94a3b8]">{selectedOffer ? 'Precio especial' : 'Precio oficial'}</span>
+              <div className="flex items-center gap-2">
+                {selectedOffer && (
+                  <span className="text-[#94a3b8] line-through">
+                    {formatUsdCents(selectedOffer.regularPriceUsdCents)}
+                  </span>
+                )}
+                <strong className="text-[#f1f5f9]">{formatUsdCents(rawTotalUsdCents)}</strong>
+              </div>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-[#94a3b8]">Recargo</span>
@@ -924,21 +1032,27 @@ export const ClientPayWizard: React.FC<Props> = ({
             </div>
           </Card>
 
-          {rawTotalUsdCents > 0 && maxBonusCents > 0 && (
-            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-[16px] border border-emerald-500/35 bg-emerald-500/10 p-4 text-xs">
-              <div>
-                <p className="font-bold text-emerald-200">🎁 Usar mi bono (opcional)</p>
-                <p className="text-[11px] text-emerald-200/80">
-                  Descuenta {formatUsdCents(maxBonusCents)} (máx. {maxBonusCoveragePct}% del pago)
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={useBonus}
-                onChange={(e) => setUseBonus(e.target.checked)}
-                className="h-5 w-5 accent-emerald-500"
-              />
-            </label>
+          {selectedOffer ? (
+            <div className="rounded-[16px] border border-orange-500/30 bg-orange-500/10 p-3.5 text-xs text-orange-200">
+              🏷️ Estás usando la oferta <strong>{selectedOffer.name}</strong>. Las ofertas especiales aplican solo de contado y no se combinan con bono de regalo.
+            </div>
+          ) : (
+            rawTotalUsdCents > 0 && maxBonusCents > 0 && (
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-[16px] border border-emerald-500/35 bg-emerald-500/10 p-4 text-xs">
+                <div>
+                  <p className="font-bold text-emerald-200">🎁 Usar mi bono (opcional)</p>
+                  <p className="text-[11px] text-emerald-200/80">
+                    Descuenta {formatUsdCents(maxBonusCents)} (máx. {maxBonusCoveragePct}% del pago)
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={useBonus}
+                  onChange={(e) => setUseBonus(e.target.checked)}
+                  className="h-5 w-5 accent-emerald-500"
+                />
+              </label>
+            )
           )}
         </div>
       )}

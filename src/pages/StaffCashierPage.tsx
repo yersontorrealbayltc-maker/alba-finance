@@ -28,7 +28,7 @@ import {
   registerPaymentAtomic,
   reviewClientVerification,
 } from '../services/firestoreService';
-import { albaCreditApi } from '../services/albaCreditClient';
+import { albaCreditApi, type AvailableOfferDto } from '../services/albaCreditClient';
 import {
   addDaysIso,
   buildWhatsAppReminderUrl,
@@ -128,6 +128,11 @@ export const StaffCashierPage: React.FC = () => {
   const [regAbonoAmount, setRegAbonoAmount] = useState('');
   const [regBusy, setRegBusy] = useState(false);
   const [lastReceipt, setLastReceipt] = useState<{ customerName: string; phone: string; summary: string; amount: number } | null>(null);
+  const [regAvailableOffers, setRegAvailableOffers] = useState<AvailableOfferDto[]>([]);
+  const [regSelectedOfferId, setRegSelectedOfferId] = useState<string>('');
+  const [regCustomAmountMode, setRegCustomAmountMode] = useState(false);
+  const [regCustomAmountUsd, setRegCustomAmountUsd] = useState('');
+  const [regCustomReason, setRegCustomReason] = useState('');
 
   // Payment promise modal
   const [promiseTarget, setPromiseTarget] = useState<FiadoAccount | null>(null);
@@ -140,6 +145,29 @@ export const StaffCashierPage: React.FC = () => {
   const [coachOpen, setCoachOpen] = useState(false);
 
   const uid = firebaseUser?.uid || null;
+
+  useEffect(() => {
+    if (!regCustomerUid || regMode !== 'contado' || !online) {
+      setRegAvailableOffers([]);
+      setRegSelectedOfferId('');
+      return;
+    }
+    let cancelled = false;
+    albaCreditApi
+      .getAvailableOffers(regCustomerUid)
+      .then((res) => {
+        if (!cancelled) {
+          setRegAvailableOffers(res.items || []);
+          setRegSelectedOfferId('');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setRegAvailableOffers([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [regCustomerUid, regMode, online]);
 
   useEffect(() => {
     if (loading || !uid) return;
@@ -341,20 +369,92 @@ export const StaffCashierPage: React.FC = () => {
     setRegBusy(true);
     try {
       if (regMode === 'contado') {
-        const sale = await albaCreditApi.recordCashSale({
-          customerId: regCustomer.uid,
-          serviceName: activeService.name,
-          amountUsdCents: Math.round(activeService.priceUsd * 100),
-          paymentMethod: regMethod,
-        });
-        setTodayOps((prev) => [{ id: String(Date.now()), label: `Contado · ${regCustomer.fullName} (${activeService.name})`, amount: activeService.priceUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
-        setLastReceipt({ customerName: regCustomer.fullName, phone: regCustomer.phone, summary: `Venta de contado: ${activeService.name}`, amount: activeService.priceUsd });
-        toast.success(
-          'Venta de contado registrada',
-          sale.upgraded
-            ? `+${sale.pointsEarned} pts · ¡Cliente subió a ${sale.tierId.toUpperCase()}!`
-            : `+${sale.pointsEarned} pts acreditados automáticamente.`
-        );
+        const selectedOffer = regAvailableOffers.find((o) => o.id === regSelectedOfferId) || null;
+        if (regCustomAmountMode) {
+          const customUsd = Number(String(regCustomAmountUsd).replace(',', '.'));
+          if (!Number.isFinite(customUsd) || customUsd <= 0) {
+            throw new Error('Ingresa un monto USD válido mayor a 0.');
+          }
+          if (regCustomReason.trim().length < 4) {
+            throw new Error('Escribe un motivo obligatorio (mín. 4 caracteres) para Otro monto.');
+          }
+          const sale = await albaCreditApi.recordCashSale({
+            customerId: regCustomer.uid,
+            serviceName: activeService.name,
+            serviceModality: activeService.modality,
+            amountUsdCents: Math.round(customUsd * 100),
+            paymentMethod: regMethod,
+            customAmountMode: true,
+            customReason: regCustomReason.trim(),
+          });
+          setRegCustomAmountMode(false);
+          setRegCustomAmountUsd('');
+          setRegCustomReason('');
+          if (sale.pendingOwnerApproval) {
+            setTodayOps((prev) => [
+              {
+                id: String(Date.now()),
+                label: `Pendiente dueño · ${regCustomer.fullName} (${activeService.name})`,
+                amount: customUsd,
+                time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }),
+              },
+              ...prev,
+            ]);
+            toast.info(
+              'Enviado a aprobación del dueño',
+              'Otro monto quedó pendiente de revisión. Los días se activarán al aprobarse.'
+            );
+            return;
+          }
+        } else if (selectedOffer) {
+          const sale = await albaCreditApi.recordCashSale({
+            customerId: regCustomer.uid,
+            serviceName: selectedOffer.name,
+            serviceModality: selectedOffer.serviceModality,
+            amountUsdCents: selectedOffer.specialPriceUsdCents,
+            paymentMethod: regMethod,
+            offerId: selectedOffer.id,
+          });
+          const paidUsd = selectedOffer.specialPriceUsdCents / 100;
+          setRegSelectedOfferId('');
+          setTodayOps((prev) => [
+            {
+              id: String(Date.now()),
+              label: `Oferta · ${regCustomer.fullName} (${selectedOffer.name})`,
+              amount: paidUsd,
+              time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }),
+            },
+            ...prev,
+          ]);
+          setLastReceipt({
+            customerName: regCustomer.fullName,
+            phone: regCustomer.phone,
+            summary: `Oferta especial: ${selectedOffer.name} (${selectedOffer.durationDays} días)`,
+            amount: paidUsd,
+          });
+          toast.success(
+            'Oferta de contado registrada',
+            sale.upgraded && sale.tierId
+              ? `+${sale.pointsEarned ?? 0} pts · ¡Cliente subió a ${sale.tierId.toUpperCase()}!`
+              : `+${sale.pointsEarned ?? 0} pts · ${selectedOffer.durationDays} días activados.`
+          );
+        } else {
+          const sale = await albaCreditApi.recordCashSale({
+            customerId: regCustomer.uid,
+            serviceName: activeService.name,
+            serviceModality: activeService.modality,
+            amountUsdCents: Math.round(activeService.priceUsd * 100),
+            paymentMethod: regMethod,
+          });
+          setTodayOps((prev) => [{ id: String(Date.now()), label: `Contado · ${regCustomer.fullName} (${activeService.name})`, amount: activeService.priceUsd, time: new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' }) }, ...prev]);
+          setLastReceipt({ customerName: regCustomer.fullName, phone: regCustomer.phone, summary: `Venta de contado: ${activeService.name}`, amount: activeService.priceUsd });
+          toast.success(
+            'Venta de contado registrada',
+            sale.upgraded && sale.tierId
+              ? `+${sale.pointsEarned ?? 0} pts · ¡Cliente subió a ${sale.tierId.toUpperCase()}!`
+              : `+${sale.pointsEarned ?? 0} pts acreditados automáticamente.`
+          );
+        }
       } else if (regMode === 'credito') {
         if (activeService.modality === 'sesion') {
           toast.error('Solo contado', 'La sesión individual ($1.50) es solo de contado.');
@@ -764,9 +864,12 @@ export const StaffCashierPage: React.FC = () => {
                         <button
                           key={svc.id}
                           type="button"
-                          onClick={() => setRegServiceId(svc.id)}
+                          onClick={() => {
+                            setRegServiceId(svc.id);
+                            setRegSelectedOfferId('');
+                          }}
                           className={`press-scale rounded-2xl border p-3.5 text-left transition ${
-                            activeService.id === svc.id
+                            !regSelectedOfferId && activeService.id === svc.id
                               ? 'border-[#f97316] bg-orange-500/15 text-white'
                               : 'border-[#1e293b] bg-[#090b10] text-slate-300'
                           }`}
@@ -777,6 +880,97 @@ export const StaffCashierPage: React.FC = () => {
                       ))}
                     </div>
                   </div>
+
+                  {regMode === 'contado' && regCustomerUid && (
+                    <div className="space-y-3">
+                      {regAvailableOffers.length > 0 && (
+                        <div className="space-y-2">
+                          <p className="text-xs font-bold uppercase tracking-wider text-[#f97316]">
+                            🏷️ Ofertas vigentes para este cliente
+                          </p>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            {regAvailableOffers.map((offer) => {
+                              const picked = !regCustomAmountMode && regSelectedOfferId === offer.id;
+                              return (
+                                <button
+                                  key={offer.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setRegCustomAmountMode(false);
+                                    setRegSelectedOfferId(picked ? '' : offer.id);
+                                  }}
+                                  className={`press-scale flex items-center justify-between gap-2 rounded-2xl border p-3 text-left transition ${
+                                    picked
+                                      ? 'border-[#f97316] bg-orange-500/15 text-white'
+                                      : 'border-orange-500/30 bg-[#090b10] text-slate-200 hover:border-[#f97316]/70'
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <p className="truncate text-xs font-extrabold">{offer.name}</p>
+                                    <p className="text-[11px] text-[#94a3b8]">
+                                      {offer.durationDays} {offer.serviceModality === 'sesion' ? 'sesión' : 'días'} · hasta {offer.endDate}
+                                    </p>
+                                  </div>
+                                  <div className="shrink-0 text-right tabular-nums">
+                                    <span className="block text-[10px] text-[#94a3b8] line-through">
+                                      {formatMoney(offer.regularPriceUsdCents / 100)}
+                                    </span>
+                                    <span className="text-sm font-extrabold text-[#f97316]">
+                                      {formatMoney(offer.specialPriceUsdCents / 100)}
+                                    </span>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-bold text-slate-200">Otro monto (requiere aprobación)</p>
+                            <p className="text-[11px] text-[#94a3b8]">
+                              Solo para excepciones. Queda pendiente del dueño antes de activar días.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRegCustomAmountMode((v) => !v);
+                              setRegSelectedOfferId('');
+                            }}
+                            className={`min-h-[36px] rounded-xl border px-3 text-xs font-bold transition ${
+                              regCustomAmountMode
+                                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                                : 'border-[#334155] bg-[#0f172a] text-slate-300'
+                            }`}
+                          >
+                            {regCustomAmountMode ? 'Cancelar' : 'Otro monto'}
+                          </button>
+                        </div>
+
+                        {regCustomAmountMode && (
+                          <div className="space-y-2.5 border-t border-[#1e293b] pt-2.5">
+                            <MoneyInput
+                              label="Monto USD a cobrar *"
+                              value={regCustomAmountUsd}
+                              onChange={setRegCustomAmountUsd}
+                            />
+                            <Input
+                              label="Motivo obligatorio *"
+                              placeholder="Ej. Descuento acordado con el dueño por referido"
+                              value={regCustomReason}
+                              onChange={(e) => setRegCustomReason(e.target.value)}
+                            />
+                            <p className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                              ⚠️ Este cobro quedará en <strong>Pendiente de aprobación</strong>. No activará días de membresía hasta que el dueño lo apruebe.
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {regMode === 'credito' && (
                     <div className="space-y-3">
@@ -946,7 +1140,18 @@ export const StaffCashierPage: React.FC = () => {
                 onClick={handleQuickRegister}
                 className="w-full"
               >
-                Confirmar {regMode === 'contado' ? `(${formatMoney(activeService.priceUsd)})` : regMode === 'credito' ? 'venta a crédito' : 'abono'}
+                {regMode === 'contado'
+                  ? regCustomAmountMode
+                    ? `Enviar a aprobación (${formatMoney(Number(String(regCustomAmountUsd).replace(',', '.')) || 0)})`
+                    : regSelectedOfferId
+                      ? (() => {
+                          const o = regAvailableOffers.find((item) => item.id === regSelectedOfferId);
+                          return o ? `Confirmar oferta (${formatMoney(o.specialPriceUsdCents / 100)})` : `Confirmar (${formatMoney(activeService.priceUsd)})`;
+                        })()
+                      : `Confirmar (${formatMoney(activeService.priceUsd)})`
+                  : regMode === 'credito'
+                    ? 'Confirmar venta a crédito'
+                    : 'Confirmar abono'}
               </Button>
             </Card>
           )}

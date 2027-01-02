@@ -38,6 +38,51 @@ async function getGymClosedConfig(adminDb) {
   }
 }
 
+function computeOfferStatus(offer, serverTodayCaracas) {
+  if (!offer) return 'vencida';
+  if (offer.paused) return 'pausada';
+  const start = String(offer.startDate || '').slice(0, 10);
+  const end = String(offer.endDate || '').slice(0, 10);
+  if (start && serverTodayCaracas < start) return 'programada';
+  if (end && serverTodayCaracas > end) return 'vencida';
+  return 'activa';
+}
+
+function validateSpecialOfferForCustomer({ offer, usageDoc, customerId, tierId, serverTodayCaracas }) {
+  if (!offer) {
+    throw new Error('La oferta seleccionada no existe.');
+  }
+  if (offer.paused) {
+    throw new Error('Esta oferta está pausada actualmente.');
+  }
+  const start = String(offer.startDate || '').slice(0, 10);
+  const end = String(offer.endDate || '').slice(0, 10);
+  if (start && serverTodayCaracas < start) {
+    throw new Error(`Esta oferta aún no inicia (comienza el ${start}).`);
+  }
+  if (end && serverTodayCaracas > end) {
+    throw new Error(`Esta oferta ya venció (válida hasta el ${end}).`);
+  }
+  const audience = offer.audienceType || 'all';
+  if (audience === 'tier') {
+    if (String(offer.targetTierId || '') !== String(tierId || 'bronce')) {
+      throw new Error('Esta oferta es exclusiva para otro nivel de cliente.');
+    }
+  } else if (audience === 'clients') {
+    const allowed = Array.isArray(offer.targetClientIds) ? offer.targetClientIds : [];
+    if (!allowed.includes(customerId)) {
+      throw new Error('Esta oferta especial no está asignada a tu cuenta.');
+    }
+  }
+  const maxUses = Math.max(1, Math.trunc(Number(offer.maxUsesPerClient || 1)));
+  const used = Math.max(0, Math.trunc(Number(usageDoc?.usedCount || 0)));
+  const reserved = Math.max(0, Math.trunc(Number(usageDoc?.reservedCount || 0)));
+  if (used + reserved >= maxUses) {
+    throw new Error('Ya alcanzaste el máximo de usos permitidos para esta oferta.');
+  }
+  return { maxUses, used, reserved, remainingUses: maxUses - (used + reserved) };
+}
+
 const DEFAULT_VENEZUELA_HOLIDAYS = [
   '2026-01-01',
   '2026-04-19',
@@ -1529,7 +1574,14 @@ export function createAlbaCreditRouter(options = {}) {
         paymentDate,
         receiptImageDataUrl,
         idempotencyKey,
+        offerId: rawOfferId,
       } = req.body || {};
+
+      const cleanOfferId = rawOfferId ? String(rawOfferId).trim() : null;
+      if (cleanOfferId && Number(rawBonusReq || 0) > 0) {
+        res.status(400).json({ error: 'Las ofertas especiales no se pueden combinar con bono de regalo.' });
+        return;
+      }
 
       const AUTHORIZED_TARIFFS_CENTS = {
         sesion: 150,
@@ -1590,7 +1642,7 @@ export function createAlbaCreditRouter(options = {}) {
       const fp = refFingerprint(resolvedOriginBank, referenceNumber);
       const reportId = `CASH_${crypto.createHash('sha256').update(`${customerId}:${idempotencyKey}`).digest('hex').slice(0, 16)}`;
       const now = new Date().toISOString();
-      const cashPriceUsdCents = AUTHORIZED_TARIFFS_CENTS[serviceModality];
+      const serverTodayCaracas = formatCaracasTodayIso(getNowMs());
       const periodLockId = `${customerId}_${periodKey.replace(/[^A-Za-z0-9_-]/g, '_')}`;
 
       const report = await adminDb.runTransaction(async (tx) => {
@@ -1599,10 +1651,22 @@ export function createAlbaCreditRouter(options = {}) {
         const periodLockRef = adminDb.collection('cash_period_locks').doc(periodLockId);
         const profileRef = adminDb.collection('credit_profiles').doc(customerId);
         const userRef = adminDb.collection('users').doc(customerId);
-        const curYm = caracasTodayIso().slice(0, 7);
+        const curYm = serverTodayCaracas.slice(0, 7);
         const budgetRef = adminDb.collection('bonus_monthly_budgets').doc(curYm);
+        const offerRef = cleanOfferId ? adminDb.collection('special_offers').doc(cleanOfferId) : null;
+        const usageRef = cleanOfferId ? adminDb.collection('offer_usages').doc(`${cleanOfferId}_${customerId}`) : null;
 
-        const [existingIdem, lockSnap, periodLockSnap, contractsSnap, profileSnap, userSnap, budgetSnap] = await Promise.all([
+        const [
+          existingIdem,
+          lockSnap,
+          periodLockSnap,
+          contractsSnap,
+          profileSnap,
+          userSnap,
+          budgetSnap,
+          offerSnap,
+          usageSnap,
+        ] = await Promise.all([
           tx.get(reportRef),
           tx.get(lockRef),
           tx.get(periodLockRef),
@@ -1610,6 +1674,8 @@ export function createAlbaCreditRouter(options = {}) {
           tx.get(profileRef),
           tx.get(userRef),
           tx.get(budgetRef),
+          offerRef ? tx.get(offerRef) : Promise.resolve(null),
+          usageRef ? tx.get(usageRef) : Promise.resolve(null),
         ]);
 
         if (existingIdem.exists) return existingIdem.data();
@@ -1618,7 +1684,30 @@ export function createAlbaCreditRouter(options = {}) {
           throw new Error(`La referencia ${referenceNumber} (${resolvedOriginBank}) ya fue reportada o aprobada.`);
         }
 
-        if (serviceModality !== 'sesion') {
+        const user = userSnap.exists ? userSnap.data() : {};
+        const profile = profileSnap.exists ? profileSnap.data() : null;
+
+        let effectiveModality = serviceModality;
+        let cashPriceUsdCents = AUTHORIZED_TARIFFS_CENTS[serviceModality];
+        let appliedOffer = null;
+        let usageDoc = null;
+
+        if (cleanOfferId) {
+          if (!offerSnap?.exists) throw new Error('La oferta seleccionada no existe.');
+          appliedOffer = { id: cleanOfferId, ...offerSnap.data() };
+          usageDoc = usageSnap?.exists ? usageSnap.data() : { offerId: cleanOfferId, customerId, usedCount: 0, reservedCount: 0 };
+          validateSpecialOfferForCustomer({
+            offer: appliedOffer,
+            usageDoc,
+            customerId,
+            tierId: profile?.tierId || 'bronce',
+            serverTodayCaracas,
+          });
+          effectiveModality = appliedOffer.serviceModality || serviceModality;
+          cashPriceUsdCents = Math.max(1, Math.round(Number(appliedOffer.specialPriceUsdCents || 0)));
+        }
+
+        if (effectiveModality !== 'sesion') {
           if (periodLockSnap.exists && periodLockSnap.data().status !== 'REJECTED') {
             const st = periodLockSnap.data().status === 'PAID' ? 'ya fue pagado' : 'ya tiene un pago en revisión';
             throw new Error(`El período ${periodKey} ${st}.`);
@@ -1628,8 +1717,6 @@ export function createAlbaCreditRouter(options = {}) {
           }
         }
 
-        const user = userSnap.exists ? userSnap.data() : {};
-        const profile = profileSnap.exists ? profileSnap.data() : null;
         const curBonus = profile ? Number(profile.bonusBalanceCents ?? profile.creditLimitCents ?? 0) : 0;
         const curReserved = profile ? Number(profile.bonusReservedCents || 0) : 0;
         const availBonus = Math.max(0, curBonus - curReserved);
@@ -1638,7 +1725,9 @@ export function createAlbaCreditRouter(options = {}) {
           ? budgetSnap.data()
           : { month: curYm, budgetCents: rules.initialMonthlyBonusBudgetCents ?? 3600, reservedCents: 0, usedCents: 0 };
         const budgetRem = Math.max(0, Number(prevB.budgetCents || 0) - Number(prevB.usedCents || 0) - Number(prevB.reservedCents || 0));
-        const bonusAppliedCents = Math.min(Math.max(0, Math.round(Number(rawBonusReq || 0))), availBonus, maxBy50, budgetRem);
+        const bonusAppliedCents = appliedOffer
+          ? 0
+          : Math.min(Math.max(0, Math.round(Number(rawBonusReq || 0))), availBonus, maxBy50, budgetRem);
 
         const netPayableUsdCents = Math.max(1, cashPriceUsdCents - bonusAppliedCents);
         const expectedVesCents = convertUsdCentsToVesCents(netPayableUsdCents, latestBcv.rate);
@@ -1650,10 +1739,18 @@ export function createAlbaCreditRouter(options = {}) {
           customerName: user.fullName || req.albaAuth.email || 'Cliente',
           contractId: 'CONTADO',
           installmentId: 'CONTADO',
-          serviceModality,
+          serviceModality: effectiveModality,
           servicePeriodKey: periodKey,
           cashPriceUsdCents,
           bonusAppliedCents,
+          ...(appliedOffer
+            ? {
+                offerId: appliedOffer.id,
+                offerName: appliedOffer.name,
+                offerDurationDays: Math.max(1, Math.trunc(Number(appliedOffer.durationDays || 30))),
+                regularPriceUsdCents: AUTHORIZED_TARIFFS_CENTS[effectiveModality] || cashPriceUsdCents,
+              }
+            : {}),
           bankAccountId,
           originBank: resolvedOriginBank,
           referenceNumber: String(referenceNumber).trim(),
@@ -1665,7 +1762,7 @@ export function createAlbaCreditRouter(options = {}) {
           appliedBcvEffectiveDate: latestBcv.effectiveDate,
           paymentDate: normalizedPaymentDate,
           receiptImageDataUrl: String(receiptImageDataUrl || '').slice(0, 350000),
-          ...evaluateServerPaymentDateFlag(normalizedPaymentDate, caracasTodayIso()),
+          ...evaluateServerPaymentDateFlag(normalizedPaymentDate, serverTodayCaracas),
           status: 'PENDING',
           idempotencyKey: String(idempotencyKey),
           createdAt: now,
@@ -1673,6 +1770,15 @@ export function createAlbaCreditRouter(options = {}) {
 
         tx.set(reportRef, docData);
         tx.set(lockRef, { fingerprint: fp, reportId, status: 'PENDING', createdAt: now });
+        if (appliedOffer && usageRef && usageDoc) {
+          tx.set(usageRef, {
+            offerId: appliedOffer.id,
+            customerId,
+            usedCount: Number(usageDoc.usedCount || 0),
+            reservedCount: Number(usageDoc.reservedCount || 0) + 1,
+            updatedAt: now,
+          });
+        }
         if (serviceModality !== 'sesion') {
           tx.set(periodLockRef, {
             customerId,
@@ -2018,11 +2124,15 @@ export function createAlbaCreditRouter(options = {}) {
             report.serviceModality && report.serviceModality !== 'sesion' && periodKey
               ? adminDb.collection('cash_period_locks').doc(`${report.customerId}_${periodKey.replace(/[^A-Za-z0-9_-]/g, '_')}`)
               : null;
+          const offerRef = report.offerId ? adminDb.collection('special_offers').doc(report.offerId) : null;
+          const usageRef = report.offerId ? adminDb.collection('offer_usages').doc(`${report.offerId}_${report.customerId}`) : null;
 
-          const [profileSnap, userSnap, budgetSnap] = await Promise.all([
+          const [profileSnap, userSnap, budgetSnap, offerSnap, usageSnap] = await Promise.all([
             tx.get(profileRef),
             tx.get(userRef),
             tx.get(budgetRef),
+            offerRef ? tx.get(offerRef) : Promise.resolve(null),
+            usageRef ? tx.get(usageRef) : Promise.resolve(null),
           ]);
 
           const realPaidCents = Number.isInteger(Number(confirmedUsdCents))
@@ -2102,10 +2212,13 @@ export function createAlbaCreditRouter(options = {}) {
             sourceId: reportId,
             sourceType: 'contado_app',
             plan: report.serviceModality || 'mensualidad',
-            serverTodayCaracas: caracasTodayIso(),
+            serverTodayCaracas: formatCaracasTodayIso(getNowMs()),
             config: closedConfig,
+            customDurationDays: report.offerDurationDays ? Number(report.offerDurationDays) : null,
             nowIso: now,
           });
+
+          const offerSuffix = report.offerName ? ` · Oferta: ${report.offerName}` : '';
 
           tx.set(profileRef, {
             ...draftProfile,
@@ -2119,11 +2232,29 @@ export function createAlbaCreditRouter(options = {}) {
               ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-39) : []),
               {
                 delta: ptsEarned,
-                reason: `Pago de contado (${report.serviceModality || 'servicio'}) · $${(realPaidCents / 100).toFixed(2)}`,
+                reason: `Pago de contado (${report.serviceModality || 'servicio'}${offerSuffix}) · $${(realPaidCents / 100).toFixed(2)}`,
                 createdAt: now,
               },
             ],
           });
+
+          if (report.offerId && usageRef) {
+            const prevU = usageSnap?.exists ? usageSnap.data() : { usedCount: 0, reservedCount: 0 };
+            tx.set(usageRef, {
+              offerId: report.offerId,
+              customerId: report.customerId,
+              usedCount: Number(prevU.usedCount || 0) + 1,
+              reservedCount: Math.max(0, Number(prevU.reservedCount || 0) - 1),
+              updatedAt: now,
+            });
+            if (offerRef && offerSnap?.exists) {
+              const prevO = offerSnap.data();
+              tx.update(offerRef, {
+                totalUsesCount: Number(prevO.totalUsesCount || 0) + 1,
+                updatedAt: now,
+              });
+            }
+          }
 
           if (bonusUsedCents > 0) {
             const prevB = budgetSnap.exists
@@ -2184,6 +2315,7 @@ export function createAlbaCreditRouter(options = {}) {
             origin: 'contado_app',
             category: catLabel,
             serviceModality: report.serviceModality || null,
+            ...(report.offerId ? { offerId: report.offerId, offerName: report.offerName || null } : {}),
             customerId: report.customerId,
             customerName: report.customerName || 'Cliente',
             contractId: 'CONTADO',
@@ -2717,11 +2849,25 @@ export function createAlbaCreditRouter(options = {}) {
         const profileRef = bonusReserved > 0 ? adminDb.collection('credit_profiles').doc(rep.customerId) : null;
         const curYm = caracasTodayIso().slice(0, 7);
         const budgetRef = bonusReserved > 0 ? adminDb.collection('bonus_monthly_budgets').doc(curYm) : null;
+        const offerUsageRef =
+          isContado && rep.offerId
+            ? adminDb.collection('offer_usages').doc(`${rep.offerId}_${rep.customerId}`)
+            : null;
 
-        const [profileSnap, budgetSnap] = await Promise.all([
+        const [profileSnap, budgetSnap, offerUsageSnap] = await Promise.all([
           profileRef ? tx.get(profileRef) : Promise.resolve(null),
           budgetRef ? tx.get(budgetRef) : Promise.resolve(null),
+          offerUsageRef ? tx.get(offerUsageRef) : Promise.resolve(null),
         ]);
+
+        if (offerUsageRef && offerUsageSnap?.exists) {
+          const prevU = offerUsageSnap.data();
+          tx.set(offerUsageRef, {
+            ...prevU,
+            reservedCount: Math.max(0, Number(prevU.reservedCount || 0) - 1),
+            updatedAt: now,
+          });
+        }
 
         const lockRef = adminDb.collection('payment_reference_locks').doc(
           rep.referenceFingerprint || refFingerprint(rep.originBank, rep.referenceNumber)
@@ -2939,7 +3085,7 @@ export function createAlbaCreditRouter(options = {}) {
               usedCreditCents: nextUsed,
               bonusBalanceCents: nextBonus,
               availableCreditCents: Math.max(0, nextBonus - Number(p.bonusReservedCents || 0)),
-              ...(revMem.reverted && revMem.membership ? { membership: revMem.membership } : {}),
+              ...(revMem.reverted ? { membership: revMem.membership ?? null } : {}),
               lastReviewedAt: now,
             });
           }
@@ -3003,7 +3149,15 @@ export function createAlbaCreditRouter(options = {}) {
               ? adminDb.collection('cash_period_locks').doc(`${rep.customerId}_${periodKey.replace(/[^A-Za-z0-9_-]/g, '_')}`)
               : null;
           const contadoProfRef = adminDb.collection('credit_profiles').doc(rep.customerId);
-          const contadoProfSnap = await tx.get(contadoProfRef);
+          const revOfferRef = rep.offerId ? adminDb.collection('special_offers').doc(rep.offerId) : null;
+          const revOfferUsageRef = rep.offerId
+            ? adminDb.collection('offer_usages').doc(`${rep.offerId}_${rep.customerId}`)
+            : null;
+          const [contadoProfSnap, revOfferSnap, revOfferUsageSnap] = await Promise.all([
+            tx.get(contadoProfRef),
+            revOfferRef ? tx.get(revOfferRef) : Promise.resolve(null),
+            revOfferUsageRef ? tx.get(revOfferUsageRef) : Promise.resolve(null),
+          ]);
 
           tx.update(reportRef, {
             status: 'REJECTED',
@@ -3011,6 +3165,21 @@ export function createAlbaCreditRouter(options = {}) {
             reversedAt: now,
             reversedBy: req.albaAuth.uid,
           });
+          if (revOfferUsageRef && revOfferUsageSnap?.exists) {
+            const prevU = revOfferUsageSnap.data();
+            tx.set(revOfferUsageRef, {
+              ...prevU,
+              usedCount: Math.max(0, Number(prevU.usedCount || 0) - 1),
+              updatedAt: now,
+            });
+          }
+          if (revOfferRef && revOfferSnap?.exists) {
+            const prevO = revOfferSnap.data();
+            tx.update(revOfferRef, {
+              totalUsesCount: Math.max(0, Number(prevO.totalUsesCount || 0) - 1),
+              updatedAt: now,
+            });
+          }
           if (contadoProfSnap.exists) {
             const p = contadoProfSnap.data();
             const revMem = revertMembershipActivation({
@@ -3021,9 +3190,9 @@ export function createAlbaCreditRouter(options = {}) {
               config: closedConfig,
               nowIso: now,
             });
-            if (revMem.reverted && revMem.membership) {
+            if (revMem.reverted) {
               tx.update(contadoProfRef, {
-                membership: revMem.membership,
+                membership: revMem.membership ?? null,
                 lastReviewedAt: now,
               });
             }
@@ -4241,10 +4410,100 @@ export function createAlbaCreditRouter(options = {}) {
     }
     try {
       const { adminDb } = resolveServices();
-      const { customerId, serviceName, amountUsdCents, paymentMethod = 'efectivo' } = req.body || {};
-      const cents = Math.round(Number(amountUsdCents || 0));
-      if (!customerId || !Number.isFinite(cents) || cents <= 0) {
+      const {
+        customerId,
+        serviceName,
+        serviceModality: rawCashModality,
+        amountUsdCents,
+        paymentMethod = 'efectivo',
+        offerId: rawCashOfferId,
+        customAmountMode = false,
+        customReason = '',
+      } = req.body || {};
+      const cleanOfferId = rawCashOfferId ? String(rawCashOfferId).trim() : null;
+      let cents = Math.round(Number(amountUsdCents || 0));
+      if (!customerId || (!cleanOfferId && (!Number.isFinite(cents) || cents <= 0))) {
         res.status(400).json({ error: 'Cliente y monto válido son obligatorios.' });
+        return;
+      }
+
+      const serverTodayCaracas = formatCaracasTodayIso(getNowMs());
+      const now = new Date().toISOString();
+
+      // Caja "Otro monto": exige motivo obligatorio y queda PENDIENTE de aprobación del dueño antes de activar días
+      if (customAmountMode) {
+        const cleanReason = String(customReason || '').trim();
+        if (cleanReason.length < 4) {
+          res.status(400).json({ error: '«Otro monto» exige un motivo obligatorio (mínimo 4 caracteres).' });
+          return;
+        }
+        const userSnap = await adminDb.collection('users').doc(customerId).get();
+        if (!userSnap.exists) {
+          res.status(404).json({ error: 'Cliente no encontrado.' });
+          return;
+        }
+        const u = userSnap.data() || {};
+        const modLower = String(rawCashModality || serviceName || '').toLowerCase();
+        const resolvedMod = modLower.includes('mensual')
+          ? 'mensualidad'
+          : modLower.includes('seman')
+            ? 'semana'
+            : 'sesion';
+        const reportId = `CASH_CUSTOM_${Date.now().toString(36).toUpperCase()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+        const reportDoc = {
+          id: reportId,
+          paymentKind: 'contado',
+          isCustomCashAmount: true,
+          customAmountReason: cleanReason,
+          customerId,
+          customerName: u.fullName || u.email || 'Cliente',
+          contractId: 'CONTADO',
+          installmentId: 'CONTADO',
+          serviceModality: resolvedMod,
+          servicePeriodKey: `CUSTOM-${serverTodayCaracas}`,
+          cashPriceUsdCents: cents,
+          bonusAppliedCents: 0,
+          bankAccountId: 'CAJA',
+          originBank: `Caja (${paymentMethod})`,
+          referenceNumber: reportId,
+          referenceFingerprint: `CAJA:${reportId}`,
+          reportedAmountVesCents: 0,
+          expectedAmountVesCents: 0,
+          expectedAmountUsdCents: cents,
+          appliedBcvRate: 1,
+          appliedBcvEffectiveDate: serverTodayCaracas,
+          paymentDate: serverTodayCaracas,
+          receiptImageDataUrl: '',
+          status: 'PENDING',
+          registeredByStaffUid: req.albaAuth.uid,
+          registeredByStaffEmail: req.albaAuth.email || '',
+          createdAt: now,
+        };
+        await adminDb.collection('payment_reports').doc(reportId).set(reportDoc);
+        await adminDb.collection('alba_finance_ledger').doc(`MOV_REP_${reportId}`).set({
+          id: `MOV_REP_${reportId}`,
+          kind: 'ingreso',
+          origin: 'contado_caja',
+          category: 'Precio especial (por aprobar)',
+          serviceModality: resolvedMod,
+          customerId,
+          customerName: reportDoc.customerName,
+          paymentReportId: reportId,
+          method: paymentMethod,
+          amount: Number((cents / 100).toFixed(2)),
+          amountUsdCents: cents,
+          status: 'por_confirmar',
+          date: serverTodayCaracas,
+          description: `Otro monto en caja ($${(cents / 100).toFixed(2)}) · Motivo: ${cleanReason}`,
+          createdBy: req.albaAuth.uid,
+          createdAt: now,
+        });
+        res.status(202).json({
+          pendingOwnerApproval: true,
+          reportId,
+          status: 'PENDING',
+          message: 'Registrado con otro monto. Queda pendiente de aprobación del dueño antes de activar días.',
+        });
         return;
       }
 
@@ -4252,7 +4511,6 @@ export function createAlbaCreditRouter(options = {}) {
         getActiveRuleVersion(adminDb),
         getGymClosedConfig(adminDb),
       ]);
-      const now = new Date().toISOString();
 
       const out = await adminDb.runTransaction(async (tx) => {
         const userSnap = await tx.get(adminDb.collection('users').doc(customerId));
@@ -4260,7 +4518,13 @@ export function createAlbaCreditRouter(options = {}) {
         const user = userSnap.data();
 
         const profileRef = adminDb.collection('credit_profiles').doc(customerId);
-        const profileSnap = await tx.get(profileRef);
+        const offerRef = cleanOfferId ? adminDb.collection('special_offers').doc(cleanOfferId) : null;
+        const usageRef = cleanOfferId ? adminDb.collection('offer_usages').doc(`${cleanOfferId}_${customerId}`) : null;
+        const [profileSnap, offerSnap, usageSnap] = await Promise.all([
+          tx.get(profileRef),
+          offerRef ? tx.get(offerRef) : Promise.resolve(null),
+          usageRef ? tx.get(usageRef) : Promise.resolve(null),
+        ]);
         const baseBonus = rules.tiers.bronce.creditLimitCents;
         const profile = profileSnap.exists
           ? profileSnap.data()
@@ -4284,6 +4548,24 @@ export function createAlbaCreditRouter(options = {}) {
               pointsHistory: [],
               lastReviewedAt: now,
             };
+
+        let appliedOffer = null;
+        let cashUsageDoc = null;
+        if (cleanOfferId) {
+          if (!offerSnap?.exists) throw new Error('La oferta seleccionada no existe.');
+          appliedOffer = { id: cleanOfferId, ...offerSnap.data() };
+          cashUsageDoc = usageSnap?.exists
+            ? usageSnap.data()
+            : { offerId: cleanOfferId, customerId, usedCount: 0, reservedCount: 0 };
+          validateSpecialOfferForCustomer({
+            offer: appliedOffer,
+            usageDoc: cashUsageDoc,
+            customerId,
+            tierId: profile.tierId || 'bronce',
+            serverTodayCaracas,
+          });
+          cents = Math.max(1, Math.round(Number(appliedOffer.specialPriceUsdCents || 0)));
+        }
 
         const ptsEarned = Math.round((cents / 100) * 0.5 * 100) / 100; // Contado: 0.5 pts por $1 real, conserva decimales
         const prevTier = profile.tierId || 'bronce';
@@ -4424,23 +4706,42 @@ export function createAlbaCreditRouter(options = {}) {
           lateFeeUsdCents: 0,
           bonusDiscountUsdCents: 0,
           status: 'pagado',
-          date: caracasTodayIso(),
-          description: `Venta contado caja · ${serviceName || 'Servicio'} · ${user.fullName || ''} (${receiptId})`,
+          date: serverTodayCaracas,
+          description: `Venta contado caja · ${serviceName || 'Servicio'}${appliedOffer ? ` · Oferta: ${appliedOffer.name}` : ''} · ${user.fullName || ''} (${receiptId})`,
+          ...(appliedOffer ? { offerId: appliedOffer.id, offerName: appliedOffer.name } : {}),
           createdBy: req.albaAuth.uid,
           createdAt: now,
         });
 
-        const nextMembershipCash = inferredModality
+        const cashPlanModality = appliedOffer?.serviceModality || inferredModality;
+        const nextMembershipCash = cashPlanModality
           ? applyMembershipActivation({
               existing: profile.membership || null,
               sourceId: saleId,
               sourceType: 'contado_caja',
-              plan: inferredModality,
-              serverTodayCaracas: caracasTodayIso(),
+              plan: cashPlanModality,
+              serverTodayCaracas,
               config: closedConfig,
+              customDurationDays: appliedOffer?.durationDays ? Number(appliedOffer.durationDays) : null,
               nowIso: now,
             }).membership
           : profile.membership || null;
+
+        if (appliedOffer && usageRef && cashUsageDoc) {
+          tx.set(usageRef, {
+            offerId: appliedOffer.id,
+            customerId,
+            usedCount: Number(cashUsageDoc.usedCount || 0) + 1,
+            reservedCount: Number(cashUsageDoc.reservedCount || 0),
+            updatedAt: now,
+          });
+          if (offerRef) {
+            tx.update(offerRef, {
+              totalUsesCount: Number(appliedOffer.totalUsesCount || 0) + 1,
+              updatedAt: now,
+            });
+          }
+        }
 
         tx.set(profileRef, {
           ...draftProfile,
@@ -4650,8 +4951,8 @@ export function createAlbaCreditRouter(options = {}) {
             config: closedConfig,
             nowIso: now,
           });
-          if (revMem.reverted && revMem.membership) {
-            tx.update(profRef, { membership: revMem.membership, lastReviewedAt: now });
+          if (revMem.reverted) {
+            tx.update(profRef, { membership: revMem.membership ?? null, lastReviewedAt: now });
           }
         }
         tx.set(adminDb.collection('audit_logs').doc(), {
@@ -7336,6 +7637,272 @@ export function createAlbaCreditRouter(options = {}) {
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Error consultando movimientos.' });
+    }
+  });
+
+  // =========================================================================
+  // SPECIAL OFFERS & PROMOTIONAL PRICING (CONTADO ONLY, OWNER MANAGED)
+  // =========================================================================
+  const OFFER_REGULAR_PRICES_CENTS = { sesion: 150, semana: 500, mensualidad: 1800 };
+
+  function sanitizeOfferPayload(body, actorUid, now) {
+    const name = String(body?.name || '').trim();
+    if (name.length < 2 || name.length > 100) {
+      throw new Error('El nombre de la oferta es obligatorio (2 a 100 caracteres).');
+    }
+    const serviceModality = String(body?.serviceModality || 'mensualidad').trim();
+    if (!Object.prototype.hasOwnProperty.call(OFFER_REGULAR_PRICES_CENTS, serviceModality)) {
+      throw new Error('Servicio inválido (use mensualidad, semana o sesion).');
+    }
+    const regularPriceUsdCents = OFFER_REGULAR_PRICES_CENTS[serviceModality];
+    const specialPriceUsdCents = Math.round(Number(body?.specialPriceUsdCents || 0));
+    if (!Number.isFinite(specialPriceUsdCents) || specialPriceUsdCents <= 0 || specialPriceUsdCents >= 500000) {
+      throw new Error('Precio especial en USD inválido.');
+    }
+    const defaultDays = serviceModality === 'mensualidad' ? 30 : serviceModality === 'semana' ? 7 : 1;
+    const durationDays = Math.max(1, Math.min(365, Math.trunc(Number(body?.durationDays || defaultDays))));
+    const startDate = String(body?.startDate || '').trim().slice(0, 10);
+    const endDate = String(body?.endDate || '').trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate < startDate) {
+      throw new Error('Fechas de inicio y fin inválidas (YYYY-MM-DD, fin >= inicio).');
+    }
+    const audienceType = ['all', 'tier', 'clients'].includes(String(body?.audienceType || 'all'))
+      ? String(body?.audienceType || 'all')
+      : 'all';
+    const targetTierId =
+      audienceType === 'tier' && ['bronce', 'plata', 'oro', 'platino'].includes(String(body?.targetTierId || ''))
+        ? String(body.targetTierId)
+        : null;
+    if (audienceType === 'tier' && !targetTierId) {
+      throw new Error('Selecciona el nivel destinatario de la oferta.');
+    }
+    const targetClientIds =
+      audienceType === 'clients'
+        ? Array.from(new Set((Array.isArray(body?.targetClientIds) ? body.targetClientIds : []).map((s) => String(s).trim()).filter(Boolean)))
+        : [];
+    if (audienceType === 'clients' && targetClientIds.length === 0) {
+      throw new Error('Selecciona al menos un cliente para esta oferta.');
+    }
+    const maxUsesPerClient = Math.max(1, Math.min(50, Math.trunc(Number(body?.maxUsesPerClient || 1))));
+    const note = String(body?.note || '').trim().slice(0, 300);
+
+    return {
+      name,
+      serviceModality,
+      regularPriceUsdCents,
+      specialPriceUsdCents,
+      durationDays,
+      startDate,
+      endDate,
+      audienceType,
+      targetTierId,
+      targetClientIds,
+      maxUsesPerClient,
+      note,
+      updatedBy: actorUid,
+      updatedAt: now,
+    };
+  }
+
+  // Client or Staff/Owner: list currently active & eligible offers for a customer
+  router.get('/offers/available', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const targetUid =
+        (req.albaAuth.role === 'owner' || req.albaAuth.role === 'staff') && req.query.customerId
+          ? String(req.query.customerId).trim()
+          : req.albaAuth.uid;
+      const serverTodayCaracas = formatCaracasTodayIso(getNowMs());
+
+      const [offersSnap, profSnap, usagesSnap] = await Promise.all([
+        adminDb.collection('special_offers').get(),
+        adminDb.collection('credit_profiles').doc(targetUid).get(),
+        adminDb.collection('offer_usages').where('customerId', '==', targetUid).get(),
+      ]);
+
+      const tierId = profSnap.exists ? profSnap.data()?.tierId || 'bronce' : 'bronce';
+      const usageByOfferId = new Map(usagesSnap.docs.map((d) => [d.data()?.offerId, d.data()]));
+
+      const available = [];
+      for (const d of offersSnap.docs) {
+        const offer = { id: d.id, ...d.data() };
+        const usageDoc = usageByOfferId.get(offer.id) || { usedCount: 0, reservedCount: 0 };
+        try {
+          const { remainingUses } = validateSpecialOfferForCustomer({
+            offer,
+            usageDoc,
+            customerId: targetUid,
+            tierId,
+            serverTodayCaracas,
+          });
+          available.push({
+            id: offer.id,
+            name: offer.name,
+            serviceModality: offer.serviceModality,
+            regularPriceUsdCents: offer.regularPriceUsdCents || OFFER_REGULAR_PRICES_CENTS[offer.serviceModality] || 1800,
+            specialPriceUsdCents: offer.specialPriceUsdCents,
+            savingsUsdCents: Math.max(0, (offer.regularPriceUsdCents || 0) - offer.specialPriceUsdCents),
+            durationDays: offer.durationDays,
+            startDate: offer.startDate,
+            endDate: offer.endDate,
+            note: offer.note || '',
+            remainingUses,
+            maxUsesPerClient: offer.maxUsesPerClient || 1,
+          });
+        } catch {
+          // Not eligible or expired/exhausted -> do not expose
+        }
+      }
+
+      available.sort((a, b) => a.endDate.localeCompare(b.endDate) || a.specialPriceUsdCents - b.specialPriceUsdCents);
+      res.json({ serverTodayCaracas, items: available });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error consultando ofertas.' });
+    }
+  });
+
+  // Owner: list all offers with status (activa | programada | vencida | pausada) and usage count
+  router.get('/offers/admin', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede administrar ofertas.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const serverTodayCaracas = formatCaracasTodayIso(getNowMs());
+      const snap = await adminDb.collection('special_offers').get();
+      const items = snap.docs
+        .map((d) => {
+          const o = { id: d.id, ...d.data() };
+          return {
+            ...o,
+            computedStatus: computeOfferStatus(o, serverTodayCaracas),
+            totalUsesCount: Math.max(0, Number(o.totalUsesCount || 0)),
+          };
+        })
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      res.json({ serverTodayCaracas, items });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error listando ofertas.' });
+    }
+  });
+
+  // Owner: create new offer
+  router.post('/offers', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede crear ofertas especiales.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const now = new Date().toISOString();
+      const clean = sanitizeOfferPayload(req.body, req.albaAuth.uid, now);
+      const offerId = `OFR_${Date.now().toString(36).toUpperCase()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+      const docData = {
+        id: offerId,
+        ...clean,
+        paused: false,
+        totalUsesCount: 0,
+        createdBy: req.albaAuth.uid,
+        createdAt: now,
+      };
+      await adminDb.collection('special_offers').doc(offerId).set(docData);
+      await adminDb.collection('audit_logs').doc().set({
+        actorUid: req.albaAuth.uid,
+        actorEmail: req.albaAuth.email,
+        action: 'CREATE_SPECIAL_OFFER',
+        targetId: offerId,
+        details: `Oferta "${clean.name}" ($${(clean.specialPriceUsdCents / 100).toFixed(2)}, ${clean.durationDays}d, ${clean.startDate}..${clean.endDate})`,
+        createdAt: now,
+      });
+      res.status(201).json(docData);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error creando oferta.' });
+    }
+  });
+
+  // Owner: edit offer
+  router.put('/offers/:offerId', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede editar ofertas.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { offerId } = req.params;
+      const ref = adminDb.collection('special_offers').doc(offerId);
+      const snap = await ref.get();
+      if (!snap.exists) {
+        res.status(404).json({ error: 'Oferta no encontrada.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      const clean = sanitizeOfferPayload(req.body, req.albaAuth.uid, now);
+      const updated = { ...snap.data(), ...clean, id: offerId };
+      await ref.set(updated);
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error editando oferta.' });
+    }
+  });
+
+  // Owner: pause/resume offer
+  router.post('/offers/:offerId/toggle-pause', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede pausar ofertas.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { offerId } = req.params;
+      const ref = adminDb.collection('special_offers').doc(offerId);
+      const snap = await ref.get();
+      if (!snap.exists) {
+        res.status(404).json({ error: 'Oferta no encontrada.' });
+        return;
+      }
+      const prev = snap.data();
+      const nextPaused = !prev.paused;
+      const now = new Date().toISOString();
+      await ref.update({ paused: nextPaused, updatedBy: req.albaAuth.uid, updatedAt: now });
+      res.json({ id: offerId, paused: nextPaused });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error actualizando estado.' });
+    }
+  });
+
+  // Owner: duplicate offer
+  router.post('/offers/:offerId/duplicate', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede duplicar ofertas.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { offerId } = req.params;
+      const snap = await adminDb.collection('special_offers').doc(offerId).get();
+      if (!snap.exists) {
+        res.status(404).json({ error: 'Oferta no encontrada.' });
+        return;
+      }
+      const prev = snap.data();
+      const now = new Date().toISOString();
+      const newId = `OFR_${Date.now().toString(36).toUpperCase()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+      const copy = {
+        ...prev,
+        id: newId,
+        name: `${prev.name} (Copia)`.slice(0, 100),
+        paused: false,
+        totalUsesCount: 0,
+        createdBy: req.albaAuth.uid,
+        createdAt: now,
+        updatedBy: req.albaAuth.uid,
+        updatedAt: now,
+      };
+      await adminDb.collection('special_offers').doc(newId).set(copy);
+      res.status(201).json(copy);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error duplicando oferta.' });
     }
   });
 

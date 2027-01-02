@@ -22,6 +22,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Tag,
   TrendingDown,
   Users,
   Wallet,
@@ -73,6 +74,7 @@ import { OwnerReportsModule } from '../components/admin/OwnerReportsModule';
 import { OwnerConfigModule, OwnerTeamModule } from '../components/admin/OwnerConfigAndTeamModule';
 import { OwnerFinanzasModule, type FinanzasTab } from '../components/admin/OwnerFinanzasModule';
 import { OwnerMembershipsSummaryWidget } from '../components/admin/OwnerMembershipsSummaryWidget';
+import { OwnerOffersModule } from '../components/admin/OwnerOffersModule';
 
 type AdminModuleId =
   | 'resumen'
@@ -81,6 +83,7 @@ type AdminModuleId =
   | 'aprobaciones'
   | 'pagos'
   | 'metodos_pago'
+  | 'ofertas'
   | 'cobranza'
   | 'caja'
   | 'reportes'
@@ -120,6 +123,7 @@ export const AdminFinancePage: React.FC = () => {
   // Finanzas sub-tab control
   const [finanzasTab, setFinanzasTab] = useState<FinanzasTab>('balance');
   const [openExpenseNonce, setOpenExpenseNonce] = useState(0);
+  const [offerPrefillClient, setOfferPrefillClient] = useState<{ uid: string; fullName: string } | null>(null);
 
   // Quick Cash Sale modal (from "+" sheet or Resumen "Venta")
   const [quickSaleOpen, setQuickSaleOpen] = useState(false);
@@ -399,6 +403,7 @@ export const AdminFinancePage: React.FC = () => {
         { id: 'caja', label: 'Finanzas', icon: Wallet },
         { id: 'pagos', label: 'Pagos y conciliación', icon: ShieldCheck, badge: pendingReportsCount },
         { id: 'metodos_pago', label: 'Métodos de pago', icon: Building2 },
+        { id: 'ofertas', label: 'Ofertas', icon: Tag },
       ],
     },
     {
@@ -764,6 +769,10 @@ export const AdminFinancePage: React.FC = () => {
               onCollect={() => {
                 setActiveMod('cobranza');
               }}
+              onSpecialPrice={(client) => {
+                setOfferPrefillClient(client);
+                setActiveMod('ofertas');
+              }}
             />
 
             {/* 4. Requiere tu atención */}
@@ -994,6 +1003,16 @@ export const AdminFinancePage: React.FC = () => {
           </div>
         )}
 
+        {activeMod === 'ofertas' && (
+          <div className="animate-alba-tab">
+            <OwnerOffersModule
+              clients={users}
+              prefillClient={offerPrefillClient}
+              onClearPrefill={() => setOfferPrefillClient(null)}
+            />
+          </div>
+        )}
+
         {/* MODULE 10: CONFIGURACIÓN */}
         {activeMod === 'configuracion' && (
           <div className="animate-alba-tab">
@@ -1047,6 +1066,7 @@ export const AdminFinancePage: React.FC = () => {
             { id: 'aprobaciones' as const, label: 'Aprobaciones', badge: totalApprovalsBadge },
             { id: 'pagos' as const, label: 'Pagos', badge: pendingReportsCount },
             { id: 'metodos_pago' as const, label: 'Métodos de pago' },
+            { id: 'ofertas' as const, label: 'Ofertas' },
             { id: 'reportes' as const, label: 'Reportes' },
             { id: 'equipo' as const, label: 'Equipo' },
             { id: 'configuracion' as const, label: 'Configuración' },
@@ -1057,7 +1077,11 @@ export const AdminFinancePage: React.FC = () => {
               key={m.id}
               variant={m.id === 'metodos_pago' ? 'secondary' : 'secondary'}
               size="sm"
-              className={m.id === 'metodos_pago' ? 'min-h-[48px] border-orange-500/35 bg-orange-500/10 text-orange-200' : 'min-h-[48px]'}
+              className={
+                m.id === 'metodos_pago' || m.id === 'ofertas'
+                  ? 'min-h-[48px] border-orange-500/35 bg-orange-500/10 text-orange-200'
+                  : 'min-h-[48px]'
+              }
               onClick={() => {
                 if (m.id === 'metodos_pago') {
                   setPagosInitialTab('cuentas');
@@ -1073,6 +1097,7 @@ export const AdminFinancePage: React.FC = () => {
               }}
             >
               {m.id === 'metodos_pago' && <Building2 className="h-4 w-4 text-orange-400" />}
+              {m.id === 'ofertas' && <Tag className="h-4 w-4 text-orange-400" />}
               <span>
                 {m.label} {m.badge ? `(${m.badge})` : ''}
               </span>
