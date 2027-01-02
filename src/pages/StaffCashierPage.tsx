@@ -111,6 +111,14 @@ export const StaffCashierPage: React.FC = () => {
   const [openingFloat, setOpeningFloat] = useState('0');
   const [openingBusy, setOpeningBusy] = useState(false);
 
+  // Verificar entrada (privacy-safe: green/red only, zero debt amounts)
+  const [accessQuery, setAccessQuery] = useState('');
+  const [accessResults, setAccessResults] = useState<
+    Array<{ uid: string; fullName: string; idNumber: string; gymAccessStatus: 'al_dia' | 'en_pausa' }>
+  >([]);
+  const [accessLoading, setAccessLoading] = useState(false);
+  const [accessSearched, setAccessSearched] = useState(false);
+
   // Client detail sheet
   const [selectedClient, setSelectedClient] = useState<UserProfile | null>(null);
 
@@ -449,6 +457,20 @@ export const StaffCashierPage: React.FC = () => {
     }
   };
 
+  const handleAccessCheck = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setAccessLoading(true);
+    setAccessSearched(true);
+    try {
+      const res = await albaCreditApi.checkGymAccess(accessQuery.trim());
+      setAccessResults(res.results);
+    } catch (err) {
+      toast.error('No se pudo verificar entrada', err instanceof Error ? err.message : '');
+    } finally {
+      setAccessLoading(false);
+    }
+  };
+
   const bottomItems = [
     { id: 'inicio' as const, label: 'Inicio', icon: Home },
     { id: 'clientes' as const, label: 'Clientes', icon: Users },
@@ -472,6 +494,64 @@ export const StaffCashierPage: React.FC = () => {
       {/* TAB 1: INICIO */}
       {tab === 'inicio' && (
         <div className="animate-alba-tab space-y-4">
+          {/* Verificar entrada — privacidad garantizada: SOLO verde (al día) o rojo (en pausa), sin montos */}
+          <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-extrabold text-white">Verificar entrada al gimnasio</h2>
+                <p className="text-[11px] text-[#94a3b8]">
+                  Solo muestra estado de acceso (verde o rojo), nunca montos ni deudas frente a terceros.
+                </p>
+              </div>
+              <Badge tone="info">Privado</Badge>
+            </div>
+            <form onSubmit={handleAccessCheck} className="flex gap-2">
+              <input
+                type="text"
+                value={accessQuery}
+                onChange={(e) => setAccessQuery(e.target.value)}
+                placeholder="Buscar por nombre o cédula..."
+                className="min-h-[48px] flex-1 rounded-[12px] border border-[#1e293b] bg-[#090b10] px-3.5 text-sm text-white placeholder:text-slate-500 focus:border-[#f97316] focus:outline-none"
+              />
+              <Button type="submit" variant="primary" loading={accessLoading} className="min-h-[48px] rounded-[12px] px-4">
+                Verificar
+              </Button>
+            </form>
+            {accessSearched && (
+              <div className="space-y-2">
+                {accessResults.length === 0 ? (
+                  <p className="text-xs text-[#94a3b8]">No se encontraron clientes con esa búsqueda.</p>
+                ) : (
+                  accessResults.map((c) => {
+                    const ok = c.gymAccessStatus === 'al_dia';
+                    return (
+                      <div
+                        key={c.uid}
+                        className={`flex items-center justify-between gap-3 rounded-[14px] border p-3.5 ${
+                          ok
+                            ? 'border-emerald-500/40 bg-emerald-500/15'
+                            : 'border-rose-500/50 bg-rose-500/15'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-extrabold text-white">{c.fullName}</p>
+                          {c.idNumber && <p className="text-[11px] text-slate-300">C.I. {c.idNumber}</p>}
+                        </div>
+                        <span
+                          className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-extrabold uppercase tracking-wide ${
+                            ok ? 'bg-emerald-500 text-slate-950' : 'bg-rose-500 text-white'
+                          }`}
+                        >
+                          {ok ? 'Al día' : 'En pausa'}
+                        </span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </Card>
+
           <Card className="flex flex-wrap items-center justify-between gap-4 border-orange-500/30 bg-orange-500/10">
             <div>
               <Badge tone={openShift ? 'success' : 'warning'}>

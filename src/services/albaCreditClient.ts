@@ -182,6 +182,7 @@ export const albaCreditApi = {
     dueDates: string[];
     estimatedTotalUsdCents: number;
     bonusReservedCents?: number;
+    contractAccepted?: boolean;
   }) {
     return apiRequest<{ id: string; bonusReservedCents: number; budgetExhausted?: boolean }>('/credit-requests', {
       method: 'POST',
@@ -317,5 +318,115 @@ export const albaCreditApi = {
       totalExpectedCents: number;
       byMethod: Record<string, number>;
     }>(`/cashier/expected${suffix}`);
+  },
+
+  // Compliance & Collections
+  getComplianceConfig() {
+    return apiRequest<{
+      config: {
+        reminderDaysBefore: number[];
+        dayBlockNewCreditAndBonus: number;
+        dayFixedFeeAndGymPause: number;
+        fixedLateFeeUsdCents: number;
+        dayPointsPenalty: number;
+        pointsPenaltyPercent: number;
+        dayTierDowngrade: number;
+        dayFormalNoticeAndSuspend: number;
+        dayCashOnlyAndOwnerReview: number;
+        bronzeRequiresFirstInstallmentUpfront: boolean;
+        bronzeMaxActiveCredits: number;
+      };
+    }>('/compliance/config');
+  },
+
+  updateComplianceConfig(payload: Record<string, unknown>) {
+    return apiRequest<{ config: Record<string, unknown> }>('/compliance/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  evaluateCompliance(todayIso?: string) {
+    return apiRequest<{
+      ok: boolean;
+      date: string;
+      markedOverdue: number;
+      fixedFeesApplied: number;
+      remindersSent: number;
+      pointsPenalized: number;
+      tiersDowngraded: number;
+      formalNoticesSent: number;
+      ownerReviewsFlagged: number;
+      agreementsBreached: number;
+      autoLegalSent: false;
+    }>('/compliance/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(todayIso ? { todayIso } : {}),
+    });
+  },
+
+  proposePaymentAgreement(payload: {
+    promisedDate: string;
+    proposedAmountUsdCents?: number;
+    note?: string;
+    customerId?: string;
+  }) {
+    return apiRequest<{
+      id: string;
+      customerId: string;
+      promisedDate: string;
+      status: string;
+    }>('/compliance/agreements', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  reviewPaymentAgreement(agreementId: string, decision: 'aprobado' | 'rechazado', reason?: string) {
+    return apiRequest<{ ok: boolean; id: string; status: string }>(
+      `/compliance/agreements/${encodeURIComponent(agreementId)}/review`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision, reason }),
+      }
+    );
+  },
+
+  waiveCompliance(payload: { customerId: string; reason: string; restoreCredit?: boolean }) {
+    return apiRequest<{
+      ok: boolean;
+      customerId: string;
+      waivedFeeCentsTotal: number;
+      waivedCount: number;
+      gymAccessStatus: 'al_dia';
+    }>('/compliance/waive', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  checkGymAccess(query: string) {
+    return apiRequest<{
+      results: Array<{
+        uid: string;
+        fullName: string;
+        idNumber: string;
+        gymAccessStatus: 'al_dia' | 'en_pausa';
+      }>;
+    }>(`/compliance/access-check?q=${encodeURIComponent(query)}`);
+  },
+
+  getComplianceDossier(customerId: string) {
+    return apiRequest<{
+      generatedAt: string;
+      customer: Record<string, unknown>;
+      profile: Record<string, unknown> | null;
+      contracts: Array<Record<string, unknown>>;
+      installments: Array<Record<string, unknown>>;
+      paymentReports: Array<Record<string, unknown>>;
+      agreements: Array<Record<string, unknown>>;
+      complianceEvents: Array<Record<string, unknown>>;
+      note: string;
+    }>(`/compliance/dossier/${encodeURIComponent(customerId)}`);
   },
 };

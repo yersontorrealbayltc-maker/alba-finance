@@ -1244,4 +1244,129 @@ describe('Alba Credit HTTP Integration Tests (server/albaCreditApi.js)', () => {
     expect(summaries?.has(`daily_${cronBody.date}`)).toBe(true);
     expect(summaries?.has(`monthly_${String(cronBody.date).slice(0, 7)}`)).toBe(true);
   });
+
+  it('Cumplimiento y Cobranza HTTP E2E: escalera completa (-3, -1, 0, Día 1, 3, 7, 21, 30, 60), Verificar entrada sin montos, Acuerdo, Eximir y Expediente', async () => {
+    // Seed a dedicated clean customer "comp-client" with Oro tier & 100 pts and 1 installment due 2027-05-10
+    const users = adminDb._store.get('users') || new Map();
+    users.set('comp-client', {
+      uid: 'comp-client',
+      fullName: 'Carlos Cumplimiento',
+      email: 'carlos@test.com',
+      idNumber: 'V-20999888',
+      role: 'client',
+      verificationStatus: 'aprobado',
+      termsAccepted: true,
+    });
+    adminDb._store.set('users', users);
+
+    const profiles = adminDb._store.get('credit_profiles') || new Map();
+    profiles.set('comp-client', {
+      customerId: 'comp-client',
+      customerName: 'Carlos Cumplimiento',
+      customerEmail: 'carlos@test.com',
+      tierId: 'oro',
+      points: 100,
+      status: 'activo',
+      gymAccessStatus: 'al_dia',
+      cashOnly: false,
+      punctualPayments: 5,
+      onTimeStreak: 5,
+      latePayments: 0,
+      completedCredits: 2,
+      complianceMilestonesApplied: {},
+    });
+    adminDb._store.set('credit_profiles', profiles);
+
+    const insts = adminDb._store.get('credit_installments') || new Map();
+    insts.set('inst-ladder-1', {
+      id: 'inst-ladder-1',
+      contractId: 'CR-LADDER-1',
+      customerId: 'comp-client',
+      installmentNumber: 1,
+      totalInstallments: 2,
+      dueDate: '2027-05-10',
+      amountUsdCents: 600,
+      paidUsdCents: 0,
+      remainingUsdCents: 600,
+      status: 'pendiente',
+    });
+    adminDb._store.set('credit_installments', insts);
+
+    const evalDay = async (todayIso: string) => {
+      const r = await fetch(`${baseUrl}/compliance/evaluate`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ todayIso }),
+      });
+      expect(r.status).toBe(200);
+      return r.json();
+    };
+
+    // -3 days (May 7), -1 day (May 9), Day 0 (May 10) -> reminders sent, access green
+    expect((await evalDay('2027-05-07')).remindersSent).toBeGreaterThanOrEqual(1);
+    expect((await evalDay('2027-05-09')).remindersSent).toBeGreaterThanOrEqual(1);
+    expect((await evalDay('2027-05-10')).remindersSent).toBeGreaterThanOrEqual(1);
+
+    // Day 1 (May 11): overdue marked, no $1 fee yet, gym still al_dia
+    await evalDay('2027-05-11');
+    expect(adminDb._store.get('credit_installments')?.get('inst-ladder-1')?.fixedLateFeeApplied).toBeFalsy();
+    expect(adminDb._store.get('credit_profiles')?.get('comp-client')?.gymAccessStatus).toBe('al_dia');
+
+    // Day 3 (May 13): fixed unique $1 (100 cents) applied + gymAccessStatus = 'en_pausa'
+    await evalDay('2027-05-13');
+    const instDay3 = adminDb._store.get('credit_installments')?.get('inst-ladder-1');
+    expect(instDay3?.lateFeeCents).toBe(100);
+    expect(instDay3?.remainingUsdCents).toBe(700); // 600 + 100 fixed fee (replaces % mora)
+    expect(adminDb._store.get('credit_profiles')?.get('comp-client')?.gymAccessStatus).toBe('en_pausa');
+
+    // Cashier "Verificar entrada": returns ONLY red/green status, NEVER debt amounts
+    const accessRes = await fetch(`${baseUrl}/compliance/access-check?q=Carlos`, {
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    expect(accessRes.status).toBe(200);
+    const accessBody = await accessRes.json();
+    const carlosRow = accessBody.results.find((x: { uid: string }) => x.uid === 'comp-client');
+    expect(carlosRow.gymAccessStatus).toBe('en_pausa');
+    expect(carlosRow.debt).toBeUndefined();
+    expect(carlosRow.remainingUsdCents).toBeUndefined();
+
+    // Day 7 (May 17): loses 20% of points (100 -> 80)
+    await evalDay('2027-05-17');
+    expect(adminDb._store.get('credit_profiles')?.get('comp-client')?.points).toBe(80);
+
+    // Day 21 (May 31): drops 1 tier (oro -> plata)
+    await evalDay('2027-05-31');
+    expect(adminDb._store.get('credit_profiles')?.get('comp-client')?.tierId).toBe('plata');
+
+    // Day 30 (June 9): formal notice + credit suspended
+    await evalDay('2027-06-09');
+    expect(adminDb._store.get('credit_profiles')?.get('comp-client')?.status).toBe('suspendido');
+
+    // Day 60 (July 9): cashOnly + ownerReviewRequired, NEVER autoLegalSent
+    const day60 = await evalDay('2027-07-09');
+    expect(day60.autoLegalSent).toBe(false);
+    const prof60 = adminDb._store.get('credit_profiles')?.get('comp-client');
+    expect(prof60?.cashOnly).toBe(true);
+    expect(prof60?.ownerReviewRequired).toBe(true);
+
+    // Owner Waive ("Eximir" with mandatory reason) -> waives $1 fee & restores access instantly
+    const waiveRes = await fetch(`${baseUrl}/compliance/waive`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ customerId: 'comp-client', reason: 'Emergencia médica verificada' }),
+    });
+    expect(waiveRes.status).toBe(200);
+    const waiveBody = await waiveRes.json();
+    expect(waiveBody.waivedFeeCentsTotal).toBe(100);
+    expect(waiveBody.gymAccessStatus).toBe('al_dia');
+    expect(adminDb._store.get('credit_installments')?.get('inst-ladder-1')?.remainingUsdCents).toBe(600);
+
+    // Downloadable dossier includes compliance events and never sends legal notices automatically
+    const dossierRes = await fetch(`${baseUrl}/compliance/dossier/comp-client`, {
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    expect(dossierRes.status).toBe(200);
+    const dossier = await dossierRes.json();
+    expect(dossier.complianceEvents.length).toBeGreaterThanOrEqual(5);
+  });
 });

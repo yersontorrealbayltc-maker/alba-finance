@@ -67,7 +67,20 @@ export interface CreditRuleVersion {
   highInflationExtraBps?: number; // Default 500 (+5% when inflation > 10%)
   installmentFeeBaseBps?: { 1: number; 2: number; 3: number }; // Default { 1: 630, 2: 1060, 3: 1490 }
   installmentInflationFactor?: { 1: number; 2: number; 3: number }; // Default { 1: 1, 2: 2, 3: 3 }
-  lateFeeRatePer15DaysBps?: number; // Default 75 (0.75% per 15-day period on overdue installment only)
+  lateFeeRatePer15DaysBps?: number; // Deprecated: replaced by unique fixed late fee at Day 3
+  complianceConfig?: {
+    reminderDaysBefore: number[];
+    dayBlockNewCreditAndBonus: number;
+    dayFixedFeeAndGymPause: number;
+    fixedLateFeeUsdCents: number;
+    dayPointsPenalty: number;
+    pointsPenaltyPercent: number;
+    dayTierDowngrade: number;
+    dayFormalNoticeAndSuspend: number;
+    dayCashOnlyAndOwnerReview: number;
+    bronzeRequiresFirstInstallmentUpfront: boolean;
+    bronzeMaxActiveCredits: number;
+  };
   tiers: Record<CreditTierId, CreditTierRule>;
   updatedBy: string;
   updatedAt: string;
@@ -100,8 +113,13 @@ export interface CreditProfile {
   pointsHistory?: PointsHistoryEntry[];
   status: CreditProfileStatus;
   punctualPayments: number;
+  onTimeStreak?: number; // Consecutive punctual payments streak
   latePayments: number;
   completedCredits: number;
+  gymAccessStatus?: 'al_dia' | 'en_pausa';
+  cashOnly?: boolean;
+  ownerReviewRequired?: boolean;
+  complianceMilestonesApplied?: Record<string, string>;
   lastReviewedAt: string;
   reviewReason?: string;
 }
@@ -117,6 +135,10 @@ export interface CreditInstallment {
   amountUsdCents: number;
   paidUsdCents: number;
   remainingUsdCents: number;
+  lateFeeCents?: number;
+  fixedLateFeeApplied?: boolean;
+  fixedLateFeeWaived?: boolean;
+  fixedLateFeeWaivedReason?: string;
   status: InstallmentStatus;
   paidAt?: string | null;
   confirmedRateBcv?: number | null;

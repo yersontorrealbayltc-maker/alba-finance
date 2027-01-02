@@ -462,7 +462,7 @@ const DEFAULT_RULE_VERSION = {
 };
 
 const rateBuckets = new Map();
-function checkRateLimit(key, maxRequests = 40, windowMs = 60_000) {
+function checkRateLimit(key, maxRequests = 120, windowMs = 60_000) {
   const now = Date.now();
   const bucket = rateBuckets.get(key) || [];
   const recent = bucket.filter((ts) => now - ts < windowMs);
@@ -2055,9 +2055,17 @@ export function createAlbaCreditRouter(options = {}) {
           ...(pointsDelta !== 0 ? [{ delta: pointsDelta, reason: pointsReason, createdAt: now }] : []),
         ];
 
+        const nextStreak =
+          lateCount > 0
+            ? 0
+            : punctualCount > 0
+              ? Math.max(0, Number(profile.onTimeStreak || 0)) + punctualCount
+              : Math.max(0, Number(profile.onTimeStreak || 0));
+
         tx.update(profileRef, {
           ...draftProfile,
           tierId: nextTier,
+          onTimeStreak: nextStreak,
           creditLimitCents: newTierBonus,
           bonusBalanceCents: nextBonus,
           bonusDepletedAt: nextDepletedAt,
@@ -2178,8 +2186,77 @@ export function createAlbaCreditRouter(options = {}) {
           createdAt: now,
         });
 
-        return { status: nextStatus, confirmedUsdCents: usdToApply, tierId: nextTier, installmentsUpdated: instList.length };
+        return {
+          status: nextStatus,
+          confirmedUsdCents: usdToApply,
+          tierId: nextTier,
+          installmentsUpdated: instList.length,
+          customerId: report.customerId,
+        };
       });
+
+      // Instant access recovery: if customer has 0 remaining overdue installments, restore gymAccessStatus = 'al_dia' immediately
+      if (out?.customerId) {
+        try {
+          const todayIso = caracasTodayIso();
+          const allInstSnap = await adminDb.collection('credit_installments').get();
+          const stillOverdue = allInstSnap.docs.some((d) => {
+            const inst = d.data();
+            return (
+              inst.customerId === out.customerId &&
+              inst.status !== 'pagada' &&
+              Number(inst.remainingUsdCents || 0) > 0 &&
+              String(inst.dueDate || '').slice(0, 10) < todayIso
+            );
+          });
+          if (!stillOverdue) {
+            const profRef = adminDb.collection('credit_profiles').doc(out.customerId);
+            const profSnap = await profRef.get();
+            if (profSnap.exists) {
+              const p = profSnap.data();
+              const wasPaused = p.gymAccessStatus === 'en_pausa' || p.status === 'suspendido';
+              const restorePatch = {
+                gymAccessStatus: 'al_dia',
+                lastReviewedAt: new Date().toISOString(),
+              };
+              if (p.status === 'suspendido' && !p.cashOnly) {
+                restorePatch.status = 'activo';
+              }
+              await profRef.update(restorePatch);
+              if (wasPaused) {
+                await adminDb.collection('compliance_events').doc().set({
+                  customerId: out.customerId,
+                  type: 'ACCESS_RESTORED',
+                  description: 'Cliente se puso al día: acceso al gimnasio restaurado al instante.',
+                  actorUid: req.albaAuth.uid,
+                  createdAt: new Date().toISOString(),
+                });
+                await adminDb.collection('notifications').doc().set({
+                  recipientUid: out.customerId,
+                  title: '¡Acceso al gimnasio reactivado!',
+                  body: 'Tu pago fue confirmado y estás al día. Tu acceso al gimnasio está activo de inmediato.',
+                  category: 'acceso_reactivado',
+                  read: false,
+                  createdAt: new Date().toISOString(),
+                });
+              }
+            }
+            // Mark any approved payment agreements as cumplido
+            const agSnap = await adminDb.collection('payment_agreements').get();
+            for (const d of agSnap.docs) {
+              const ag = d.data();
+              if (ag.customerId === out.customerId && ag.status === 'aprobado') {
+                await adminDb.collection('payment_agreements').doc(d.id).update({
+                  status: 'cumplido',
+                  fulfilledAt: new Date().toISOString(),
+                });
+              }
+            }
+          }
+        } catch {
+          // Non-fatal post-confirm hook
+        }
+      }
 
       res.json(out);
     } catch (err) {
@@ -2970,6 +3047,7 @@ export function createAlbaCreditRouter(options = {}) {
         dueDates,
         estimatedTotalUsdCents,
         bonusReservedCents = 0,
+        contractAccepted = false,
       } = req.body || {};
 
       const customerId = req.albaAuth.uid;
@@ -2989,13 +3067,43 @@ export function createAlbaCreditRouter(options = {}) {
       const rules = await getActiveRuleVersion(adminDb);
       const budgetBase = await computeMonthlyBonusBudget(adminDb, rules);
       const curYm = budgetBase.month;
+      const todayIso = caracasTodayIso();
       const now = new Date().toISOString();
 
+      // Pre-lending checks outside transaction (contracts & overdue installments)
+      const [allContractsSnap, allInstSnap, compCfgSnap] = await Promise.all([
+        adminDb.collection('credit_contracts').get(),
+        adminDb.collection('credit_installments').get(),
+        adminDb.collection('gym_credit_config').doc('compliance').get(),
+      ]);
+      const compCfg = compCfgSnap.exists ? compCfgSnap.data() : {};
+      const bronzeMaxActive = Math.max(1, Number(compCfg.bronzeMaxActiveCredits ?? 1));
+      const bronzeFirstUpfront = compCfg.bronzeRequiresFirstInstallmentUpfront ?? true;
+
+      const activeContractsCount = allContractsSnap.docs.filter((d) => {
+        const c = d.data();
+        return c.customerId === customerId && c.status !== 'saldado' && c.status !== 'cancelado' && Number(c.remainingUsdCents || 0) > 0;
+      }).length;
+      const overdueCount = allInstSnap.docs.filter((d) => {
+        const i = d.data();
+        return i.customerId === customerId && i.status !== 'pagada' && Number(i.remainingUsdCents || 0) > 0 && String(i.dueDate || '').slice(0, 10) < todayIso;
+      }).length;
+
       const out = await adminDb.runTransaction(async (tx) => {
-        const userSnap = await tx.get(adminDb.collection('users').doc(customerId));
+        const userRef = adminDb.collection('users').doc(customerId);
+        const userSnap = await tx.get(userRef);
         const user = userSnap.exists ? userSnap.data() : null;
         if (!user || user.verificationStatus !== 'aprobado') {
           throw new Error('Tu identidad (KYC) debe estar aprobada antes de solicitar crédito.');
+        }
+        if (!user.termsAccepted && !contractAccepted) {
+          throw new Error('Debes aceptar el contrato y las reglas de cumplimiento antes de solicitar crédito.');
+        }
+        if (!user.termsAccepted && contractAccepted) {
+          tx.update(userRef, { termsAccepted: true, termsAcceptedAt: now });
+        }
+        if (overdueCount > 0) {
+          throw new Error('Tienes cuotas vencidas. Ponte al día antes de solicitar un nuevo crédito.');
         }
 
         const profileRef = adminDb.collection('credit_profiles').doc(customerId);
@@ -3020,10 +3128,23 @@ export function createAlbaCreditRouter(options = {}) {
               grantedTiers: ['bronce'],
               status: 'activo',
               punctualPayments: 0,
+              onTimeStreak: 0,
               latePayments: 0,
               completedCredits: 0,
+              gymAccessStatus: 'al_dia',
+              cashOnly: false,
               lastReviewedAt: now,
             };
+
+        if (profile.cashOnly) {
+          throw new Error('Tu cuenta está en modalidad solo contado. Contacta a administración.');
+        }
+        if (profile.status === 'suspendido' || profile.status === 'bloqueado') {
+          throw new Error('Tu línea de crédito está suspendida actualmente.');
+        }
+        if (profile.tierId === 'bronce' && activeContractsCount >= bronzeMaxActive) {
+          throw new Error(`En nivel Bronce solo puedes tener ${bronzeMaxActive} crédito activo a la vez.`);
+        }
 
         const bDoc = budgetSnap.exists
           ? budgetSnap.data()
@@ -3958,74 +4079,11 @@ export function createAlbaCreditRouter(options = {}) {
       const todayDay = Number(todayIso.slice(8, 10)) || 1;
       const now = new Date().toISOString();
 
-      // 1. Mark overdue installments, calculate 15-day mora, and send idempotent due-date reminders
-      const instSnap = await adminDb.collection('credit_installments').get();
-      let markedOverdue = 0;
-      let moraUpdated = 0;
-      let remindersSent = 0;
-      const todayUtcMs = Date.parse(`${todayIso}T00:00:00Z`);
-
-      for (const d of instSnap.docs) {
-        const inst = d.data();
-        const remaining = Math.round(Number(inst.remainingUsdCents || 0));
-        if (remaining <= 0 || inst.status === 'pagada' || inst.status === 'cancelada') continue;
-        const dueStr = String(inst.dueDate || '').slice(0, 10);
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(dueStr)) continue;
-        const dueUtcMs = Date.parse(`${dueStr}T00:00:00Z`);
-        const daysUntilDue = Math.round((dueUtcMs - todayUtcMs) / 86400000);
-
-        if (daysUntilDue < 0) {
-          const overdueDays = Math.abs(daysUntilDue);
-          const periods = Math.max(1, Math.floor(overdueDays / 15));
-          const computedLateFeeCents = Math.round(remaining * 0.0075 * periods);
-          const patch = { updatedAt: now };
-          let needsUpdate = false;
-          if (inst.status === 'pendiente') {
-            patch.status = 'vencida';
-            markedOverdue += 1;
-            needsUpdate = true;
-          }
-          if (computedLateFeeCents !== Math.round(Number(inst.lateFeeCents || 0))) {
-            patch.lateFeeCents = computedLateFeeCents;
-            moraUpdated += 1;
-            needsUpdate = true;
-          }
-          if (needsUpdate) {
-            await adminDb.collection('credit_installments').doc(d.id).update(patch);
-          }
-        }
-
-        // Due-date reminders: 2 days before, due today, 1 day late (idempotent per installment+day)
-        if (inst.customerId && (daysUntilDue === 2 || daysUntilDue === 0 || daysUntilDue === -1)) {
-          const remId = `REM_${d.id}_${todayIso}`;
-          const remRef = adminDb.collection('notifications').doc(remId);
-          const remSnap = await remRef.get();
-          if (!remSnap.exists) {
-            const amountLabel = `$${(remaining / 100).toFixed(2)}`;
-            const title =
-              daysUntilDue === 2
-                ? 'Recordatorio: tu cuota vence en 2 días'
-                : daysUntilDue === 0
-                  ? 'Tu cuota Alba Credit vence hoy'
-                  : 'Aviso de deuda: 1 día de retraso';
-            const body =
-              daysUntilDue === 2
-                ? `Tu cuota de ${amountLabel} vence el ${dueStr}. Paga a tiempo para sumar puntos.`
-                : daysUntilDue === 0
-                  ? `Hoy (${dueStr}) vence tu cuota de ${amountLabel}. Registra tu pago desde la app.`
-                  : `Tu cuota de ${amountLabel} venció el ${dueStr}. Regularízala para mantener tu beneficio de crédito.`;
-            await remRef.set({
-              recipientUid: inst.customerId,
-              title,
-              body,
-              category: daysUntilDue < 0 ? 'mora_aviso' : 'recordatorio_pago',
-              read: false,
-              createdAt: now,
-            });
-            remindersSent += 1;
-          }
-        }
-      }
+      // 1. Run full Compliance & Collections Ladder (replaces old percentage mora with unique $1 fixed fee at Day 3)
+      const ladderStats = await runComplianceLadderEvaluation(adminDb, todayIso, 'cron_daily');
+      const markedOverdue = ladderStats.markedOverdue;
+      const moraUpdated = ladderStats.fixedFeesApplied;
+      const remindersSent = ladderStats.remindersSent;
 
       // 2. Generate recurring monthly expenses due today (idempotent by month)
       const recSnap = await adminDb.collection('recurring_expenses').get();
@@ -4225,6 +4283,811 @@ export function createAlbaCreditRouter(options = {}) {
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Error calculando esperado de caja.' });
+    }
+  });
+
+  // =========================================================================
+  // 22. COMPLIANCE & COLLECTIONS SYSTEM (Escalera automática + Acuerdos + Eximir + Verificar Entrada + Expediente)
+  // =========================================================================
+  const DEFAULT_COMPLIANCE_CFG = {
+    reminderDaysBefore: [3, 1, 0],
+    dayBlockNewCreditAndBonus: 1,
+    dayFixedFeeAndGymPause: 3,
+    fixedLateFeeUsdCents: 100, // $1.00 fixed unique fee per installment (replaces percentage mora)
+    dayPointsPenalty: 7,
+    pointsPenaltyPercent: 20,
+    dayTierDowngrade: 21,
+    dayFormalNoticeAndSuspend: 30,
+    dayCashOnlyAndOwnerReview: 60,
+    bronzeRequiresFirstInstallmentUpfront: true,
+    bronzeMaxActiveCredits: 1,
+  };
+
+  async function getComplianceConfig(adminDb) {
+    const snap = await adminDb.collection('gym_credit_config').doc('compliance').get();
+    const raw = snap.exists ? snap.data() : {};
+    return {
+      reminderDaysBefore:
+        Array.isArray(raw.reminderDaysBefore) && raw.reminderDaysBefore.length > 0
+          ? raw.reminderDaysBefore.map((n) => Math.max(0, Math.round(Number(n))))
+          : [...DEFAULT_COMPLIANCE_CFG.reminderDaysBefore],
+      dayBlockNewCreditAndBonus: Math.max(1, Math.round(Number(raw.dayBlockNewCreditAndBonus ?? DEFAULT_COMPLIANCE_CFG.dayBlockNewCreditAndBonus))),
+      dayFixedFeeAndGymPause: Math.max(1, Math.round(Number(raw.dayFixedFeeAndGymPause ?? DEFAULT_COMPLIANCE_CFG.dayFixedFeeAndGymPause))),
+      fixedLateFeeUsdCents: Math.max(0, Math.round(Number(raw.fixedLateFeeUsdCents ?? DEFAULT_COMPLIANCE_CFG.fixedLateFeeUsdCents))),
+      dayPointsPenalty: Math.max(1, Math.round(Number(raw.dayPointsPenalty ?? DEFAULT_COMPLIANCE_CFG.dayPointsPenalty))),
+      pointsPenaltyPercent: Math.min(100, Math.max(0, Math.round(Number(raw.pointsPenaltyPercent ?? DEFAULT_COMPLIANCE_CFG.pointsPenaltyPercent)))),
+      dayTierDowngrade: Math.max(1, Math.round(Number(raw.dayTierDowngrade ?? DEFAULT_COMPLIANCE_CFG.dayTierDowngrade))),
+      dayFormalNoticeAndSuspend: Math.max(1, Math.round(Number(raw.dayFormalNoticeAndSuspend ?? DEFAULT_COMPLIANCE_CFG.dayFormalNoticeAndSuspend))),
+      dayCashOnlyAndOwnerReview: Math.max(1, Math.round(Number(raw.dayCashOnlyAndOwnerReview ?? DEFAULT_COMPLIANCE_CFG.dayCashOnlyAndOwnerReview))),
+      bronzeRequiresFirstInstallmentUpfront:
+        raw.bronzeRequiresFirstInstallmentUpfront ?? DEFAULT_COMPLIANCE_CFG.bronzeRequiresFirstInstallmentUpfront,
+      bronzeMaxActiveCredits: Math.max(1, Math.round(Number(raw.bronzeMaxActiveCredits ?? DEFAULT_COMPLIANCE_CFG.bronzeMaxActiveCredits))),
+    };
+  }
+
+  function downgradeTierServer(tierId) {
+    const order = ['bronce', 'plata', 'oro', 'platino'];
+    const idx = order.indexOf(tierId);
+    return idx <= 0 ? 'bronce' : order[idx - 1];
+  }
+
+  async function runComplianceLadderEvaluation(adminDb, todayIso, actorUid = 'cron_daily') {
+    const cfg = await getComplianceConfig(adminDb);
+    const now = new Date().toISOString();
+    const todayUtcMs = Date.parse(`${todayIso.slice(0, 10)}T00:00:00Z`);
+
+    const [instSnap, profSnap, repSnap, agSnap] = await Promise.all([
+      adminDb.collection('credit_installments').get(),
+      adminDb.collection('credit_profiles').get(),
+      adminDb.collection('payment_reports').get(),
+      adminDb.collection('payment_agreements').get(),
+    ]);
+
+    const profilesByUid = new Map();
+    for (const d of profSnap.docs) profilesByUid.set(d.id, { id: d.id, ...d.data() });
+
+    const instsByUid = new Map();
+    for (const d of instSnap.docs) {
+      const inst = { id: d.id, ...d.data() };
+      if (!inst.customerId) continue;
+      if (!instsByUid.has(inst.customerId)) instsByUid.set(inst.customerId, []);
+      instsByUid.get(inst.customerId).push(inst);
+    }
+
+    const reviewByUid = new Set();
+    for (const d of repSnap.docs) {
+      const r = d.data();
+      if ((r.status === 'IN_REVIEW' || r.status === 'PENDING') && r.customerId) {
+        reviewByUid.add(r.customerId);
+      }
+    }
+
+    const agreementsByUid = new Map();
+    for (const d of agSnap.docs) {
+      const ag = { id: d.id, ...d.data() };
+      if (!ag.customerId) continue;
+      if (!agreementsByUid.has(ag.customerId)) agreementsByUid.set(ag.customerId, []);
+      agreementsByUid.get(ag.customerId).push(ag);
+    }
+
+    let markedOverdue = 0;
+    let fixedFeesApplied = 0;
+    let remindersSent = 0;
+    let pointsPenalized = 0;
+    let tiersDowngraded = 0;
+    let formalNoticesSent = 0;
+    let ownerReviewsFlagged = 0;
+    let agreementsBreached = 0;
+    const customerResults = [];
+
+    const allCustomerIds = new Set([...profilesByUid.keys(), ...instsByUid.keys()]);
+
+    for (const uid of allCustomerIds) {
+      const profile = profilesByUid.get(uid);
+      const insts = instsByUid.get(uid) || [];
+      const unpaid = insts.filter((i) => i.status !== 'pagada' && i.status !== 'cancelada' && Number(i.remainingUsdCents || 0) > 0);
+      const pausedByReview = reviewByUid.has(uid);
+
+      // Evaluate payment agreements
+      const customerAgreements = agreementsByUid.get(uid) || [];
+      let activeAgreement = null;
+      const overdueUnpaid = unpaid
+        .filter((i) => String(i.dueDate || '').slice(0, 10) < todayIso)
+        .sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
+
+      for (const ag of customerAgreements) {
+        if (ag.status !== 'aprobado') continue;
+        const pDate = String(ag.promisedDate || '').slice(0, 10);
+        if (todayIso <= pDate) {
+          if (!activeAgreement || pDate > activeAgreement.promisedDate) activeAgreement = ag;
+        } else if (overdueUnpaid.length > 0) {
+          await adminDb.collection('payment_agreements').doc(ag.id).update({
+            status: 'incumplido',
+            breachedAt: now,
+          });
+          agreementsBreached += 1;
+          await adminDb.collection('compliance_events').doc().set({
+            customerId: uid,
+            type: 'AGREEMENT_BREACHED',
+            description: `Acuerdo de pago con fecha ${pDate} incumplido; la escalera continúa automáticamente.`,
+            actorUid,
+            createdAt: now,
+          });
+        }
+      }
+
+      const pausedByAgreement = Boolean(activeAgreement);
+
+      // Pre-due & due-today reminders (-3, -1, 0 days) unless paused by agreement or payment in review
+      if (!pausedByAgreement && !pausedByReview) {
+        for (const inst of unpaid) {
+          const dueStr = String(inst.dueDate || '').slice(0, 10);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dueStr)) continue;
+          const dueUtcMs = Date.parse(`${dueStr}T00:00:00Z`);
+          const daysBeforeDue = Math.round((dueUtcMs - todayUtcMs) / 86400000);
+          if (daysBeforeDue >= 0 && cfg.reminderDaysBefore.includes(daysBeforeDue)) {
+            const remId = `REM_${inst.id}_${todayIso}`;
+            const remRef = adminDb.collection('notifications').doc(remId);
+            const remSnap = await remRef.get();
+            if (!remSnap.exists) {
+              const amt = `$${(Number(inst.remainingUsdCents || 0) / 100).toFixed(2)}`;
+              const title =
+                daysBeforeDue === 0
+                  ? 'Tu cuota vence hoy'
+                  : daysBeforeDue === 1
+                    ? 'Recordatorio: tu cuota vence mañana'
+                    : `Recordatorio: tu cuota vence en ${daysBeforeDue} días`;
+              const body = `Tu cuota de ${amt} USD vence el ${dueStr}. Paga a tiempo para cuidar tu racha.`;
+              await remRef.set({
+                recipientUid: uid,
+                title,
+                body,
+                category: 'recordatorio_pago',
+                read: false,
+                createdAt: now,
+              });
+              remindersSent += 1;
+            }
+          }
+        }
+      }
+
+      if (overdueUnpaid.length === 0) {
+        if (profile && profile.gymAccessStatus === 'en_pausa') {
+          await adminDb.collection('credit_profiles').doc(uid).update({
+            gymAccessStatus: 'al_dia',
+            lastReviewedAt: now,
+          });
+        }
+        continue;
+      }
+
+      // Payment in review OR approved active agreement stops the ladder
+      if (pausedByReview || pausedByAgreement) {
+        customerResults.push({
+          customerId: uid,
+          stage: pausedByReview ? 'pausa_revision' : 'pausa_acuerdo',
+          overdueDays: Math.max(1, Math.round((todayUtcMs - Date.parse(`${overdueUnpaid[0].dueDate.slice(0, 10)}T00:00:00Z`)) / 86400000)),
+          paused: true,
+        });
+        continue;
+      }
+
+      // Count from the OLDEST overdue installment
+      const oldestDue = String(overdueUnpaid[0].dueDate).slice(0, 10);
+      const overdueDays = Math.max(1, Math.round((todayUtcMs - Date.parse(`${oldestDue}T00:00:00Z`)) / 86400000));
+      const cycleKey = oldestDue;
+
+      // Mark overdue installments & apply unique $1 fixed fee at Day >= 3 (substitutes percentage mora; never stacked)
+      for (const inst of overdueUnpaid) {
+        const instDue = String(inst.dueDate).slice(0, 10);
+        const instOverdueDays = Math.max(1, Math.round((todayUtcMs - Date.parse(`${instDue}T00:00:00Z`)) / 86400000));
+        const patch = { updatedAt: now };
+        let changed = false;
+        if (inst.status === 'pendiente') {
+          patch.status = 'vencida';
+          markedOverdue += 1;
+          changed = true;
+        }
+        if (
+          instOverdueDays >= cfg.dayFixedFeeAndGymPause &&
+          cfg.fixedLateFeeUsdCents > 0 &&
+          !inst.fixedLateFeeApplied &&
+          !inst.fixedLateFeeWaived
+        ) {
+          patch.lateFeeCents = cfg.fixedLateFeeUsdCents;
+          patch.fixedLateFeeApplied = true;
+          patch.remainingUsdCents = Math.round(Number(inst.remainingUsdCents || 0)) + cfg.fixedLateFeeUsdCents;
+          fixedFeesApplied += 1;
+          changed = true;
+          await adminDb.collection('compliance_events').doc().set({
+            customerId: uid,
+            installmentId: inst.id,
+            type: 'DAY_3_FIXED_FEE',
+            description: `Cargo fijo único de $${(cfg.fixedLateFeeUsdCents / 100).toFixed(2)} aplicado a cuota vencida (sustituye mora porcentual).`,
+            actorUid,
+            createdAt: now,
+          });
+        }
+        if (changed) {
+          await adminDb.collection('credit_installments').doc(inst.id).update(patch);
+        }
+      }
+
+      if (!profile) continue;
+
+      const applied = { ...(profile.complianceMilestonesApplied || {}) };
+      const profPatch = { lastReviewedAt: now };
+      let profChanged = false;
+      let stage = 'dia_1_bloqueo';
+
+      // Day 1: Block new credit & bonus (enforced via overdue check + log once)
+      const day1Key = `${cycleKey}:day1_block`;
+      if (overdueDays >= cfg.dayBlockNewCreditAndBonus && !applied[day1Key]) {
+        applied[day1Key] = now;
+        profPatch.complianceMilestonesApplied = applied;
+        profChanged = true;
+        await adminDb.collection('compliance_events').doc().set({
+          customerId: uid,
+          type: 'DAY_1_BLOCK_CREDIT_BONUS',
+          description: `Día ${overdueDays}: sin crédito nuevo ni uso de bono hasta regularizar.`,
+          actorUid,
+          createdAt: now,
+        });
+      }
+
+      // Day 3: Gym access "En pausa"
+      if (overdueDays >= cfg.dayFixedFeeAndGymPause) {
+        stage = 'dia_3_cargo_y_pausa';
+        if (profile.gymAccessStatus !== 'en_pausa') {
+          profPatch.gymAccessStatus = 'en_pausa';
+          profChanged = true;
+          await adminDb.collection('compliance_events').doc().set({
+            customerId: uid,
+            type: 'DAY_3_GYM_PAUSED',
+            description: `Día ${overdueDays}: acceso al gimnasio puesto "En pausa".`,
+            actorUid,
+            createdAt: now,
+          });
+        }
+      }
+
+      // Day 7: Lose 20% of points (once per cycle)
+      const day7Key = `${cycleKey}:day7_points`;
+      if (overdueDays >= cfg.dayPointsPenalty) {
+        stage = 'dia_7_puntos';
+        if (!applied[day7Key]) {
+          applied[day7Key] = now;
+          profPatch.complianceMilestonesApplied = applied;
+          const curPts = Number(profile.points || 0);
+          const loss = curPts > 0 ? Math.max(1, Math.round((curPts * cfg.pointsPenaltyPercent) / 100)) : 0;
+          if (loss > 0) {
+            profPatch.points = Math.max(0, curPts - loss);
+            profPatch.pointsHistory = [
+              ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-19) : []),
+              { delta: -loss, reason: `Atraso día ${cfg.dayPointsPenalty} (-${cfg.pointsPenaltyPercent}% puntos)`, createdAt: now },
+            ];
+            pointsPenalized += 1;
+          }
+          profChanged = true;
+          await adminDb.collection('compliance_events').doc().set({
+            customerId: uid,
+            type: 'DAY_7_POINTS_PENALTY',
+            description: `Día ${overdueDays}: descuento de ${cfg.pointsPenaltyPercent}% de puntos (-${loss} pts).`,
+            actorUid,
+            createdAt: now,
+          });
+        }
+      }
+
+      // Day 21: Downgrade 1 tier (once per cycle)
+      const day21Key = `${cycleKey}:day21_tier`;
+      if (overdueDays >= cfg.dayTierDowngrade) {
+        stage = 'dia_21_baja_nivel';
+        if (!applied[day21Key]) {
+          applied[day21Key] = now;
+          profPatch.complianceMilestonesApplied = applied;
+          const nextTier = downgradeTierServer(profile.tierId || 'bronce');
+          if (nextTier !== profile.tierId) {
+            profPatch.tierId = nextTier;
+            tiersDowngraded += 1;
+          }
+          profChanged = true;
+          await adminDb.collection('compliance_events').doc().set({
+            customerId: uid,
+            type: 'DAY_21_TIER_DOWNGRADE',
+            description: `Día ${overdueDays}: nivel ajustado de ${String(profile.tierId || 'bronce').toUpperCase()} a ${nextTier.toUpperCase()}.`,
+            actorUid,
+            createdAt: now,
+          });
+        }
+      }
+
+      // Day 30: Formal written notice + suspend credit
+      const day30Key = `${cycleKey}:day30_notice`;
+      if (overdueDays >= cfg.dayFormalNoticeAndSuspend) {
+        stage = 'dia_30_aviso_suspension';
+        if (profile.status !== 'suspendido') {
+          profPatch.status = 'suspendido';
+          profChanged = true;
+        }
+        if (!applied[day30Key]) {
+          applied[day30Key] = now;
+          profPatch.complianceMilestonesApplied = applied;
+          profChanged = true;
+          formalNoticesSent += 1;
+          await adminDb.collection('notifications').doc(`FORMAL_${uid}_${cycleKey}`).set({
+            recipientUid: uid,
+            title: 'Aviso formal por escrito · Crédito suspendido',
+            body: `Tu cuenta acumula ${overdueDays} días de atraso desde el ${oldestDue}. Tu línea de crédito queda suspendida hasta regularizar o aprobar un acuerdo de pago.`,
+            category: 'aviso_formal',
+            read: false,
+            createdAt: now,
+          });
+          await adminDb.collection('compliance_events').doc().set({
+            customerId: uid,
+            type: 'DAY_30_FORMAL_NOTICE_SUSPEND',
+            description: `Día ${overdueDays}: aviso formal emitido por escrito y crédito suspendido.`,
+            actorUid,
+            createdAt: now,
+          });
+        }
+      }
+
+      // Day 60: Cash only + Owner review (NEVER sends legal notices automatically)
+      const day60Key = `${cycleKey}:day60_review`;
+      if (overdueDays >= cfg.dayCashOnlyAndOwnerReview) {
+        stage = 'dia_60_solo_contado';
+        if (!profile.cashOnly || !profile.ownerReviewRequired) {
+          profPatch.cashOnly = true;
+          profPatch.ownerReviewRequired = true;
+          profChanged = true;
+        }
+        if (!applied[day60Key]) {
+          applied[day60Key] = now;
+          profPatch.complianceMilestonesApplied = applied;
+          profChanged = true;
+          ownerReviewsFlagged += 1;
+          await adminDb.collection('compliance_events').doc().set({
+            customerId: uid,
+            type: 'DAY_60_CASH_ONLY_OWNER_REVIEW',
+            description: `Día ${overdueDays}: modalidad solo contado activada y caso asignado a revisión manual del dueño (sin envío legal automático).`,
+            autoLegalSent: false,
+            actorUid,
+            createdAt: now,
+          });
+        }
+      }
+
+      if (profChanged) {
+        await adminDb.collection('credit_profiles').doc(uid).update(profPatch);
+      }
+
+      customerResults.push({
+        customerId: uid,
+        stage,
+        overdueDays,
+        oldestDue,
+        paused: false,
+        autoLegalSent: false,
+      });
+    }
+
+    return {
+      date: todayIso,
+      markedOverdue,
+      fixedFeesApplied,
+      remindersSent,
+      pointsPenalized,
+      tiersDowngraded,
+      formalNoticesSent,
+      ownerReviewsFlagged,
+      agreementsBreached,
+      autoLegalSent: false,
+      customers: customerResults,
+    };
+  }
+
+  router.get('/compliance/config', async (_req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const config = await getComplianceConfig(adminDb);
+      res.json({ config });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error leyendo configuración de cumplimiento.' });
+    }
+  });
+
+  router.put('/compliance/config', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede editar los parámetros de cumplimiento.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const now = new Date().toISOString();
+      const current = await getComplianceConfig(adminDb);
+      const body = req.body || {};
+      const nextCfg = {
+        reminderDaysBefore:
+          Array.isArray(body.reminderDaysBefore) && body.reminderDaysBefore.length > 0
+            ? body.reminderDaysBefore.map((n) => Math.max(0, Math.round(Number(n))))
+            : current.reminderDaysBefore,
+        dayBlockNewCreditAndBonus: Math.max(1, Math.round(Number(body.dayBlockNewCreditAndBonus ?? current.dayBlockNewCreditAndBonus))),
+        dayFixedFeeAndGymPause: Math.max(1, Math.round(Number(body.dayFixedFeeAndGymPause ?? current.dayFixedFeeAndGymPause))),
+        fixedLateFeeUsdCents: Math.max(0, Math.round(Number(body.fixedLateFeeUsdCents ?? current.fixedLateFeeUsdCents))),
+        dayPointsPenalty: Math.max(1, Math.round(Number(body.dayPointsPenalty ?? current.dayPointsPenalty))),
+        pointsPenaltyPercent: Math.min(100, Math.max(0, Math.round(Number(body.pointsPenaltyPercent ?? current.pointsPenaltyPercent)))),
+        dayTierDowngrade: Math.max(1, Math.round(Number(body.dayTierDowngrade ?? current.dayTierDowngrade))),
+        dayFormalNoticeAndSuspend: Math.max(1, Math.round(Number(body.dayFormalNoticeAndSuspend ?? current.dayFormalNoticeAndSuspend))),
+        dayCashOnlyAndOwnerReview: Math.max(1, Math.round(Number(body.dayCashOnlyAndOwnerReview ?? current.dayCashOnlyAndOwnerReview))),
+        bronzeRequiresFirstInstallmentUpfront:
+          typeof body.bronzeRequiresFirstInstallmentUpfront === 'boolean'
+            ? body.bronzeRequiresFirstInstallmentUpfront
+            : current.bronzeRequiresFirstInstallmentUpfront,
+        bronzeMaxActiveCredits: Math.max(1, Math.round(Number(body.bronzeMaxActiveCredits ?? current.bronzeMaxActiveCredits))),
+        updatedBy: req.albaAuth.uid,
+        updatedAt: now,
+      };
+      await adminDb.collection('gym_credit_config').doc('compliance').set(nextCfg);
+      await adminDb.collection('audit_logs').doc().set({
+        actorUid: req.albaAuth.uid,
+        actorEmail: req.albaAuth.email,
+        action: 'UPDATE_COMPLIANCE_CONFIG',
+        targetId: 'compliance',
+        details: `Cargo fijo $${(nextCfg.fixedLateFeeUsdCents / 100).toFixed(2)} (día ${nextCfg.dayFixedFeeAndGymPause}), -${nextCfg.pointsPenaltyPercent}% pts (día ${nextCfg.dayPointsPenalty}), baja nivel (día ${nextCfg.dayTierDowngrade}), aviso (día ${nextCfg.dayFormalNoticeAndSuspend}), revisión (día ${nextCfg.dayCashOnlyAndOwnerReview}).`,
+        createdAt: now,
+      });
+      res.json({ config: nextCfg });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error guardando configuración.' });
+    }
+  });
+
+  router.post('/compliance/evaluate', async (req, res) => {
+    const cronSecret = process.env.ALBA_CRON_SECRET || '';
+    const hasSecret = Boolean(cronSecret && req.headers['x-cron-secret'] === cronSecret);
+    if (!hasSecret && req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede ejecutar la evaluación de cumplimiento.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const todayIso = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.todayIso || ''))
+        ? String(req.body.todayIso)
+        : caracasTodayIso();
+      const result = await runComplianceLadderEvaluation(adminDb, todayIso, req.albaAuth.uid);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error evaluando escalera de cumplimiento.' });
+    }
+  });
+
+  // Client proposes a Payment Agreement ("Acuerdo de pago")
+  router.post('/compliance/agreements', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const { promisedDate, proposedAmountUsdCents, note = '' } = req.body || {};
+      const customerId = req.albaAuth.role === 'owner' && req.body?.customerId ? String(req.body.customerId) : req.albaAuth.uid;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(promisedDate || ''))) {
+        res.status(400).json({ error: 'Indica una fecha válida para el acuerdo de pago (YYYY-MM-DD).' });
+        return;
+      }
+      const userSnap = await adminDb.collection('users').doc(customerId).get();
+      const customerName = userSnap.exists ? userSnap.data().fullName || req.albaAuth.email : req.albaAuth.email;
+      const now = new Date().toISOString();
+      const ref = adminDb.collection('payment_agreements').doc();
+      const status = req.albaAuth.role === 'owner' ? 'aprobado' : 'pendiente';
+      const docData = {
+        id: ref.id,
+        customerId,
+        customerName,
+        promisedDate: String(promisedDate).slice(0, 10),
+        proposedAmountUsdCents: Math.max(0, Math.round(Number(proposedAmountUsdCents || 0))),
+        note: String(note || '').trim().slice(0, 300),
+        status,
+        ...(status === 'aprobado' ? { reviewedBy: req.albaAuth.uid, reviewedAt: now } : {}),
+        createdBy: req.albaAuth.uid,
+        createdAt: now,
+      };
+      await ref.set(docData);
+      await adminDb.collection('compliance_events').doc().set({
+        customerId,
+        type: status === 'aprobado' ? 'AGREEMENT_APPROVED' : 'AGREEMENT_PROPOSED',
+        description:
+          status === 'aprobado'
+            ? `Acuerdo de pago creado y aprobado hasta ${docData.promisedDate}. Recordatorios pausados.`
+            : `Cliente propuso acuerdo de pago para el ${docData.promisedDate}.`,
+        actorUid: req.albaAuth.uid,
+        createdAt: now,
+      });
+      res.status(201).json(docData);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error registrando acuerdo de pago.' });
+    }
+  });
+
+  // Owner approves or rejects a Payment Agreement
+  router.post('/compliance/agreements/:agreementId/review', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede aprobar o rechazar acuerdos de pago.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { agreementId } = req.params;
+      const { decision, reason = '' } = req.body || {};
+      if (decision !== 'aprobado' && decision !== 'rechazado') {
+        res.status(400).json({ error: 'Decisión inválida (aprobado o rechazado).' });
+        return;
+      }
+      const ref = adminDb.collection('payment_agreements').doc(agreementId);
+      const snap = await ref.get();
+      if (!snap.exists) {
+        res.status(404).json({ error: 'Acuerdo de pago no encontrado.' });
+        return;
+      }
+      const ag = snap.data();
+      const now = new Date().toISOString();
+      await ref.update({
+        status: decision,
+        reviewReason: String(reason || '').trim().slice(0, 240),
+        reviewedBy: req.albaAuth.uid,
+        reviewedAt: now,
+      });
+      if (decision === 'aprobado') {
+        const profRef = adminDb.collection('credit_profiles').doc(ag.customerId);
+        const profSnap = await profRef.get();
+        if (profSnap.exists) {
+          await profRef.update({ gymAccessStatus: 'al_dia', lastReviewedAt: now });
+        }
+      }
+      await adminDb.collection('notifications').doc().set({
+        recipientUid: ag.customerId,
+        title: decision === 'aprobado' ? 'Acuerdo de pago aprobado' : 'Acuerdo de pago rechazado',
+        body:
+          decision === 'aprobado'
+            ? `Tu acuerdo de pago hasta el ${ag.promisedDate} fue aprobado. Tus recordatorios quedan pausados hasta esa fecha.`
+            : `Tu propuesta de acuerdo no fue aprobada.${reason ? ` Motivo: ${String(reason).trim()}` : ''}`,
+        category: 'acuerdo_pago',
+        read: false,
+        createdAt: now,
+      });
+      await adminDb.collection('compliance_events').doc().set({
+        customerId: ag.customerId,
+        type: decision === 'aprobado' ? 'AGREEMENT_APPROVED' : 'AGREEMENT_REJECTED',
+        description:
+          decision === 'aprobado'
+            ? `Acuerdo de pago aprobado hasta ${ag.promisedDate}. Recordatorios y escalera pausados.`
+            : `Acuerdo de pago rechazado. ${String(reason || '').trim()}`,
+        actorUid: req.albaAuth.uid,
+        createdAt: now,
+      });
+      await adminDb.collection('audit_logs').doc().set({
+        actorUid: req.albaAuth.uid,
+        actorEmail: req.albaAuth.email,
+        action: 'REVIEW_PAYMENT_AGREEMENT',
+        targetId: agreementId,
+        details: `Acuerdo ${decision} (${ag.customerName}, fecha ${ag.promisedDate}).`,
+        createdAt: now,
+      });
+      res.json({ ok: true, id: agreementId, status: decision });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error revisando acuerdo.' });
+    }
+  });
+
+  // Owner Waive ("Eximir" with mandatory reason)
+  router.post('/compliance/waive', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede eximir cargos o reactivar acceso manualmente.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { customerId, reason, restoreCredit = true } = req.body || {};
+      if (!customerId || !reason || String(reason).trim().length < 4) {
+        res.status(400).json({ error: 'Debes indicar cliente y un motivo claro para eximir.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      const trimmedReason = String(reason).trim().slice(0, 260);
+      const instSnap = await adminDb.collection('credit_installments').get();
+      let waivedFeeCentsTotal = 0;
+      let waivedCount = 0;
+
+      for (const d of instSnap.docs) {
+        const inst = d.data();
+        if (inst.customerId !== customerId || inst.status === 'pagada') continue;
+        const fee = Math.round(Number(inst.lateFeeCents || 0));
+        if (fee > 0 || inst.fixedLateFeeApplied) {
+          const nextRem = Math.max(0, Math.round(Number(inst.remainingUsdCents || 0)) - fee);
+          await adminDb.collection('credit_installments').doc(d.id).update({
+            lateFeeCents: 0,
+            fixedLateFeeApplied: false,
+            fixedLateFeeWaived: true,
+            fixedLateFeeWaivedReason: trimmedReason,
+            remainingUsdCents: nextRem,
+            updatedAt: now,
+          });
+          waivedFeeCentsTotal += fee;
+          waivedCount += 1;
+        }
+      }
+
+      const profRef = adminDb.collection('credit_profiles').doc(customerId);
+      const profSnap = await profRef.get();
+      if (profSnap.exists) {
+        const patch = {
+          gymAccessStatus: 'al_dia',
+          ownerReviewRequired: false,
+          lastReviewedAt: now,
+          reviewReason: `Eximido: ${trimmedReason}`,
+        };
+        if (restoreCredit) {
+          patch.status = 'activo';
+          patch.cashOnly = false;
+        }
+        await profRef.update(patch);
+      }
+
+      await adminDb.collection('compliance_events').doc().set({
+        customerId,
+        type: 'OWNER_WAIVE',
+        description: `Eximido por el dueño (${waivedCount} cuota(s), -$${(waivedFeeCentsTotal / 100).toFixed(2)} cargos). Motivo: ${trimmedReason}`,
+        actorUid: req.albaAuth.uid,
+        createdAt: now,
+      });
+      await adminDb.collection('audit_logs').doc().set({
+        actorUid: req.albaAuth.uid,
+        actorEmail: req.albaAuth.email,
+        action: 'COMPLIANCE_WAIVE',
+        targetId: customerId,
+        details: `Eximido: $${(waivedFeeCentsTotal / 100).toFixed(2)} en cargos, acceso reactivado. Motivo: ${trimmedReason}`,
+        createdAt: now,
+      });
+      await adminDb.collection('notifications').doc().set({
+        recipientUid: customerId,
+        title: 'Exención aplicada en tu cuenta',
+        body: `Administración aplicó una exención y reactivó tu acceso al gimnasio. Motivo: ${trimmedReason}`,
+        category: 'exencion',
+        read: false,
+        createdAt: now,
+      });
+
+      res.json({ ok: true, customerId, waivedFeeCentsTotal, waivedCount, gymAccessStatus: 'al_dia' });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error aplicando exención.' });
+    }
+  });
+
+  // Cashier "Verificar entrada" — privacy-safe: returns ONLY green/red access status, NEVER debt amounts
+  router.get('/compliance/access-check', async (req, res) => {
+    if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
+      res.status(403).json({ error: 'Solo personal autorizado puede verificar entradas.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const todayIso = caracasTodayIso();
+      const cfg = await getComplianceConfig(adminDb);
+
+      const [usersSnap, profSnap, instSnap, repSnap, agSnap] = await Promise.all([
+        adminDb.collection('users').get(),
+        adminDb.collection('credit_profiles').get(),
+        adminDb.collection('credit_installments').get(),
+        adminDb.collection('payment_reports').get(),
+        adminDb.collection('payment_agreements').get(),
+      ]);
+
+      const profByUid = new Map(profSnap.docs.map((d) => [d.id, d.data()]));
+      const reviewUids = new Set(
+        repSnap.docs
+          .map((d) => d.data())
+          .filter((r) => (r.status === 'IN_REVIEW' || r.status === 'PENDING') && r.customerId)
+          .map((r) => r.customerId)
+      );
+      const activeAgreementUids = new Set(
+        agSnap.docs
+          .map((d) => d.data())
+          .filter((a) => a.status === 'aprobado' && todayIso <= String(a.promisedDate || '').slice(0, 10))
+          .map((a) => a.customerId)
+      );
+
+      const oldestOverdueByUid = new Map();
+      const todayMs = Date.parse(`${todayIso}T00:00:00Z`);
+      for (const d of instSnap.docs) {
+        const inst = d.data();
+        if (inst.status === 'pagada' || Number(inst.remainingUsdCents || 0) <= 0) continue;
+        const due = String(inst.dueDate || '').slice(0, 10);
+        if (due < todayIso) {
+          const days = Math.round((todayMs - Date.parse(`${due}T00:00:00Z`)) / 86400000);
+          const prev = oldestOverdueByUid.get(inst.customerId) || 0;
+          if (days > prev) oldestOverdueByUid.set(inst.customerId, days);
+        }
+      }
+
+      const results = [];
+      for (const d of usersSnap.docs) {
+        const u = d.data();
+        if (u.role && u.role !== 'client') continue;
+        const name = String(u.fullName || u.email || 'Cliente');
+        const idNum = String(u.idNumber || '');
+        if (q && !name.toLowerCase().includes(q) && !idNum.toLowerCase().includes(q)) continue;
+
+        const prof = profByUid.get(d.id);
+        const maxOverdue = oldestOverdueByUid.get(d.id) || 0;
+        const pausedByFlag = prof?.gymAccessStatus === 'en_pausa';
+        const pausedByDays = maxOverdue >= cfg.dayFixedFeeAndGymPause && !reviewUids.has(d.id) && !activeAgreementUids.has(d.id);
+        const gymAccessStatus = pausedByFlag || pausedByDays ? 'en_pausa' : 'al_dia';
+
+        // STRICT PRIVACY: NEVER return debt amounts, balances, or financial details here
+        results.push({
+          uid: d.id,
+          fullName: name,
+          idNumber: idNum,
+          gymAccessStatus,
+        });
+      }
+
+      results.sort((a, b) => a.fullName.localeCompare(b.fullName));
+      res.json({ results: results.slice(0, 40) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error verificando entrada.' });
+    }
+  });
+
+  // Owner Downloadable Case Dossier ("Expediente descargable")
+  router.get('/compliance/dossier/:customerId', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede descargar expedientes.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { customerId } = req.params;
+      const [userSnap, profSnap, contractsSnap, instSnap, repSnap, agSnap, evSnap] = await Promise.all([
+        adminDb.collection('users').doc(customerId).get(),
+        adminDb.collection('credit_profiles').doc(customerId).get(),
+        adminDb.collection('credit_contracts').get(),
+        adminDb.collection('credit_installments').get(),
+        adminDb.collection('payment_reports').get(),
+        adminDb.collection('payment_agreements').get(),
+        adminDb.collection('compliance_events').get(),
+      ]);
+
+      const contracts = contractsSnap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((c) => c.customerId === customerId);
+      const installments = instSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .filter((i) => i.customerId === customerId)
+        .sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
+      const paymentReports = repSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .filter((r) => r.customerId === customerId)
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      const agreements = agSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .filter((a) => a.customerId === customerId)
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      const complianceEvents = evSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .filter((e) => e.customerId === customerId)
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+
+      res.json({
+        generatedAt: new Date().toISOString(),
+        customer: userSnap.exists ? { uid: customerId, ...userSnap.data() } : { uid: customerId },
+        profile: profSnap.exists ? profSnap.data() : null,
+        contracts,
+        installments,
+        paymentReports,
+        agreements,
+        complianceEvents,
+        note: 'Documento interno para revisión del dueño. Alba Finance nunca envía avisos legales automáticamente ni publica deudores.',
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error generando expediente.' });
     }
   });
 

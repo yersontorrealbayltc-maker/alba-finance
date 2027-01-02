@@ -1000,5 +1000,16 @@ service cloud.firestore {
       allow get, list: if isOwner();
       allow write: if false;
     }
+
+    match /payment_agreements/{agreementId} {
+      allow get: if isOwner() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
+      allow list: if isOwner() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow write: if false;
+    }
+
+    match /compliance_events/{eventId} {
+      allow get, list: if isOwner();
+      allow write: if false;
+    }
   }
 }

@@ -3,6 +3,7 @@ import { Navigate } from 'react-router-dom';
 import { addDoc, collection, doc, onSnapshot, query, where } from 'firebase/firestore';
 import {
   Activity,
+  AlertTriangle,
   Award,
   Banknote,
   Calculator,
@@ -10,6 +11,8 @@ import {
   CreditCard,
   Download,
   FileText,
+  Flame,
+  Handshake,
   Home,
   Plus,
   Receipt,
@@ -49,6 +52,12 @@ import {
   getEffectiveBonusBalanceCents,
   getPlatinumRefillProgress,
 } from '../../shared/albaCredit/levelsEngine';
+import {
+  DEFAULT_COMPLIANCE_CONFIG,
+  evaluateCustomerCompliance,
+  type ComplianceConfig,
+  type PaymentAgreementRecord,
+} from '../../shared/albaCredit/complianceEngine';
 import { Badge, Button, Card, DateRange, EmptyState, HelpTerm, Input, Skeleton, Stepper, Tabs } from '../components/ui/Primitives';
 import { BottomNav, BottomSheet, CoachMark, Modal } from '../components/ui/Overlays';
 import { useToast } from '../components/ui/ToastProvider';
@@ -161,6 +170,14 @@ export const ClientCreditHub: React.FC = () => {
   const [levelUpTier, setLevelUpTier] = useState<string | null>(null);
   const [animatedSimTotal, setAnimatedSimTotal] = useState<number>(0);
 
+  // Compliance & Payment Agreements state
+  const [agreements, setAgreements] = useState<PaymentAgreementRecord[]>([]);
+  const [complianceCfg, setComplianceCfg] = useState<ComplianceConfig>(DEFAULT_COMPLIANCE_CONFIG);
+  const [agreementSheetOpen, setAgreementSheetOpen] = useState(false);
+  const [agreementDate, setAgreementDate] = useState(() => addDaysIso(todayIsoDate(), 5));
+  const [agreementNote, setAgreementNote] = useState('');
+  const [agreementSaving, setAgreementSaving] = useState(false);
+
   const uid = firebaseUser?.uid || null;
   const hasProfile = Boolean(profile);
 
@@ -173,6 +190,10 @@ export const ClientCreditHub: React.FC = () => {
     albaCreditApi
       .getBonusBudgetStatus()
       .then((b) => setBonusBudget({ remainingBudgetCents: b.remainingBudgetCents, budgetExhausted: b.budgetExhausted }))
+      .catch(() => {});
+    albaCreditApi
+      .getComplianceConfig()
+      .then((res) => setComplianceCfg(res.config))
       .catch(() => {});
   }, [uid, loading]);
 
@@ -229,6 +250,13 @@ export const ClientCreditHub: React.FC = () => {
         setBankAccounts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BankAccountConfig, 'id'>) })));
       }, () => {})
     );
+    unsubs.push(
+      onSnapshot(query(collection(db, 'payment_agreements'), where('customerId', '==', uid)), (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PaymentAgreementRecord, 'id'>) }));
+        list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        setAgreements(list);
+      }, () => {})
+    );
 
     albaCreditApi
       .getLatestBcvQuote()
@@ -251,6 +279,7 @@ export const ClientCreditHub: React.FC = () => {
       setInstallments([]);
       setReports([]);
       setCreditRequests([]);
+      setAgreements([]);
     };
   }, [uid, hasProfile, effectiveRole, loading]);
 
@@ -518,6 +547,7 @@ export const ClientCreditHub: React.FC = () => {
         dueDates: activeSimDates,
         estimatedTotalUsdCents: simPreview.totalFinancedCents,
         bonusReservedCents: effectiveSimBonusCents,
+        contractAccepted: simAcceptedTerms,
       });
       setSimOpen(false);
       setSimStep(0);
@@ -608,6 +638,48 @@ export const ClientCreditHub: React.FC = () => {
   const activeContracts = contracts.filter((c) => c.status !== 'saldado');
   const finishedContracts = contracts.filter((c) => c.status === 'saldado');
 
+  const complianceEval = useMemo(
+    () =>
+      evaluateCustomerCompliance({
+        customerId: uid || 'client',
+        tierId: activeTierRule.tierId,
+        points: creditProfile?.points ?? 0,
+        cashOnly: Boolean(creditProfile?.cashOnly),
+        installments,
+        pendingReviewReports: reports.filter((r) => r.status === 'IN_REVIEW' || r.status === 'PENDING'),
+        agreements,
+        appliedMilestones: creditProfile?.complianceMilestonesApplied,
+        todayIso: todayIsoDate(),
+        config: complianceCfg,
+      }),
+    [uid, activeTierRule.tierId, creditProfile, installments, reports, agreements, complianceCfg]
+  );
+
+  const onTimeStreak = Math.max(0, Number(creditProfile?.onTimeStreak ?? creditProfile?.punctualPayments ?? 0));
+
+  const handleProposeAgreement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!agreementDate) {
+      toast.warning('Elige una fecha para tu acuerdo de pago.');
+      return;
+    }
+    setAgreementSaving(true);
+    try {
+      await albaCreditApi.proposePaymentAgreement({
+        promisedDate: agreementDate,
+        proposedAmountUsdCents: complianceEval.overdueDebtUsdCents,
+        note: agreementNote.trim(),
+      });
+      setAgreementSheetOpen(false);
+      setAgreementNote('');
+      toast.success('Acuerdo enviado', 'Cuando administración lo apruebe, se pausarán los recordatorios hasta la fecha acordada.');
+    } catch (err) {
+      toast.error('No se pudo enviar el acuerdo', err instanceof Error ? err.message : '');
+    } finally {
+      setAgreementSaving(false);
+    }
+  };
+
   const bottomItems = [
     { id: 'inicio' as const, label: 'Inicio', icon: Home },
     { id: 'credito' as const, label: 'Crédito', icon: CreditCard },
@@ -621,7 +693,13 @@ export const ClientCreditHub: React.FC = () => {
       {/* Desktop Tabs */}
       <div className="hidden items-center justify-between gap-3 md:flex">
         <div>
-          <Badge tone="info">Nivel {activeTierRule.label}</Badge>
+          <div className="flex items-center gap-2">
+            <Badge tone="info">Nivel {activeTierRule.label}</Badge>
+            <Badge tone={onTimeStreak > 0 ? 'success' : 'neutral'}>
+              <Flame className="mr-1 inline h-3 w-3 text-orange-400" />
+              Racha: {onTimeStreak} puntual{onTimeStreak === 1 ? '' : 'es'}
+            </Badge>
+          </div>
           <h1 className="mt-1 text-2xl font-extrabold text-white">Hola, {profile.fullName.split(' ')[0]}</h1>
         </div>
         <Tabs
@@ -634,13 +712,89 @@ export const ClientCreditHub: React.FC = () => {
       {/* TAB 1: INICIO (Rule 1B-G order: 1 Próximo pago, 2 🎁 Bono, 3 Simular/Estado, 4 Créditos, 5 Puntos) */}
       {tab === 'inicio' && (
         <div className="animate-alba-tab space-y-4">
-          <div className="flex items-center justify-between md:hidden">
+          <div className="flex items-center justify-between gap-2 md:hidden">
             <div>
               <h1 className="text-xl font-extrabold text-white">Hola, {profile.fullName.split(' ')[0]}</h1>
-              <p className="text-xs text-[#94a3b8]">Tu cuenta Alba Credit</p>
+              <p className="flex items-center gap-1.5 text-xs text-[#94a3b8]">
+                <span>Tu cuenta Alba Credit</span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-bold text-emerald-300">
+                  <Flame className="h-3 w-3 text-orange-400" />
+                  Racha: {onTimeStreak}
+                </span>
+              </p>
             </div>
             <Badge tone="info">Nivel {activeTierRule.label}</Badge>
           </div>
+
+          {/* Compliance Alert Banner (Red when overdue, Amber when paused by payment review, Emerald when approved agreement) */}
+          {complianceEval.overdueDays > 0 && !complianceEval.pausedByReview && !complianceEval.pausedByAgreement && (
+            <Card className="space-y-3 rounded-[16px] border-rose-500/50 bg-rose-500/15 p-4 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
+                  <div>
+                    <p className="text-xs font-extrabold uppercase tracking-wide text-rose-200">
+                      Atraso de {complianceEval.overdueDays} día{complianceEval.overdueDays === 1 ? '' : 's'}
+                    </p>
+                    <p className="mt-0.5 text-xl font-extrabold text-white tabular-nums">
+                      Deuda vencida: {formatUsdCents(complianceEval.overdueDebtUsdCents)}
+                    </p>
+                  </div>
+                </div>
+                <Badge tone="danger">
+                  {complianceEval.gymAccessStatus === 'en_pausa' ? 'Gym en pausa' : 'Atención'}
+                </Badge>
+              </div>
+              <div className="space-y-1 rounded-xl border border-rose-500/30 bg-[#090b10]/70 p-3 text-rose-100">
+                <p>
+                  <strong>Qué aplica hoy:</strong> {complianceEval.currentConsequence}
+                </p>
+                {complianceEval.nextConsequence && complianceEval.daysUntilNextConsequence !== null && (
+                  <p className="text-rose-200/90">
+                    <strong>En {complianceEval.daysUntilNextConsequence} día{complianceEval.daysUntilNextConsequence === 1 ? '' : 's'}:</strong>{' '}
+                    {complianceEval.nextConsequence}.
+                  </p>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <Button
+                  variant="primary"
+                  onClick={() => openPayWith(complianceEval.overdueInstallmentIds)}
+                  className="min-h-[48px] w-full rounded-[14px]"
+                >
+                  Pagar ahora
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={() => setAgreementSheetOpen(true)}
+                  className="min-h-[48px] w-full rounded-[14px]"
+                >
+                  <Handshake className="h-4 w-4 text-orange-400" />
+                  <span>Proponer acuerdo</span>
+                </Button>
+              </div>
+            </Card>
+          )}
+
+          {complianceEval.pausedByReview && complianceEval.overdueDays > 0 && (
+            <Card className="rounded-[16px] border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-100">
+              <p className="font-extrabold">Pago en revisión · Escalera detenida</p>
+              <p className="mt-0.5 text-amber-200/90">
+                Recibimos tu reporte de pago. Mientras lo verificamos no se aplican cargos ni pausas adicionales.
+              </p>
+            </Card>
+          )}
+
+          {complianceEval.pausedByAgreement && complianceEval.activeAgreement && (
+            <Card className="rounded-[16px] border-emerald-500/40 bg-emerald-500/10 p-3.5 text-xs text-emerald-100">
+              <p className="font-extrabold">
+                Acuerdo de pago aprobado hasta el {formatShortDate(complianceEval.activeAgreement.promisedDate)}
+              </p>
+              <p className="mt-0.5 text-emerald-200/90">
+                Los recordatorios y la escalera están pausados hasta esa fecha. Al pagar recuperarás tu estado al día.
+              </p>
+            </Card>
+          )}
 
           {/* 1. Próximo pago (Single Primary Orange CTA) */}
           <Card className="border-orange-500/35 bg-orange-500/10">
@@ -1576,6 +1730,26 @@ export const ClientCreditHub: React.FC = () => {
                 ))}
               </div>
 
+              <div className="space-y-1.5 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3 text-[11px] text-[#94a3b8]">
+                <p className="font-extrabold text-white">Reglas de cumplimiento y cobranza</p>
+                {activeTierRule.tierId === 'bronce' && (
+                  <p className="text-orange-300">
+                    • <strong>Nivel Bronce:</strong> pagas la 1.ª cuota al inscribirte y puedes tener 1 crédito activo a la vez.
+                  </p>
+                )}
+                <p>• Recordatorios 3 y 1 días antes y el día del vencimiento.</p>
+                <p>• Día {complianceCfg.dayBlockNewCreditAndBonus} de atraso: sin crédito nuevo ni uso de bono.</p>
+                <p>
+                  • Día {complianceCfg.dayFixedFeeAndGymPause}: cargo fijo único de {formatUsdCents(complianceCfg.fixedLateFeeUsdCents)} por cuota y acceso al gym en pausa (se reactiva al instante al ponerte al día).
+                </p>
+                <p>
+                  • Día {complianceCfg.dayPointsPenalty}: -{complianceCfg.pointsPenaltyPercent}% puntos · Día {complianceCfg.dayTierDowngrade}: baja 1 nivel · Día {complianceCfg.dayFormalNoticeAndSuspend}: aviso formal y suspensión · Día {complianceCfg.dayCashOnlyAndOwnerReview}: solo contado.
+                </p>
+                <p className="text-emerald-300/90">
+                  • Si reportas un pago (“En revisión”) o acuerdas una fecha de pago aprobada, la escalera se detiene.
+                </p>
+              </div>
+
               <label className="flex cursor-pointer items-start gap-2.5 text-slate-200">
                 <input
                   type="checkbox"
@@ -1583,7 +1757,7 @@ export const ClientCreditHub: React.FC = () => {
                   onChange={(e) => setSimAcceptedTerms(e.target.checked)}
                   className="mt-0.5 h-4 w-4 accent-[#f97316]"
                 />
-                <span>Acepto las condiciones, fechas de pago y cálculo en Bs a tasa oficial BCV. Tu solicitud quedará En revisión hasta aprobación.</span>
+                <span>Acepto el contrato, las reglas de cumplimiento, fechas de pago y cálculo en Bs a tasa oficial BCV.</span>
               </label>
             </div>
           )}
@@ -1608,6 +1782,45 @@ export const ClientCreditHub: React.FC = () => {
             )}
           </div>
         </div>
+      </BottomSheet>
+
+      {/* Proponer Acuerdo de Pago BottomSheet */}
+      <BottomSheet
+        open={agreementSheetOpen}
+        onClose={() => setAgreementSheetOpen(false)}
+        title="Proponer acuerdo de pago"
+      >
+        <form onSubmit={handleProposeAgreement} className="space-y-4 text-xs">
+          <div className="rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-[#94a3b8]">
+            <p className="font-bold text-white">¿Cómo funciona?</p>
+            <p className="mt-1">
+              Propón la fecha en la que podrás pagar tu deuda vencida ({formatUsdCents(complianceEval.overdueDebtUsdCents)}).
+              Al aprobarse, los recordatorios y la escalera quedan pausados hasta esa fecha.
+            </p>
+          </div>
+          <Input
+            label="Fecha propuesta de pago"
+            type="date"
+            value={agreementDate}
+            min={todayIsoDate()}
+            onChange={(e) => setAgreementDate(e.target.value)}
+            required
+          />
+          <Input
+            label="Nota o comentario (opcional)"
+            placeholder="Ej: Cobro quincena el día 15 y abono el total"
+            value={agreementNote}
+            onChange={(e) => setAgreementNote(e.target.value)}
+          />
+          <Button
+            type="submit"
+            variant="primary"
+            loading={agreementSaving}
+            className="min-h-[48px] w-full rounded-[14px]"
+          >
+            Enviar propuesta de acuerdo
+          </Button>
+        </form>
       </BottomSheet>
 
       {/* Contract Detail BottomSheet */}
