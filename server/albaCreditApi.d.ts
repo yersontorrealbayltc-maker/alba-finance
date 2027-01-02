@@ -11,6 +11,7 @@ export interface AlbaCreditRouterOptions {
     };
     adminDb: unknown;
   };
+  nowProvider?: () => number;
 }
 
 export function createAlbaCreditRouter(options?: AlbaCreditRouterOptions): Router;

@@ -621,6 +621,7 @@ function checkRateLimit(key, maxRequests = 120, windowMs = 60_000) {
 
 export function createAlbaCreditRouter(options = {}) {
   const resolveServices = options.getAdminServices || getDefaultAdminServices;
+  const getNowMs = typeof options.nowProvider === 'function' ? options.nowProvider : () => Date.now();
   const router = express.Router();
   router.use(express.json({ limit: '600kb' }));
 
@@ -6952,6 +6953,389 @@ export function createAlbaCreditRouter(options = {}) {
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Error listando clientes.' });
+    }
+  });
+
+  // =========================================================================
+  // CLIENT ACTIVITY (READ-ONLY VIEW — NEVER DELETES OR MODIFIES RECORDS)
+  // - Current month computed strictly from server America/Caracas clock
+  // - Open pending items (payment in review, pending/overdue installment, active agreement)
+  //   always stay on top in "Pendientes", regardless of month
+  // - History grouped by year & month + paginated 20/page date-range & search
+  // - Strict per-client isolation: always scoped to req.albaAuth.uid
+  // =========================================================================
+  function toCaracasDateFromValue(rawValue, fallbackIso) {
+    const s = String(rawValue || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    const parsed = Date.parse(s);
+    if (Number.isFinite(parsed)) return formatCaracasTodayIso(parsed);
+    return fallbackIso;
+  }
+
+  async function buildClientActivityDataset(adminDb, uid, serverTodayCaracas) {
+    const [reportsSnap, contractsSnap, instSnap, agrSnap, profSnap] = await Promise.all([
+      adminDb.collection('payment_reports').where('customerId', '==', uid).get(),
+      adminDb.collection('credit_contracts').where('customerId', '==', uid).get(),
+      adminDb.collection('credit_installments').where('customerId', '==', uid).get(),
+      adminDb.collection('payment_agreements').where('customerId', '==', uid).get(),
+      adminDb.collection('credit_profiles').doc(uid).get(),
+    ]);
+
+    const modLabel = (m) => (m === 'mensualidad' ? 'Mensualidad' : m === 'semana' ? 'Semana' : m === 'sesion' ? 'Sesión' : 'Servicio');
+    const pendingItems = [];
+    const allItems = [];
+
+    // 1. Payment reports
+    for (const d of reportsSnap.docs) {
+      const r = { id: d.id, ...d.data() };
+      const caracasDate = toCaracasDateFromValue(r.createdAt || r.paymentDate, serverTodayCaracas);
+      const monthKey = caracasDate.slice(0, 7);
+      const isReverso = String(r.rejectionReason || '').startsWith('REVERSADO');
+      const isContado = r.paymentKind === 'contado';
+      const isInicial = r.paymentKind === 'inicial';
+      const kind = isReverso ? 'ajuste' : isContado ? 'contado' : 'cuota';
+      const usdCents = Math.round(Number(r.confirmedUsdCents ?? r.expectedAmountUsdCents ?? 0));
+      const serviceText = isContado
+        ? `Pago de contado · ${modLabel(r.serviceModality)}`
+        : isInicial
+          ? `Pago de inicial · ${modLabel(r.serviceModality)}`
+          : `Pago de cuota`;
+      const statusLabel =
+        r.status === 'CONFIRMED'
+          ? 'Aprobado'
+          : r.status === 'PARTIAL'
+            ? 'Aprobado parcial'
+            : r.status === 'REJECTED'
+              ? isReverso
+                ? 'Reversado'
+                : 'Rechazado'
+              : 'En revisión';
+
+      const item = {
+        id: r.id,
+        sourceType: 'payment_report',
+        kind,
+        title: serviceText,
+        subtitle: `Ref. ${r.referenceNumber || '—'} · ${r.originBank || 'Banco'}`,
+        service: modLabel(r.serviceModality),
+        serviceModality: r.serviceModality || null,
+        servicePeriodKey: r.servicePeriodKey || null,
+        referenceNumber: String(r.referenceNumber || ''),
+        originBank: String(r.originBank || ''),
+        paymentKind: r.paymentKind || 'cuota',
+        installmentId: r.installmentId || null,
+        amountUsdCents: usdCents,
+        amountVesCents: Math.round(Number(r.reportedAmountVesCents || 0)),
+        appliedBcvRate: Number(r.appliedBcvRate || 0) || null,
+        appliedBcvEffectiveDate: r.appliedBcvEffectiveDate || null,
+        status: r.status || 'PENDING',
+        statusLabel,
+        isConfirmedPayment: r.status === 'CONFIRMED' || r.status === 'PARTIAL',
+        rejectionReason: r.rejectionReason || null,
+        caracasDate,
+        monthKey,
+        createdAt: r.createdAt || `${caracasDate}T12:00:00.000Z`,
+      };
+      allItems.push(item);
+
+      if (r.status === 'PENDING') {
+        pendingItems.push({
+          id: `PEND_PAY_${r.id}`,
+          pendingType: 'pago_en_revision',
+          title: `${serviceText} (en revisión)`,
+          subtitle: `Ref. ${r.referenceNumber || '—'} · ${r.originBank || 'Banco'}`,
+          amountUsdCents: usdCents,
+          caracasDate,
+          monthKey,
+          statusLabel: 'En revisión',
+          tone: 'warning',
+          sourceId: r.id,
+          item,
+        });
+      }
+    }
+
+    // 2. Credit contracts
+    for (const d of contractsSnap.docs) {
+      const c = { id: d.id, ...d.data() };
+      const caracasDate = toCaracasDateFromValue(c.createdAt, serverTodayCaracas);
+      const monthKey = caracasDate.slice(0, 7);
+      allItems.push({
+        id: c.id,
+        sourceType: 'credit_contract',
+        kind: 'credito',
+        title: `Plan ${modLabel(c.serviceModality)} (${c.installmentCount || 1} cuota${(c.installmentCount || 1) === 1 ? '' : 's'})`,
+        subtitle: `Período ${c.servicePeriodKey || '—'}`,
+        service: modLabel(c.serviceModality),
+        serviceModality: c.serviceModality || null,
+        servicePeriodKey: c.servicePeriodKey || null,
+        referenceNumber: c.id,
+        originBank: 'Alba Credit',
+        paymentKind: 'credito',
+        installmentId: null,
+        amountUsdCents: Math.round(Number(c.totalFinancedCents || 0)),
+        amountVesCents: 0,
+        appliedBcvRate: null,
+        appliedBcvEffectiveDate: null,
+        status: c.status || 'activo',
+        statusLabel: c.status === 'pagado' ? 'Pagado' : c.status === 'cancelado' ? 'Cancelado' : 'Activo',
+        isConfirmedPayment: false,
+        rejectionReason: null,
+        caracasDate,
+        monthKey,
+        createdAt: c.createdAt || `${caracasDate}T12:00:00.000Z`,
+      });
+    }
+
+    // 3. Open installments (pending or overdue -> ALWAYS in Pendientes even from earlier months)
+    for (const d of instSnap.docs) {
+      const inst = { id: d.id, ...d.data() };
+      const rem = Math.round(Number(inst.remainingUsdCents || 0));
+      if (inst.status === 'pagada' || inst.status === 'cancelada' || rem <= 0) continue;
+      const dueIso = toCaracasDateFromValue(inst.dueDate, serverTodayCaracas);
+      const isOverdue = inst.status === 'vencida' || dueIso < serverTodayCaracas;
+      pendingItems.push({
+        id: `PEND_INST_${inst.id}`,
+        pendingType: isOverdue ? 'cuota_vencida' : 'cuota_pendiente',
+        title: `Cuota ${inst.installmentNumber || 1}/${inst.totalInstallments || 1} ${isOverdue ? 'vencida' : 'pendiente'}`,
+        subtitle: `Vence ${dueIso}`,
+        amountUsdCents: rem,
+        caracasDate: dueIso,
+        monthKey: dueIso.slice(0, 7),
+        statusLabel: isOverdue ? 'Vencida' : inst.status === 'en_revision' ? 'En revisión' : 'Pendiente',
+        tone: isOverdue ? 'danger' : 'warning',
+        sourceId: inst.id,
+        installmentId: inst.id,
+      });
+    }
+
+    // 4. Active payment agreements -> ALWAYS in Pendientes
+    for (const d of agrSnap.docs) {
+      const agr = { id: d.id, ...d.data() };
+      if (!['pendiente', 'aprobado', 'activo'].includes(String(agr.status || ''))) continue;
+      const agrDate = toCaracasDateFromValue(agr.promisedDate || agr.createdAt, serverTodayCaracas);
+      pendingItems.push({
+        id: `PEND_AGR_${agr.id}`,
+        pendingType: 'acuerdo_activo',
+        title: 'Acuerdo de pago activo',
+        subtitle: `Fecha acordada: ${agrDate}`,
+        amountUsdCents: Math.round(Number(agr.overdueAmountUsdCents || 0)),
+        caracasDate: agrDate,
+        monthKey: agrDate.slice(0, 7),
+        statusLabel: agr.status === 'pendiente' ? 'Por aprobar' : 'Activo',
+        tone: 'info',
+        sourceId: agr.id,
+      });
+    }
+
+    // 5. Membership day adjustments (owner +1/-1 day or Cerré el gym) -> kind: 'ajuste'
+    const prof = profSnap.exists ? profSnap.data() : null;
+    const adjs = Array.isArray(prof?.membership?.adjustments) ? prof.membership.adjustments : [];
+    for (const adj of adjs) {
+      const caracasDate = toCaracasDateFromValue(adj.createdAt || adj.referenceDate, serverTodayCaracas);
+      const monthKey = caracasDate.slice(0, 7);
+      const delta = Math.trunc(Number(adj.deltaDays || 0));
+      allItems.push({
+        id: adj.id || `ADJ_${caracasDate}`,
+        sourceType: 'membership_adjustment',
+        kind: 'ajuste',
+        title: `Ajuste de membresía (${delta > 0 ? `+${delta}` : delta} día${Math.abs(delta) === 1 ? '' : 's'})`,
+        subtitle: adj.reason || (adj.kind === 'gym_closure' ? 'Cierre del gimnasio' : 'Ajuste manual'),
+        service: 'Membresía',
+        serviceModality: prof?.membership?.plan || null,
+        servicePeriodKey: null,
+        referenceNumber: adj.id || '',
+        originBank: 'Alba Fitness',
+        paymentKind: 'ajuste',
+        installmentId: null,
+        amountUsdCents: 0,
+        amountVesCents: 0,
+        appliedBcvRate: null,
+        appliedBcvEffectiveDate: null,
+        status: adj.undoneAt ? 'DESHECHO' : 'APLICADO',
+        statusLabel: adj.undoneAt ? 'Deshecho' : 'Aplicado',
+        isConfirmedPayment: false,
+        rejectionReason: null,
+        caracasDate,
+        monthKey,
+        createdAt: adj.createdAt || `${caracasDate}T12:00:00.000Z`,
+      });
+    }
+
+    allItems.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    pendingItems.sort((a, b) => {
+      const prio = (t) => (t === 'cuota_vencida' ? 0 : t === 'pago_en_revision' ? 1 : t === 'acuerdo_activo' ? 2 : 3);
+      return prio(a.pendingType) - prio(b.pendingType) || String(a.caracasDate).localeCompare(String(b.caracasDate));
+    });
+
+    return { pendingItems, allItems };
+  }
+
+  function filterActivityItems(items, { month, from, to, category, q }) {
+    let list = items;
+    if (month && /^\d{4}-\d{2}$/.test(month)) {
+      list = list.filter((it) => it.monthKey === month);
+    }
+    if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
+      list = list.filter((it) => it.caracasDate >= from);
+    }
+    if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
+      list = list.filter((it) => it.caracasDate <= to);
+    }
+    if (category && category !== 'all' && category !== 'todo') {
+      list = list.filter((it) => it.kind === category);
+    }
+    if (q) {
+      const needle = q.toLowerCase();
+      list = list.filter((it) => {
+        const usdStr = (it.amountUsdCents / 100).toFixed(2);
+        const vesStr = (it.amountVesCents / 100).toFixed(2);
+        return (
+          String(it.referenceNumber || '').toLowerCase().includes(needle) ||
+          String(it.title || '').toLowerCase().includes(needle) ||
+          String(it.subtitle || '').toLowerCase().includes(needle) ||
+          String(it.service || '').toLowerCase().includes(needle) ||
+          usdStr.includes(needle) ||
+          vesStr.includes(needle)
+        );
+      });
+    }
+    return list;
+  }
+
+  // 1. Main view: current Caracas month (20/page) + cross-month Pendientes
+  router.get('/activity/summary', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const uid = req.albaAuth.uid;
+      const serverTodayCaracas = formatCaracasTodayIso(getNowMs());
+      const currentMonth = serverTodayCaracas.slice(0, 7);
+      const category = String(req.query.category || 'all');
+      const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+      const pageSize = Math.min(50, Math.max(1, parseInt(String(req.query.pageSize || '20'), 10) || 20));
+
+      const { pendingItems, allItems } = await buildClientActivityDataset(adminDb, uid, serverTodayCaracas);
+      const currentMonthAll = allItems.filter((it) => it.monthKey === currentMonth);
+      const filtered = filterActivityItems(currentMonthAll, { category });
+      const total = filtered.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const safePage = Math.min(page, totalPages);
+      const items = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+      const monthTotalPaidUsdCents = currentMonthAll
+        .filter((it) => it.isConfirmedPayment)
+        .reduce((acc, it) => acc + it.amountUsdCents, 0);
+      const hasHistory = allItems.some((it) => it.monthKey !== currentMonth);
+
+      res.json({
+        serverTodayCaracas,
+        currentMonth,
+        pendingItems,
+        monthTotalPaidUsdCents,
+        monthTotalCount: currentMonthAll.length,
+        hasHistory,
+        page: safePage,
+        pageSize,
+        total,
+        totalPages,
+        items,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error consultando actividad.' });
+    }
+  });
+
+  // 2. History index: list of years and months with total paid & movement count
+  router.get('/activity/months', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const uid = req.albaAuth.uid;
+      const serverTodayCaracas = formatCaracasTodayIso(getNowMs());
+      const { allItems } = await buildClientActivityDataset(adminDb, uid, serverTodayCaracas);
+
+      const byMonth = new Map();
+      for (const it of allItems) {
+        const mk = it.monthKey;
+        if (!byMonth.has(mk)) {
+          const [yStr, mStr] = mk.split('-');
+          byMonth.set(mk, {
+            monthKey: mk,
+            year: Number(yStr),
+            month: Number(mStr),
+            count: 0,
+            totalPaidUsdCents: 0,
+          });
+        }
+        const entry = byMonth.get(mk);
+        entry.count += 1;
+        if (it.isConfirmedPayment) {
+          entry.totalPaidUsdCents += it.amountUsdCents;
+        }
+      }
+
+      const months = Array.from(byMonth.values()).sort((a, b) => b.monthKey.localeCompare(a.monthKey));
+      const yearsMap = new Map();
+      for (const m of months) {
+        if (!yearsMap.has(m.year)) yearsMap.set(m.year, []);
+        yearsMap.get(m.year).push(m);
+      }
+      const years = Array.from(yearsMap.entries())
+        .sort((a, b) => b[0] - a[0])
+        .map(([year, list]) => ({
+          year,
+          totalCount: list.reduce((s, x) => s + x.count, 0),
+          totalPaidUsdCents: list.reduce((s, x) => s + x.totalPaidUsdCents, 0),
+          months: list,
+        }));
+
+      res.json({
+        serverTodayCaracas,
+        currentMonth: serverTodayCaracas.slice(0, 7),
+        years,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error consultando historial por meses.' });
+    }
+  });
+
+  // 3. Paginated (20/page) query across a month, date range, category, or global search
+  router.get('/activity/items', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const uid = req.albaAuth.uid;
+      const serverTodayCaracas = formatCaracasTodayIso(getNowMs());
+      const month = String(req.query.month || '').trim();
+      const from = String(req.query.from || '').trim();
+      const to = String(req.query.to || '').trim();
+      const category = String(req.query.category || 'all').trim();
+      const q = String(req.query.q || '').trim();
+      const exportAll = String(req.query.exportAll || '') === '1';
+      const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+      const pageSize = exportAll
+        ? 500
+        : Math.min(50, Math.max(1, parseInt(String(req.query.pageSize || '20'), 10) || 20));
+
+      const { allItems } = await buildClientActivityDataset(adminDb, uid, serverTodayCaracas);
+      const filtered = filterActivityItems(allItems, { month, from, to, category, q });
+      const total = filtered.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const safePage = exportAll ? 1 : Math.min(page, totalPages);
+      const items = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+      const totalPaidUsdCents = filtered
+        .filter((it) => it.isConfirmedPayment)
+        .reduce((acc, it) => acc + it.amountUsdCents, 0);
+
+      res.json({
+        serverTodayCaracas,
+        page: safePage,
+        pageSize,
+        total,
+        totalPages,
+        totalPaidUsdCents,
+        items,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error consultando movimientos.' });
     }
   });
 

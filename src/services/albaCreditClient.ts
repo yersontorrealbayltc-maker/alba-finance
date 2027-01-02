@@ -642,4 +642,113 @@ export const albaCreditApi = {
       { method: 'POST' }
     );
   },
+
+  getActivitySummary(params?: { category?: string; page?: number; pageSize?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set('category', params.category);
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
+    const q = qs.toString();
+    return apiRequest<{
+      serverTodayCaracas: string;
+      currentMonth: string;
+      pendingItems: Array<{
+        id: string;
+        pendingType: 'pago_en_revision' | 'cuota_vencida' | 'cuota_pendiente' | 'acuerdo_activo';
+        title: string;
+        subtitle: string;
+        amountUsdCents: number;
+        caracasDate: string;
+        monthKey: string;
+        statusLabel: string;
+        tone: 'danger' | 'warning' | 'info';
+        sourceId: string;
+        installmentId?: string;
+        item?: ClientActivityItemDto;
+      }>;
+      monthTotalPaidUsdCents: number;
+      monthTotalCount: number;
+      hasHistory: boolean;
+      page: number;
+      pageSize: number;
+      total: number;
+      totalPages: number;
+      items: ClientActivityItemDto[];
+    }>(`/activity/summary${q ? `?${q}` : ''}`);
+  },
+
+  getActivityMonths() {
+    return apiRequest<{
+      serverTodayCaracas: string;
+      currentMonth: string;
+      years: Array<{
+        year: number;
+        totalCount: number;
+        totalPaidUsdCents: number;
+        months: Array<{
+          monthKey: string;
+          year: number;
+          month: number;
+          count: number;
+          totalPaidUsdCents: number;
+        }>;
+      }>;
+    }>('/activity/months');
+  },
+
+  getActivityItems(params: {
+    month?: string;
+    from?: string;
+    to?: string;
+    category?: string;
+    q?: string;
+    page?: number;
+    pageSize?: number;
+    exportAll?: boolean;
+  }) {
+    const qs = new URLSearchParams();
+    if (params.month) qs.set('month', params.month);
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
+    if (params.category) qs.set('category', params.category);
+    if (params.q) qs.set('q', params.q);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+    if (params.exportAll) qs.set('exportAll', '1');
+    return apiRequest<{
+      serverTodayCaracas: string;
+      page: number;
+      pageSize: number;
+      total: number;
+      totalPages: number;
+      totalPaidUsdCents: number;
+      items: ClientActivityItemDto[];
+    }>(`/activity/items?${qs.toString()}`);
+  },
 };
+
+export interface ClientActivityItemDto {
+  id: string;
+  sourceType: 'payment_report' | 'credit_contract' | 'membership_adjustment';
+  kind: 'cuota' | 'contado' | 'credito' | 'ajuste';
+  title: string;
+  subtitle: string;
+  service: string;
+  serviceModality: 'mensualidad' | 'semana' | 'sesion' | null;
+  servicePeriodKey: string | null;
+  referenceNumber: string;
+  originBank: string;
+  paymentKind: string;
+  installmentId: string | null;
+  amountUsdCents: number;
+  amountVesCents: number;
+  appliedBcvRate: number | null;
+  appliedBcvEffectiveDate: string | null;
+  status: string;
+  statusLabel: string;
+  isConfirmedPayment: boolean;
+  rejectionReason: string | null;
+  caracasDate: string;
+  monthKey: string;
+  createdAt: string;
+}

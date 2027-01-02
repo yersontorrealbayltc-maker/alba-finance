@@ -68,6 +68,7 @@ import { BottomNav, BottomSheet, CoachMark, Modal } from '../components/ui/Overl
 import { useToast } from '../components/ui/ToastProvider';
 import { ClientCalendarGrid } from '../components/client/ClientCalendarGrid';
 import { ClientPayWizard } from '../components/client/ClientPayWizard';
+import { ClientActivityTab } from '../components/client/ClientActivityTab';
 import { ClientProfileSections } from '../components/client/ClientProfileSections';
 
 type ClientTab = 'inicio' | 'credito' | 'pagar' | 'actividad' | 'perfil';
@@ -1798,155 +1799,33 @@ export const ClientCreditHub: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 4: ACTIVIDAD */}
+      {/* TAB 4: ACTIVIDAD (Solo mes actual del servidor Caracas + Pendientes arriba + Historial paginado 20/pág) */}
       {tab === 'actividad' && (
-        <div className="animate-alba-tab space-y-4">
-          <Card className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-extrabold text-white">Actividad ({timelineItems.length})</h2>
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="secondary" onClick={handleExportPdfStatement}>
-                  <FileText className="h-3.5 w-3.5" />
-                  <span>PDF</span>
-                </Button>
-                <Button size="sm" variant="secondary" onClick={handleExportCsvStatement}>
-                  <Download className="h-3.5 w-3.5" />
-                  <span>CSV</span>
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  { id: 'todo', label: 'Todo' },
-                  { id: 'pago', label: 'Pagos' },
-                  { id: 'contado', label: 'Contado' },
-                  { id: 'credito', label: 'Créditos' },
-                  { id: 'ajuste', label: 'Ajustes' },
-                ] as const
-              ).map((ch) => (
-                <button
-                  key={ch.id}
-                  type="button"
-                  onClick={() => setActivityChip(ch.id)}
-                  className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
-                    activityChip === ch.id ? 'bg-[#f97316] text-slate-950' : 'border border-[#1e293b] bg-[#090b10] text-slate-300'
-                  }`}
-                >
-                  {ch.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[200px] flex-1">
-                <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-500" />
-                <input
-                  type="text"
-                  value={activitySearch}
-                  onChange={(e) => setActivitySearch(e.target.value)}
-                  placeholder="Buscar referencia o plan..."
-                  className="min-h-[40px] w-full rounded-xl border border-[#334155] bg-[#090b10] pl-9 pr-3 text-xs text-white"
-                />
-              </div>
-              <DateRange from={dateFrom} to={dateTo} onChange={(f, t) => { setDateFrom(f); setDateTo(t); }} />
-            </div>
-
-            {timelineItems.length === 0 ? (
-              <EmptyState title="Sin movimientos" description="No encontramos movimientos con estos filtros." />
-            ) : (
-              <div className="space-y-2.5">
-                {timelineItems.map((it) => {
-                  const statusMeta = it.report ? getReportStatusDisplay(it.report.status) : null;
-                  return (
-                    <div
-                      key={it.id}
-                      onClick={() => {
-                        if (it.report) setDetailReport(it.report);
-                      }}
-                      className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 text-xs ${
-                        it.report ? 'cursor-pointer transition hover:border-[#334155]' : ''
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <p className="font-bold text-white">{it.title}</p>
-                          {it.isContado && <Badge tone="info">Contado</Badge>}
-                        </div>
-                        <p className="text-[11px] text-[#94a3b8]">{formatShortDate(it.date)} · {it.subtitle}</p>
-                        {it.report?.status === 'REJECTED' && it.report.rejectionReason && (
-                          <p className="mt-1 text-[11px] font-semibold text-rose-300">
-                            Motivo de rechazo: {it.report.rejectionReason}
-                          </p>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2.5">
-                        {it.report && (it.report.status === 'CONFIRMED' || it.report.status === 'PARTIAL') && (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handlePrintReceipt(it.report!);
-                            }}
-                          >
-                            Recibo
-                          </Button>
-                        )}
-                        {it.report?.status === 'REJECTED' && (
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (it.report?.paymentKind === 'contado') {
-                                openContadoPay(
-                                  {
-                                    service: it.report.serviceModality,
-                                    period: it.report.servicePeriodKey,
-                                  },
-                                  true
-                                );
-                              } else {
-                                try {
-                                  sessionStorage.removeItem('alba_pay_wizard_v2');
-                                } catch {
-                                  // ignore
-                                }
-                                openPayWith(it.report?.installmentId ? [it.report.installmentId] : []);
-                              }
-                            }}
-                          >
-                            Reportar de nuevo
-                          </Button>
-                        )}
-                        <div className="text-right tabular-nums">
-                          <p className="font-extrabold text-white">{it.amountLabel}</p>
-                          {statusMeta ? (
-                            <Badge tone={statusMeta.tone} className="mt-1">
-                              {statusMeta.label}
-                            </Badge>
-                          ) : (
-                            <span className="text-[10px] font-bold uppercase text-orange-300">{it.status}</span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {(nextInstallment || legacyFiadoCents > 0) && (
-              <div className="border-t border-[#1e293b] pt-3">
-                <Button size="sm" variant="ghost" onClick={() => setExtOpen(true)}>
-                  ¿Necesitas más días? Pedir prórroga
-                </Button>
-              </div>
-            )}
-          </Card>
-        </div>
+        <ClientActivityTab
+          customerName={profile?.fullName || firebaseUser?.displayName || 'Cliente'}
+          customerEmail={profile?.email || firebaseUser?.email || undefined}
+          refreshSignal={`${reports.length}_${contracts.length}_${installments.length}_${agreements.length}_${creditProfile?.membership?.updatedAt || ''}`}
+          hasExtensionEligible={Boolean(nextInstallment || legacyFiadoCents > 0)}
+          onOpenExtension={() => setExtOpen(true)}
+          onPayInstallment={(installmentId) => openPayWith([installmentId])}
+          onReReportContado={(service, period) =>
+            openContadoPay(
+              {
+                service: service || undefined,
+                period: period || undefined,
+              },
+              true
+            )
+          }
+          onReReportCuota={(installmentId) => {
+            try {
+              sessionStorage.removeItem('alba_pay_wizard_v2');
+            } catch {
+              // ignore
+            }
+            openPayWith(installmentId ? [installmentId] : []);
+          }}
+        />
       )}
 
       {/* TAB 5: PERFIL */}
