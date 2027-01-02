@@ -1,4 +1,4 @@
-import { auth } from '../firebase';
+import { auth, getAppCheckTokenSafe } from '../firebase';
 
 async function getBearerToken(): Promise<string> {
   const user = auth.currentUser;
@@ -7,12 +7,16 @@ async function getBearerToken(): Promise<string> {
 }
 
 async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const token = await getBearerToken();
+  const [token, appCheckToken] = await Promise.all([
+    getBearerToken(),
+    getAppCheckTokenSafe(),
+  ]);
   const res = await fetch(`/api/alba-credit${path}`, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
+      ...(appCheckToken ? { 'X-Firebase-AppCheck': appCheckToken } : {}),
       ...(options.headers || {}),
     },
   });

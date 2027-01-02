@@ -2,16 +2,13 @@ import type { Router } from 'express';
 
 export interface AlbaCreditRouterOptions {
   getAdminServices?: () => {
-    adminAuth: {
-      verifyIdToken: (token: string) => Promise<{
-        uid: string;
-        email?: string;
-        email_verified?: boolean;
-      }>;
-    };
+    adminAuth: unknown;
     adminDb: unknown;
+    adminAppCheck?: unknown;
   };
   nowProvider?: () => number;
+  appCheckMode?: 'monitor' | 'enforce';
 }
 
 export function createAlbaCreditRouter(options?: AlbaCreditRouterOptions): Router;
+export function startBcvAutoScheduler(options?: { intervalMs?: number }): () => void;

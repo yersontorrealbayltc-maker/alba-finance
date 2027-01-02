@@ -1,4 +1,5 @@
 import { initializeApp } from 'firebase/app';
+import { initializeAppCheck, ReCaptchaV3Provider, getToken as getAppCheckToken, type AppCheck } from 'firebase/app-check';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -19,6 +20,34 @@ const app = initializeApp({
   ...firebaseConfig,
   authDomain: runtimeAuthDomain,
 });
+
+// Firebase App Check (reCAPTCHA v3) — active in monitor mode when VITE_RECAPTCHA_SITE_KEY is set.
+// Never throws or blocks login while in monitor mode.
+const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+const recaptchaSiteKey = String(metaEnv?.VITE_RECAPTCHA_SITE_KEY || metaEnv?.VITE_APP_CHECK_SITE_KEY || '').trim();
+
+let appCheckInstance: AppCheck | null = null;
+if (typeof window !== 'undefined' && recaptchaSiteKey) {
+  try {
+    appCheckInstance = initializeAppCheck(app, {
+      provider: new ReCaptchaV3Provider(recaptchaSiteKey),
+      isTokenAutoRefreshEnabled: true,
+    });
+  } catch (err) {
+    console.warn('[AppCheck] No se pudo inicializar en el cliente (modo monitor):', err);
+  }
+}
+
+export async function getAppCheckTokenSafe(): Promise<string | null> {
+  if (!appCheckInstance) return null;
+  try {
+    const res = await getAppCheckToken(appCheckInstance, false);
+    return res?.token || null;
+  } catch {
+    return null;
+  }
+}
+
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();

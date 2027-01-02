@@ -1290,43 +1290,49 @@ export const StaffCashierPage: React.FC = () => {
               </Button>
             </div>
             {selectedClient.verificationStatus === 'pendiente' && (
-              <div className="grid grid-cols-2 gap-2 border-t border-[#1e293b] pt-3">
-                <Button
-                  size="sm"
-                  variant="danger"
-                  onClick={async () => {
-                    await reviewClientVerification({
-                      customerId: selectedClient.uid,
-                      status: 'rechazado',
-                      reviewerUid: firebaseUser.uid,
-                      reviewerEmail: firebaseUser.email || '',
-                      config,
-                    });
-                    toast.info('KYC rechazado');
-                    setSelectedClient(null);
-                  }}
-                >
-                  Rechazar KYC
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={async () => {
-                    await reviewClientVerification({
-                      customerId: selectedClient.uid,
-                      status: 'aprobado',
-                      reviewerUid: firebaseUser.uid,
-                      reviewerEmail: firebaseUser.email || '',
-                      config,
-                    });
-                    toast.success('Identidad aprobada');
-                    setSelectedClient(null);
-                  }}
-                >
-                  <ShieldCheck className="h-4 w-4" />
-                  <span>Aprobar KYC</span>
-                </Button>
-              </div>
+              effectiveRole === 'owner' ? (
+                <div className="grid grid-cols-2 gap-2 border-t border-[#1e293b] pt-3">
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    onClick={async () => {
+                      await reviewClientVerification({
+                        customerId: selectedClient.uid,
+                        status: 'rechazado',
+                        reviewerUid: firebaseUser.uid,
+                        reviewerEmail: firebaseUser.email || '',
+                        config,
+                      });
+                      toast.info('KYC rechazado');
+                      setSelectedClient(null);
+                    }}
+                  >
+                    Rechazar KYC
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={async () => {
+                      await reviewClientVerification({
+                        customerId: selectedClient.uid,
+                        status: 'aprobado',
+                        reviewerUid: firebaseUser.uid,
+                        reviewerEmail: firebaseUser.email || '',
+                        config,
+                      });
+                      toast.success('Identidad aprobada');
+                      setSelectedClient(null);
+                    }}
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>Aprobar KYC</span>
+                  </Button>
+                </div>
+              ) : (
+                <p className="border-t border-[#1e293b] pt-3 text-xs text-amber-200">
+                  🔒 La verificación de identidad (selfie) es exclusiva del dueño.
+                </p>
+              )
             )}
           </div>
         )}

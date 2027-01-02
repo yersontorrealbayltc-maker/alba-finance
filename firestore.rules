@@ -453,14 +453,17 @@ service cloud.firestore {
     }
 
     match /identity_verifications/{userId} {
-      allow get, list: if isSelf(userId) || isAuthorizedStaff();
+      // Selfies y documentos KYC: acceso estricto SOLO al titular (isSelf) y al dueño (isOwner).
+      // El personal (staff) nunca puede leer ni listar selfies de clientes.
+      allow get: if isSelf(userId) || isOwner();
+      allow list: if isOwner();
       allow create: if isSelf(userId)
         && isValidVerification(request.resource.data)
         && request.resource.data.uid == userId
         && request.resource.data.status == 'pendiente'
         && !('reviewedBy' in request.resource.data)
         && !('reviewedAt' in request.resource.data);
-      allow update: if isAuthorizedStaff()
+      allow update: if isOwner()
         && isValidVerification(request.resource.data)
         && areImmutableFieldsUnchanged(['uid', 'selfieDataUrl', 'idCardDataUrl', 'submittedAt'])
         && request.resource.data.reviewedBy == request.auth.uid
@@ -1002,6 +1005,11 @@ service cloud.firestore {
     match /offer_usages/{usageId} {
       allow get: if isOwner() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
       allow list: if isOwner();
+      allow write: if false;
+    }
+
+    match /system_backups/{backupId} {
+      allow get, list: if isOwner();
       allow write: if false;
     }
   }
