@@ -81,22 +81,8 @@ export const Client360AndRequestsSection: React.FC<Props> = ({ clients, contract
     setMsg(null);
     setErr(null);
     try {
-      await albaCreditApi.originateContract({
-        customerId: req.customerId,
-        serviceModality: req.serviceModality,
-        servicePeriodKey: req.servicePeriodKey,
-        cashPriceCents: SERVICE_CASH_PRICES_CENTS[req.serviceModality],
-        installmentCount: req.installmentCount,
-        dueDates: req.dueDates,
-        acceptedByCustomerAt: req.createdAt,
-        idempotencyKey: `REQ_${req.id}`,
-      });
-      await updateDoc(doc(db, 'credit_requests', req.id), {
-        status: 'aprobada',
-        reviewedBy: firebaseUser.uid,
-        reviewedAt: new Date().toISOString(),
-      });
-      setMsg(`Solicitud de ${req.customerName} aprobada y contrato formalizado atómicamente.`);
+      await albaCreditApi.approveCreditRequest(req.id);
+      setMsg(`Solicitud de ${req.customerName} aprobada. El cliente tiene 24h para reportar su inicial.`);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'No se pudo aprobar la solicitud.');
     } finally {
@@ -114,12 +100,7 @@ export const Client360AndRequestsSection: React.FC<Props> = ({ clients, contract
     setBusyId(req.id);
     setErr(null);
     try {
-      await updateDoc(doc(db, 'credit_requests', req.id), {
-        status: 'rechazada',
-        rejectionReason: reason,
-        reviewedBy: firebaseUser.uid,
-        reviewedAt: new Date().toISOString(),
-      });
+      await albaCreditApi.rejectCreditRequest(req.id, reason);
       setRejectReasons((prev) => ({ ...prev, [req.id]: '' }));
       setMsg(`Solicitud de ${req.customerName} rechazada con motivo registrado.`);
     } catch (e) {

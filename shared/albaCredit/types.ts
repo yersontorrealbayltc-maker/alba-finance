@@ -121,6 +121,15 @@ export interface CreditProfile {
   cashOnly?: boolean;
   ownerReviewRequired?: boolean;
   complianceMilestonesApplied?: Record<string, string>;
+  membership?: {
+    plan: ServiceModality;
+    startDate: string;
+    endDate: string;
+    totalDays: number;
+    usesRemaining?: number;
+    status: 'activa' | 'vencida' | 'usada';
+    updatedAt: string;
+  } | null;
   lastReviewedAt: string;
   reviewReason?: string;
 }
@@ -254,6 +263,8 @@ export interface PaymentReport {
   reversedBy?: string | null;
   reversedAt?: string | null;
   confirmedUsdCents?: number | null;
+  requiresManualDateReview?: boolean;
+  dateFlagReason?: string | null;
   idempotencyKey: string;
   createdAt: string;
 }
@@ -332,7 +343,7 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
       label: 'Bronce',
       creditLimitCents: 600, // $6.00 Gift Bonus
       downPaymentPercent: 60,
-      financingFeeBps: 1800,
+      financingFeeBps: 1000, // 10% (2 cuotas) / 5% (1 cuota)
       minPointsRequired: 0,
       minCompletedCredits: 0,
       maxAllowedLatePayments: 0,
@@ -342,7 +353,7 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
       label: 'Plata',
       creditLimitCents: 900, // $9.00 Gift Bonus
       downPaymentPercent: 50,
-      financingFeeBps: 1500,
+      financingFeeBps: 800, // 8% (2 cuotas) / 4% (1 cuota)
       minPointsRequired: 30,
       minCompletedCredits: 0,
       maxAllowedLatePayments: 0,
@@ -352,7 +363,7 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
       label: 'Oro',
       creditLimitCents: 1800, // $18.00 Gift Bonus
       downPaymentPercent: 40,
-      financingFeeBps: 1200,
+      financingFeeBps: 600, // 6% (2 cuotas) / 3% (1 cuota)
       minPointsRequired: 100,
       minCompletedCredits: 0,
       maxAllowedLatePayments: 0,
@@ -362,7 +373,7 @@ export const SIMULATION_DEFAULT_RULE_VERSION: CreditRuleVersion = {
       label: 'Platino',
       creditLimitCents: 2700, // $27.00 Gift Bonus (+ $9 regen after 6m & $108)
       downPaymentPercent: 30,
-      financingFeeBps: 1000,
+      financingFeeBps: 500, // 5% (2 cuotas) / 2.5% (1 cuota)
       minPointsRequired: 220,
       minCompletedCredits: 0,
       maxAllowedLatePayments: 0,

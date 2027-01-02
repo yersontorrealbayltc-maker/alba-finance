@@ -452,17 +452,95 @@ const DEFAULT_RULE_VERSION = {
   bonusPointsEarlyPayment: 5,
   penaltyPointsLatePayment: 15,
   tiers: {
-    bronce: { tierId: 'bronce', label: 'Bronce', creditLimitCents: 600, downPaymentPercent: 60, financingFeeBps: 1800, minPointsRequired: 0, minCompletedCredits: 0, maxAllowedLatePayments: 0 },
-    plata: { tierId: 'plata', label: 'Plata', creditLimitCents: 900, downPaymentPercent: 50, financingFeeBps: 1500, minPointsRequired: 30, minCompletedCredits: 1, maxAllowedLatePayments: 0 },
-    oro: { tierId: 'oro', label: 'Oro', creditLimitCents: 1800, downPaymentPercent: 40, financingFeeBps: 1200, minPointsRequired: 70, minCompletedCredits: 2, maxAllowedLatePayments: 0 },
-    platino: { tierId: 'platino', label: 'Platino', creditLimitCents: 2700, downPaymentPercent: 30, financingFeeBps: 1000, minPointsRequired: 120, minCompletedCredits: 4, maxAllowedLatePayments: 0 },
+    bronce: { tierId: 'bronce', label: 'Bronce', creditLimitCents: 600, downPaymentPercent: 60, financingFeeBps: 1000, minPointsRequired: 0, minCompletedCredits: 0, maxAllowedLatePayments: 0 },
+    plata: { tierId: 'plata', label: 'Plata', creditLimitCents: 900, downPaymentPercent: 50, financingFeeBps: 800, minPointsRequired: 30, minCompletedCredits: 0, maxAllowedLatePayments: 0 },
+    oro: { tierId: 'oro', label: 'Oro', creditLimitCents: 1800, downPaymentPercent: 40, financingFeeBps: 600, minPointsRequired: 100, minCompletedCredits: 0, maxAllowedLatePayments: 0 },
+    platino: { tierId: 'platino', label: 'Platino', creditLimitCents: 2700, downPaymentPercent: 30, financingFeeBps: 500, minPointsRequired: 220, minCompletedCredits: 0, maxAllowedLatePayments: 0 },
   },
   updatedBy: 'system-simulation',
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
 
 const DEFAULT_DOWN_PAYMENT_PCT = { bronce: 60, plata: 50, oro: 40, platino: 30 };
+const DEFAULT_TWO_INST_SURCHARGE_BPS = { bronce: 1000, plata: 800, oro: 600, platino: 500 };
 const SERVER_SERVICE_CASH_PRICES_CENTS = { sesion: 150, semana: 500, mensualidad: 1800 };
+const MEMBERSHIP_DAYS_BY_PLAN = { mensualidad: 30, semana: 7, sesion: 1 };
+
+function addDaysIsoServer(isoDate, days) {
+  const [y, m, d] = String(isoDate).slice(0, 10).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1, 12, 0, 0));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+
+function diffIsoDaysServer(fromIso, toIso) {
+  const a = Date.parse(`${String(fromIso).slice(0, 10)}T00:00:00Z`);
+  const b = Date.parse(`${String(toIso).slice(0, 10)}T00:00:00Z`);
+  return Math.round((b - a) / 86400000);
+}
+
+function evaluateServerPaymentDateFlag(paymentDateIso, reportDateCaracasIso) {
+  const diff = diffIsoDaysServer(reportDateCaracasIso, paymentDateIso);
+  if (diff > 0) {
+    return {
+      requiresManualDateReview: true,
+      dateFlagReason: `Fecha de pago futura (${paymentDateIso} > hoy ${reportDateCaracasIso}). Requiere revisión del dueño.`,
+    };
+  }
+  if (diff < -3) {
+    return {
+      requiresManualDateReview: true,
+      dateFlagReason: `Fecha de pago con más de 3 días de antigüedad (${Math.abs(diff)} días atrás). Requiere revisión del dueño.`,
+    };
+  }
+  return { requiresManualDateReview: false, dateFlagReason: null };
+}
+
+function computeServerActivatedMembership(plan, todayCaracasIso, existing, nowIso) {
+  const now = nowIso || new Date().toISOString();
+  if (plan === 'sesion') {
+    const prevUses = existing?.plan === 'sesion' && existing.status === 'activa' ? Number(existing.usesRemaining || 0) : 0;
+    return {
+      plan: 'sesion',
+      startDate: todayCaracasIso,
+      endDate: todayCaracasIso,
+      totalDays: 1,
+      usesRemaining: prevUses + 1,
+      status: 'activa',
+      updatedAt: now,
+    };
+  }
+  const durationDays = MEMBERSHIP_DAYS_BY_PLAN[plan] || 30;
+  const hasActiveFutureEnd =
+    existing && existing.plan !== 'sesion' && existing.endDate && String(existing.endDate).slice(0, 10) >= todayCaracasIso;
+  const effectiveStart = hasActiveFutureEnd ? String(existing.endDate).slice(0, 10) : todayCaracasIso;
+  const newEndDate = addDaysIsoServer(effectiveStart, durationDays);
+  const startDate = hasActiveFutureEnd ? String(existing.startDate || todayCaracasIso).slice(0, 10) : todayCaracasIso;
+  const totalDays = hasActiveFutureEnd ? Math.max(durationDays, diffIsoDaysServer(startDate, newEndDate)) : durationDays;
+  return {
+    plan,
+    startDate,
+    endDate: newEndDate,
+    totalDays,
+    status: 'activa',
+    updatedAt: now,
+  };
+}
+
+function computeServerFixedDueDates(serviceModality, installmentCount, startDateIso) {
+  if (serviceModality === 'sesion') {
+    throw new Error('La sesión es solo de contado y no admite financiamiento.');
+  }
+  if (serviceModality === 'semana') {
+    if (installmentCount !== 1) {
+      throw new Error('El plan semanal solo permite inicial + 1 cuota (día 7).');
+    }
+    return [addDaysIsoServer(startDateIso, 7)];
+  }
+  if (installmentCount === 1) return [addDaysIsoServer(startDateIso, 14)];
+  if (installmentCount === 2) return [addDaysIsoServer(startDateIso, 14), addDaysIsoServer(startDateIso, 28)];
+  throw new Error('La mensualidad solo permite 1 cuota (día 14) o 2 cuotas (días 14 y 28).');
+}
 
 function computeServerDownPaymentPlan(cashPriceCents, bonusCents, tierId, installmentCount, rules) {
   const maxPct = Number(rules?.bonusMaxCoveragePercent ?? 50);
@@ -479,14 +557,13 @@ function computeServerDownPaymentPlan(cashPriceCents, bonusCents, tierId, instal
   const downPaymentCents = Math.round((netAfterBonusCents * downPaymentPercent) / 100);
   const financedPrincipalCents = Math.max(0, netAfterBonusCents - downPaymentCents);
 
-  // Surcharge applies ONLY to financedPrincipalCents (never to downPaymentCents)
-  const inf = Number(rules?.bcvMonthlyInflationRate ?? 0.037);
-  const baseMap = rules?.installmentFeeBaseBps || { 1: 630, 2: 1060, 3: 1490 };
-  const factorMap = rules?.installmentInflationFactor || { 1: 1, 2: 2, 3: 3 };
-  const baseBps = Number(baseMap[installmentCount] ?? 1490);
-  const factor = Number(factorMap[installmentCount] ?? installmentCount);
-  const extraBps = inf > Number(rules?.highInflationThreshold ?? 0.1) ? Number(rules?.highInflationExtraBps ?? 500) : 0;
-  const financingFeeBps = Math.round(baseBps + Math.round(inf * 10000) * factor + extraBps);
+  // Single source of truth (NO inflation formula): 2 cuotas = tier financingFeeBps (10/8/6/5%), 1 cuota = exact half
+  const configured2x = rules?.tiers?.[tierId]?.financingFeeBps;
+  const twoInstBps =
+    typeof configured2x === 'number' && Number.isFinite(configured2x) && configured2x >= 0 && configured2x <= 5000
+      ? Math.round(configured2x)
+      : DEFAULT_TWO_INST_SURCHARGE_BPS[tierId] ?? 1000;
+  const financingFeeBps = installmentCount === 1 ? Math.round(twoInstBps / 2) : twoInstBps;
 
   const financingFeeCents = financedPrincipalCents > 0 ? Math.round((financedPrincipalCents * financingFeeBps) / 10000) : 0;
   const totalFinancedCents = financedPrincipalCents + financingFeeCents;
@@ -1327,6 +1404,7 @@ export function createAlbaCreditRouter(options = {}) {
           reviewedBy: null,
           reviewedAt: null,
           confirmedUsdCents: null,
+          ...evaluateServerPaymentDateFlag(normalizedPaymentDate, caracasTodayIso()),
           idempotencyKey,
           createdAt: now,
         };
@@ -1547,6 +1625,7 @@ export function createAlbaCreditRouter(options = {}) {
           appliedBcvEffectiveDate: latestBcv.effectiveDate,
           paymentDate: normalizedPaymentDate,
           receiptImageDataUrl: String(receiptImageDataUrl || '').slice(0, 350000),
+          ...evaluateServerPaymentDateFlag(normalizedPaymentDate, caracasTodayIso()),
           status: 'PENDING',
           idempotencyKey: String(idempotencyKey),
           createdAt: now,
@@ -1760,6 +1839,13 @@ export function createAlbaCreditRouter(options = {}) {
           const nextPoints = Math.round((Number(profile.points || 0) + ptsEarned) * 100) / 100;
           const nextUsed = Math.max(0, Number(profile.usedCreditCents || 0) + totalFinancedCents);
 
+          const nextMembership = computeServerActivatedMembership(
+            reqDoc.serviceModality || 'mensualidad',
+            caracasTodayIso(),
+            profile.membership || null,
+            now
+          );
+
           tx.set(profileRef, {
             ...profile,
             points: nextPoints,
@@ -1769,6 +1855,7 @@ export function createAlbaCreditRouter(options = {}) {
             usedCreditCents: nextUsed,
             availableCreditCents: Math.max(0, nextBonus - nextReserved),
             gymAccessStatus: 'al_dia',
+            membership: nextMembership,
             pointsHistory: [
               ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-19) : []),
               ...(ptsEarned > 0 ? [{ delta: ptsEarned, reason: `Inicial aprobada ($${(downPaymentCents / 100).toFixed(2)} × 0.5 pts/$1)`, createdAt: now }] : []),
@@ -1964,12 +2051,21 @@ export function createAlbaCreditRouter(options = {}) {
             nextGranted.push(nextTier);
           }
 
+          const nextMembershipContado = computeServerActivatedMembership(
+            report.serviceModality || 'mensualidad',
+            caracasTodayIso(),
+            profile.membership || null,
+            now
+          );
+
           tx.set(profileRef, {
             ...draftProfile,
             tierId: nextTier,
             bonusBalanceCents: finalBonus,
             availableCreditCents: Math.max(0, finalBonus - nextReservedAfterUse),
             grantedTiers: nextGranted,
+            gymAccessStatus: 'al_dia',
+            membership: nextMembershipContado,
             pointsHistory: [
               ...(Array.isArray(profile.pointsHistory) ? profile.pointsHistory.slice(-39) : []),
               {
@@ -3473,23 +3569,26 @@ export function createAlbaCreditRouter(options = {}) {
       } = req.body || {};
 
       const customerId = req.albaAuth.uid;
-      if (!['sesion', 'semana', 'mensualidad'].includes(serviceModality)) {
-        res.status(400).json({ error: 'Modalidad de servicio inválida.' });
+      if (serviceModality === 'sesion') {
+        res.status(400).json({ error: 'La sesión es solo de contado y no admite financiamiento.' });
         return;
       }
-      if (!Number.isInteger(installmentCount) || installmentCount < 1 || installmentCount > 3) {
-        res.status(400).json({ error: 'El plan debe tener entre 1 y 3 cuotas.' });
+      if (!['semana', 'mensualidad'].includes(serviceModality)) {
+        res.status(400).json({ error: 'Modalidad de servicio inválida (use mensualidad o semana).' });
         return;
       }
-      if (!Array.isArray(dueDates) || dueDates.length !== installmentCount) {
-        res.status(400).json({ error: 'Las fechas de vencimiento no coinciden con las cuotas.' });
+      const todayIso = caracasTodayIso();
+      let fixedDueDates;
+      try {
+        fixedDueDates = computeServerFixedDueDates(serviceModality, Number(installmentCount), todayIso);
+      } catch (e) {
+        res.status(400).json({ error: e instanceof Error ? e.message : 'Plan de cuotas inválido.' });
         return;
       }
 
       const rules = await getActiveRuleVersion(adminDb);
       const budgetBase = await computeMonthlyBonusBudget(adminDb, rules);
       const curYm = budgetBase.month;
-      const todayIso = caracasTodayIso();
       const now = new Date().toISOString();
 
       // Pre-lending checks outside transaction (contracts & overdue installments)
@@ -3600,7 +3699,7 @@ export function createAlbaCreditRouter(options = {}) {
           serviceModality,
           servicePeriodKey: String(servicePeriodKey || ''),
           installmentCount,
-          dueDates,
+          dueDates: fixedDueDates,
           cashPriceCents: dpPlan.cashPriceCents,
           bonusReservedCents: dpPlan.bonusAppliedCents,
           netAfterBonusCents: dpPlan.netAfterBonusCents,
@@ -3860,11 +3959,13 @@ export function createAlbaCreditRouter(options = {}) {
         return;
       }
 
-      const latestBcv = isBinance ? null : await getLatestOfficialBcvRate(adminDb, paymentDate);
+      const reportDateCaracas = caracasTodayIso();
+      const dateFlag = evaluateServerPaymentDateFlag(paymentDate, reportDateCaracas);
+      const latestBcv = isBinance ? null : await getLatestOfficialBcvRate(adminDb, reportDateCaracas);
       const bcv = isBinance
-        ? { available: true, rate: 1, effectiveDate: paymentDate }
+        ? { available: true, rate: 1, effectiveDate: reportDateCaracas }
         : latestBcv && Number(latestBcv.rate) > 0
-          ? { available: true, rate: Number(latestBcv.rate), effectiveDate: latestBcv.effectiveDate || paymentDate }
+          ? { available: true, rate: Number(latestBcv.rate), effectiveDate: latestBcv.effectiveDate || reportDateCaracas }
           : { available: false, rate: null, effectiveDate: null, warning: 'Tasa BCV no disponible.' };
       if (!isBinance && (!bcv.available || !bcv.rate)) {
         res.status(400).json({ error: bcv.warning || 'Tasa BCV no disponible.' });
@@ -3922,6 +4023,8 @@ export function createAlbaCreditRouter(options = {}) {
           appliedBcvRate: bcv.rate,
           appliedBcvEffectiveDate: bcv.effectiveDate,
           paymentDate,
+          requiresManualDateReview: dateFlag.requiresManualDateReview,
+          dateFlagReason: dateFlag.dateFlagReason,
           receiptImageDataUrl: String(receiptImageDataUrl || ''),
           status: 'IN_REVIEW',
           idempotencyKey: String(idempotencyKey || `init_${creditRequestId}_${normRef}`),
@@ -4246,6 +4349,10 @@ export function createAlbaCreditRouter(options = {}) {
           createdAt: now,
         });
 
+        const nextMembershipCash = inferredModality
+          ? computeServerActivatedMembership(inferredModality, caracasTodayIso(), profile.membership, now)
+          : profile.membership || null;
+
         tx.set(profileRef, {
           ...draftProfile,
           tierId: nextTier,
@@ -4256,6 +4363,7 @@ export function createAlbaCreditRouter(options = {}) {
           grantedTiers: nextGranted,
           availableCreditCents: Math.max(0, nextBonus - Number(profile.bonusReservedCents || 0)),
           pointsHistory: nextHistory,
+          ...(nextMembershipCash ? { membership: nextMembershipCash } : {}),
         });
 
         if (upgraded) {
@@ -4839,9 +4947,10 @@ export function createAlbaCreditRouter(options = {}) {
       // 1. Run full Compliance & Collections Ladder (replaces old percentage mora with unique $1 fixed fee at Day 3)
       const ladderStats = await runComplianceLadderEvaluation(adminDb, todayIso, 'cron_daily');
       await expireOverdueDownPayments(adminDb);
+      const memStats = await runMembershipExpiryReminders(adminDb, todayIso);
       const markedOverdue = ladderStats.markedOverdue;
       const moraUpdated = ladderStats.fixedFeesApplied;
-      const remindersSent = ladderStats.remindersSent;
+      const remindersSent = ladderStats.remindersSent + memStats.membershipRemindersSent;
 
       // 2. Generate recurring monthly expenses due today (idempotent by month)
       const recSnap = await adminDb.collection('recurring_expenses').get();
@@ -5846,6 +5955,289 @@ export function createAlbaCreditRouter(options = {}) {
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Error generando expediente.' });
+    }
+  });
+
+  // =========================================================================
+  // 23. MEMBERSHIPS: EXPIRY REMINDERS (5/2/0d), SESSION CHECK-IN & ADMIN PAGINATED LIST (20/page)
+  // =========================================================================
+  async function runMembershipExpiryReminders(adminDb, todayIso) {
+    const profSnap = await adminDb.collection('credit_profiles').get();
+    const now = new Date().toISOString();
+    let membershipRemindersSent = 0;
+    let membershipsExpired = 0;
+
+    for (const d of profSnap.docs) {
+      const p = d.data();
+      const m = p.membership;
+      if (!m || m.plan === 'sesion' || !m.endDate) continue;
+      const daysLeft = diffIsoDaysServer(todayIso, m.endDate);
+      if (daysLeft < 0 && m.status === 'activa') {
+        await adminDb.collection('credit_profiles').doc(d.id).update({
+          membership: { ...m, status: 'vencida', updatedAt: now },
+        });
+        membershipsExpired += 1;
+        continue;
+      }
+      if (daysLeft === 5 || daysLeft === 2 || daysLeft === 0) {
+        const remId = `MEM_REM_${d.id}_${daysLeft}_${todayIso}`;
+        const remRef = adminDb.collection('notifications').doc(remId);
+        const remSnap = await remRef.get();
+        if (!remSnap.exists) {
+          const title =
+            daysLeft === 0
+              ? 'Tu membresía vence hoy'
+              : `Tu membresía vence en ${daysLeft} días`;
+          const body =
+            daysLeft === 0
+              ? `Tu plan (${m.plan}) vence hoy (${m.endDate}). Renueva ahora para seguir entrenando sin interrupciones.`
+              : `Te quedan ${daysLeft} días en tu plan (${m.plan}, vence ${m.endDate}). Si renuevas antes, tus días nuevos se suman desde tu fecha final.`;
+          await remRef.set({
+            recipientUid: d.id,
+            title,
+            body,
+            category: 'membresia_aviso',
+            read: false,
+            createdAt: now,
+          });
+          membershipRemindersSent += 1;
+        }
+      }
+    }
+    return { membershipRemindersSent, membershipsExpired };
+  }
+
+  // Staff/Owner Check-in: verifies access AND deducts 1 use if client's active plan is 'sesion'
+  router.post('/compliance/check-in/:customerId', async (req, res) => {
+    if (req.albaAuth.role !== 'owner' && req.albaAuth.role !== 'staff') {
+      res.status(403).json({ error: 'Solo personal autorizado puede registrar entradas.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { customerId } = req.params;
+      const now = new Date().toISOString();
+      const todayIso = caracasTodayIso();
+
+      const out = await adminDb.runTransaction(async (tx) => {
+        const profRef = adminDb.collection('credit_profiles').doc(customerId);
+        const profSnap = await tx.get(profRef);
+        const prof = profSnap.exists ? profSnap.data() : null;
+        if (prof?.gymAccessStatus === 'en_pausa') {
+          return { allowed: false, gymAccessStatus: 'en_pausa', sessionDeducted: false, usesRemaining: 0 };
+        }
+        const m = prof?.membership || null;
+        if (m && m.plan === 'sesion') {
+          const uses = Math.max(0, Number(m.usesRemaining || 0));
+          if (uses <= 0 || m.status !== 'activa') {
+            return { allowed: false, gymAccessStatus: 'en_pausa', sessionDeducted: false, usesRemaining: 0, reason: 'Sin sesiones disponibles' };
+          }
+          const nextUses = uses - 1;
+          const nextMem = {
+            ...m,
+            usesRemaining: nextUses,
+            status: nextUses > 0 ? 'activa' : 'usada',
+            updatedAt: now,
+          };
+          tx.update(profRef, { membership: nextMem, lastReviewedAt: now });
+          tx.set(adminDb.collection('audit_logs').doc(), {
+            actorUid: req.albaAuth.uid,
+            actorEmail: req.albaAuth.email,
+            action: 'SESSION_CHECK_IN',
+            targetId: customerId,
+            details: `Entrada por sesión descontada (${uses} -> ${nextUses} usos restantes).`,
+            createdAt: now,
+          });
+          return { allowed: true, gymAccessStatus: 'al_dia', sessionDeducted: true, usesRemaining: nextUses, membership: nextMem };
+        }
+        const activeByDate = Boolean(m && m.endDate && diffIsoDaysServer(todayIso, m.endDate) >= 0);
+        return {
+          allowed: true,
+          gymAccessStatus: 'al_dia',
+          sessionDeducted: false,
+          membershipActive: activeByDate,
+          daysLeft: m?.endDate ? Math.max(0, diffIsoDaysServer(todayIso, m.endDate)) : 0,
+        };
+      });
+
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error registrando entrada.' });
+    }
+  });
+
+  async function buildAdminMembershipRows(adminDb, todayIso) {
+    const [usersSnap, profSnap, instSnap, legacySnap] = await Promise.all([
+      adminDb.collection('users').get(),
+      adminDb.collection('credit_profiles').get(),
+      adminDb.collection('credit_installments').get(),
+      adminDb.collection('fiado_accounts').get(),
+    ]);
+
+    const profByUid = new Map(profSnap.docs.map((d) => [d.id, d.data()]));
+    const legacyByUid = new Map(legacySnap.docs.map((d) => [d.id, d.data()]));
+    const debtByUid = new Map();
+    const overdueDaysByUid = new Map();
+
+    for (const d of instSnap.docs) {
+      const inst = d.data();
+      if (inst.status === 'pagada' || inst.status === 'cancelada' || Number(inst.remainingUsdCents || 0) <= 0) continue;
+      const uid = inst.customerId;
+      if (!uid) continue;
+      debtByUid.set(uid, (debtByUid.get(uid) || 0) + Math.round(Number(inst.remainingUsdCents || 0)));
+      const due = String(inst.dueDate || '').slice(0, 10);
+      if (due && due < todayIso) {
+        const od = Math.max(1, diffIsoDaysServer(due, todayIso));
+        if (od > (overdueDaysByUid.get(uid) || 0)) overdueDaysByUid.set(uid, od);
+      }
+    }
+
+    const rows = [];
+    for (const d of usersSnap.docs) {
+      const u = d.data();
+      if (u.role && u.role !== 'client') continue;
+      const uid = d.id;
+      const prof = profByUid.get(uid);
+      const legacy = legacyByUid.get(uid);
+      const legacyDebtCents = legacy ? Math.round(Number(legacy.currentDebt || 0) * 100) : 0;
+      const debtUsdCents = (debtByUid.get(uid) || 0) + legacyDebtCents;
+      const overdueDays = overdueDaysByUid.get(uid) || 0;
+      const m = prof?.membership || null;
+
+      let plan = m?.plan || null;
+      let endDate = m?.endDate || null;
+      let totalDays = m?.totalDays || 0;
+      let usesRemaining = m?.plan === 'sesion' ? Math.max(0, Number(m.usesRemaining || 0)) : 0;
+      let daysLeft = null;
+      let membershipStatus = 'sin_plan';
+
+      if (m) {
+        if (m.plan === 'sesion') {
+          membershipStatus = usesRemaining > 0 ? 'activa' : 'vencida';
+          daysLeft = usesRemaining;
+        } else if (m.endDate) {
+          daysLeft = diffIsoDaysServer(todayIso, m.endDate);
+          membershipStatus = daysLeft >= 0 ? 'activa' : 'vencida';
+        }
+      }
+
+      // Urgency score (higher = more urgent): overdue debt > expired > expiring <= 3d > active
+      let urgency = 0;
+      if (overdueDays > 0) urgency += 10000 + overdueDays * 10;
+      if (debtUsdCents > 0) urgency += 5000 + Math.min(4000, debtUsdCents);
+      if (membershipStatus === 'vencida') urgency += 3000;
+      else if (membershipStatus === 'activa' && typeof daysLeft === 'number' && daysLeft <= 3) urgency += 2000 + (3 - daysLeft) * 100;
+      else if (membershipStatus === 'activa' && typeof daysLeft === 'number') urgency += Math.max(0, 1000 - daysLeft);
+
+      rows.push({
+        uid,
+        fullName: String(u.fullName || u.email || 'Cliente'),
+        phone: String(u.phone || ''),
+        idNumber: String(u.idNumber || ''),
+        tierId: prof?.tierId || 'bronce',
+        plan,
+        endDate,
+        totalDays,
+        daysLeft,
+        usesRemaining,
+        membershipStatus,
+        debtUsdCents,
+        overdueDays,
+        gymAccessStatus: prof?.gymAccessStatus || 'al_dia',
+        urgency,
+      });
+    }
+
+    return rows;
+  }
+
+  // Admin Summary: 4 counters (Activos, Vencen en 3 días, Vencidos, Con deuda)
+  router.get('/memberships/admin-summary', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede consultar el resumen de membresías.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const todayIso = caracasTodayIso();
+      const rows = await buildAdminMembershipRows(adminDb, todayIso);
+      let active = 0;
+      let expiringIn3Days = 0;
+      let expired = 0;
+      let withDebt = 0;
+
+      for (const r of rows) {
+        if (r.membershipStatus === 'activa') {
+          active += 1;
+          if (r.plan !== 'sesion' && typeof r.daysLeft === 'number' && r.daysLeft >= 0 && r.daysLeft <= 3) {
+            expiringIn3Days += 1;
+          }
+        } else if (r.membershipStatus === 'vencida') {
+          expired += 1;
+        }
+        if (r.debtUsdCents > 0) withDebt += 1;
+      }
+
+      res.json({ date: todayIso, totalClients: rows.length, active, expiringIn3Days, expired, withDebt });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error calculando contadores.' });
+    }
+  });
+
+  // Admin Paginated Client List (20 per page, sorted by urgency, search + filter)
+  router.get('/memberships/admin-list', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede consultar la lista paginada.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const todayIso = caracasTodayIso();
+      const filter = String(req.query.filter || 'all');
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+      const pageSize = Math.min(50, Math.max(1, parseInt(String(req.query.pageSize || '20'), 10) || 20));
+
+      let rows = await buildAdminMembershipRows(adminDb, todayIso);
+
+      if (filter === 'active') {
+        rows = rows.filter((r) => r.membershipStatus === 'activa');
+      } else if (filter === 'expiring_3d') {
+        rows = rows.filter(
+          (r) => r.membershipStatus === 'activa' && r.plan !== 'sesion' && typeof r.daysLeft === 'number' && r.daysLeft >= 0 && r.daysLeft <= 3
+        );
+      } else if (filter === 'expired') {
+        rows = rows.filter((r) => r.membershipStatus === 'vencida');
+      } else if (filter === 'with_debt') {
+        rows = rows.filter((r) => r.debtUsdCents > 0);
+      }
+
+      if (q) {
+        rows = rows.filter(
+          (r) =>
+            r.fullName.toLowerCase().includes(q) ||
+            r.idNumber.toLowerCase().includes(q) ||
+            r.phone.toLowerCase().includes(q)
+        );
+      }
+
+      rows.sort((a, b) => b.urgency - a.urgency || a.fullName.localeCompare(b.fullName));
+
+      const total = rows.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const safePage = Math.min(page, totalPages);
+      const startIdx = (safePage - 1) * pageSize;
+      const items = rows.slice(startIdx, startIdx + pageSize);
+
+      res.json({
+        page: safePage,
+        pageSize,
+        total,
+        totalPages,
+        items,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error listando clientes.' });
     }
   });
 

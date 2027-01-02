@@ -420,6 +420,39 @@ export const OwnerConfigModule: React.FC<{
           })}
         </div>
 
+        <div className="space-y-2 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <p className="text-xs font-extrabold text-white">Recargo sobre lo financiado (2 cuotas)</p>
+            <span className="text-[11px] text-[#94a3b8]">1 cuota aplica exactamente la mitad · Sin fórmula de inflación</span>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-4">
+            {(['bronce', 'plata', 'oro', 'platino'] as const).map((tid) => {
+              const fallbackBps = tid === 'bronce' ? 1000 : tid === 'plata' ? 800 : tid === 'oro' ? 600 : 500;
+              const currentPct = ((ruleForm.tiers[tid].financingFeeBps ?? fallbackBps) / 100);
+              return (
+                <Input
+                  key={`fee_${tid}`}
+                  label={`${tid.toUpperCase()} 2c (%) · 1c=${(currentPct / 2).toFixed(1)}%`}
+                  type="number"
+                  step="0.5"
+                  value={String(currentPct)}
+                  onChange={(e) => {
+                    const pct = Math.min(50, Math.max(0, Number(e.target.value) || 0));
+                    setRuleForm({
+                      ...ruleForm,
+                      tiers: {
+                        ...ruleForm.tiers,
+                        [tid]: { ...ruleForm.tiers[tid], financingFeeBps: Math.round(pct * 100) },
+                      },
+                    });
+                    setDirtyRule(true);
+                  }}
+                />
+              );
+            })}
+          </div>
+        </div>
+
         <div className="grid gap-3 sm:grid-cols-4">
           <Input
             label="Tope por pago (%)"

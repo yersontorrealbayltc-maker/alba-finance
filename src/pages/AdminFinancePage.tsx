@@ -72,6 +72,7 @@ import { OwnerCollectionsModule } from '../components/admin/OwnerCollectionsModu
 import { OwnerReportsModule } from '../components/admin/OwnerReportsModule';
 import { OwnerConfigModule, OwnerTeamModule } from '../components/admin/OwnerConfigAndTeamModule';
 import { OwnerFinanzasModule, type FinanzasTab } from '../components/admin/OwnerFinanzasModule';
+import { OwnerMembershipsSummaryWidget } from '../components/admin/OwnerMembershipsSummaryWidget';
 
 type AdminModuleId =
   | 'resumen'
@@ -757,6 +758,13 @@ export const AdminFinancePage: React.FC = () => {
                 </p>
               </button>
             </div>
+
+            {/* 3b. Membresías y asistencia (4 contadores clicables + lista paginada 20/pág) */}
+            <OwnerMembershipsSummaryWidget
+              onCollect={() => {
+                setActiveMod('cobranza');
+              }}
+            />
 
             {/* 4. Requiere tu atención */}
             <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4">

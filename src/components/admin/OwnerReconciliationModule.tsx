@@ -764,18 +764,50 @@ export const OwnerReconciliationModule: React.FC<Props> = ({ initialSubTab, init
                     </div>
                     <div className="flex justify-between gap-2">
                       <span className="text-[#94a3b8]">Fecha de pago</span>
-                      <strong className="text-right text-[#f1f5f9]">{formatShortDate(rep.paymentDate)}</strong>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-[#94a3b8]">Monto reportado</span>
-                      <strong className="text-right text-[#f1f5f9]">{formatVesCents(rep.reportedAmountVesCents)}</strong>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-[#94a3b8]">Esperado</span>
-                      <strong className="text-right text-[#f1f5f9]">
-                        {formatVesCents(rep.expectedAmountVesCents)} ({formatUsdCents(rep.expectedAmountUsdCents)})
+                      <strong
+                        className={`text-right ${
+                          rep.requiresManualDateReview ? 'text-rose-400' : 'text-[#f1f5f9]'
+                        }`}
+                      >
+                        {formatShortDate(rep.paymentDate)}
+                        {rep.requiresManualDateReview ? ' ⚠️' : ''}
                       </strong>
                     </div>
+                    {rep.requiresManualDateReview && (
+                      <div className="rounded-xl border border-rose-500/50 bg-rose-500/15 px-3 py-2 text-[11px] font-bold text-rose-200">
+                        ⚠️ {rep.dateFlagReason || 'Fecha de pago futura o con más de 3 días de antigüedad. Requiere revisión manual.'}
+                      </div>
+                    )}
+                    {(() => {
+                      const diffCents = rep.reportedAmountVesCents - rep.expectedAmountVesCents;
+                      const isMismatch = Math.abs(diffCents) > 100;
+                      return (
+                        <>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-[#94a3b8]">Monto reportado</span>
+                            <strong
+                              className={`text-right ${
+                                isMismatch ? 'text-rose-400 underline decoration-rose-400/60' : 'text-[#f1f5f9]'
+                              }`}
+                            >
+                              {formatVesCents(rep.reportedAmountVesCents)}
+                            </strong>
+                          </div>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-[#94a3b8]">Esperado</span>
+                            <strong className="text-right text-[#f1f5f9]">
+                              {formatVesCents(rep.expectedAmountVesCents)} ({formatUsdCents(rep.expectedAmountUsdCents)})
+                            </strong>
+                          </div>
+                          {isMismatch && (
+                            <div className="rounded-xl border border-rose-500/50 bg-rose-500/15 px-3 py-2 text-[11px] font-bold text-rose-200">
+                              ⚠️ Diferencia de monto: {diffCents > 0 ? '+' : '-'}
+                              {formatVesCents(Math.abs(diffCents))} respecto al monto esperado. Verifica el extracto antes de aprobar.
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                     <div className="flex justify-between gap-2">
                       <span className="text-[#94a3b8]">Tasa BCV</span>
                       <strong className="text-right text-[#94a3b8]">

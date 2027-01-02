@@ -472,4 +472,63 @@ export const albaCreditApi = {
       note: string;
     }>(`/compliance/dossier/${encodeURIComponent(customerId)}`);
   },
+
+  checkInClient(customerId: string) {
+    return apiRequest<{
+      allowed: boolean;
+      gymAccessStatus: 'al_dia' | 'en_pausa';
+      sessionDeducted: boolean;
+      usesRemaining?: number;
+      daysLeft?: number;
+      reason?: string;
+    }>(`/compliance/check-in/${encodeURIComponent(customerId)}`, {
+      method: 'POST',
+    });
+  },
+
+  getMembershipAdminSummary() {
+    return apiRequest<{
+      date: string;
+      totalClients: number;
+      active: number;
+      expiringIn3Days: number;
+      expired: number;
+      withDebt: number;
+    }>('/memberships/admin-summary');
+  },
+
+  getMembershipAdminList(params: {
+    filter?: 'all' | 'active' | 'expiring_3d' | 'expired' | 'with_debt';
+    q?: string;
+    page?: number;
+    pageSize?: number;
+  }) {
+    const qs = new URLSearchParams();
+    if (params.filter) qs.set('filter', params.filter);
+    if (params.q) qs.set('q', params.q);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+    return apiRequest<{
+      page: number;
+      pageSize: number;
+      total: number;
+      totalPages: number;
+      items: Array<{
+        uid: string;
+        fullName: string;
+        phone: string;
+        idNumber: string;
+        tierId: string;
+        plan: 'mensualidad' | 'semana' | 'sesion' | null;
+        endDate: string | null;
+        totalDays: number;
+        daysLeft: number | null;
+        usesRemaining: number;
+        membershipStatus: 'activa' | 'vencida' | 'sin_plan';
+        debtUsdCents: number;
+        overdueDays: number;
+        gymAccessStatus: 'al_dia' | 'en_pausa';
+      }>;
+    }>(`/memberships/admin-list?${qs.toString()}`);
+  },
 };

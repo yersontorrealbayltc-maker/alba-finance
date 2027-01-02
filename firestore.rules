@@ -838,26 +838,8 @@ service cloud.firestore {
     match /credit_requests/{requestId} {
       allow get: if isAuthorizedStaff() || (isAuthenticated() && resource != null && resource.data.customerId == request.auth.uid);
       allow list: if isAuthorizedStaff() || (isAuthenticated() && resource.data.customerId == request.auth.uid);
-      allow create: if isAuthenticated()
-        && isValidCreditRequest(request.resource.data)
-        && request.resource.data.customerId == request.auth.uid
-        && request.resource.data.status == 'pendiente'
-        && !('rejectionReason' in request.resource.data)
-        && !('reviewedBy' in request.resource.data)
-        && !('reviewedAt' in request.resource.data);
-      allow update: if isAuthorizedStaff()
-        && isValidCreditRequest(request.resource.data)
-        && resource.data.status == 'pendiente'
-        && request.resource.data.status in ['aprobada', 'rechazada']
-        && areImmutableFieldsUnchanged([
-          'customerId', 'customerName', 'serviceModality', 'servicePeriodKey',
-          'installmentCount', 'dueDates', 'estimatedTotalUsdCents', 'bonusReservedCents', 'createdAt'
-        ])
-        && 'reviewedBy' in request.resource.data
-        && 'reviewedAt' in request.resource.data
-        && request.resource.data.reviewedBy == request.auth.uid
-        && isNonEmptyString(request.resource.data.reviewedAt, 64);
-      allow delete: if false;
+      // Nadie crea ni aprueba credit_requests directo desde el cliente; solo el servidor (Admin SDK).
+      allow create, update, delete: if false;
     }
 
     match /shift_closings/{closingId} {

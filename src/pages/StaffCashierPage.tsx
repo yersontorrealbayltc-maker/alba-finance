@@ -537,13 +537,38 @@ export const StaffCashierPage: React.FC = () => {
                           <p className="truncate text-sm font-extrabold text-white">{c.fullName}</p>
                           {c.idNumber && <p className="text-[11px] text-slate-300">C.I. {c.idNumber}</p>}
                         </div>
-                        <span
-                          className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-extrabold uppercase tracking-wide ${
-                            ok ? 'bg-emerald-500 text-slate-950' : 'bg-rose-500 text-white'
-                          }`}
-                        >
-                          {ok ? 'Al día' : 'En pausa'}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span
+                            className={`rounded-full px-3 py-1.5 text-xs font-extrabold uppercase tracking-wide ${
+                              ok ? 'bg-emerald-500 text-slate-950' : 'bg-rose-500 text-white'
+                            }`}
+                          >
+                            {ok ? 'Al día' : 'En pausa'}
+                          </span>
+                          {ok && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={async () => {
+                                try {
+                                  const res = await albaCreditApi.checkInClient(c.uid);
+                                  if (res.sessionDeducted) {
+                                    toast.success('Entrada registrada', `Sesión descontada (${res.usesRemaining ?? 0} restantes).`);
+                                  } else if (res.allowed) {
+                                    toast.success('Entrada verificada', `${c.fullName} puede pasar.`);
+                                  } else {
+                                    toast.warning('Acceso en pausa', res.reason || 'Pasar por administración.');
+                                  }
+                                } catch (err) {
+                                  toast.error('Error registrando entrada', err instanceof Error ? err.message : '');
+                                }
+                              }}
+                              className="min-h-[36px] rounded-[10px]"
+                            >
+                              Entrada
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     );
                   })

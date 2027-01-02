@@ -58,6 +58,11 @@ import {
   type ComplianceConfig,
   type PaymentAgreementRecord,
 } from '../../shared/albaCredit/complianceEngine';
+import {
+  computeUnifiedPlanQuote,
+  evaluateMembershipDisplay,
+  getTierSurchargeBps,
+} from '../../shared/albaCredit/plansEngine';
 import { Badge, Button, Card, DateRange, EmptyState, HelpTerm, Input, Skeleton, Stepper, Tabs } from '../components/ui/Primitives';
 import { BottomNav, BottomSheet, CoachMark, Modal } from '../components/ui/Overlays';
 import { useToast } from '../components/ui/ToastProvider';
@@ -145,7 +150,7 @@ export const ClientCreditHub: React.FC = () => {
   const [simOpen, setSimOpen] = useState(false);
   const [simStep, setSimStep] = useState(0);
   const [simModality, setSimModality] = useState<ServiceModality>('mensualidad');
-  const [simCount, setSimCount] = useState(3);
+  const [simCount, setSimCount] = useState(2);
   const [simSelectedDays, setSimSelectedDays] = useState<number[]>([]);
   const [simBonusCents, setSimBonusCents] = useState(0);
   const [simAcceptedTerms, setSimAcceptedTerms] = useState(false);
@@ -432,24 +437,39 @@ export const ClientCreditHub: React.FC = () => {
   });
   const effectiveSimBonusCents = Math.min(simBonusCents, simBonusCap.maxUsableCents);
 
+  const effectiveSimModality: 'mensualidad' | 'semana' = simModality === 'semana' ? 'semana' : 'mensualidad';
+  const effectiveSimCount: 1 | 2 = effectiveSimModality === 'semana' ? 1 : simCount === 1 ? 1 : 2;
+
   const simPreview = (() => {
     try {
-      return previewCreditPlan({
-        cashPriceCents: simCashPriceCents,
-        bonusAppliedCents: effectiveSimBonusCents,
+      const q = computeUnifiedPlanQuote({
+        serviceModality: effectiveSimModality,
         tierId: currentTierId,
-        installmentCount: simCount,
+        installmentCount: effectiveSimCount,
+        startDateIso: today,
+        bonusRequestedCents: effectiveSimBonusCents,
         ruleVersion,
-        dueDates: activeSimDates,
-        includeDownPayment: true,
       });
+      return {
+        cashPriceCents: q.cashPriceCents,
+        bonusAppliedCents: q.bonusAppliedCents,
+        netPrincipalCents: q.netAfterBonusCents,
+        downPaymentPercent: q.downPaymentPercent,
+        downPaymentCents: q.downPaymentCents,
+        financedPrincipalCents: q.financedPrincipalCents,
+        financingFeeBps: q.surchargeBps,
+        financingFeeCents: q.surchargeCents,
+        totalFinancedCents: q.laterTotalCents,
+        totalCustomerPayableCents: q.totalPayableCents,
+        installments: q.installments,
+      };
     } catch {
       return null;
     }
   })();
 
-  // Rule 1B-G: 300ms animated count-down when adjusting Gift Bonus
-  const targetSimTotal = simPreview?.totalCustomerPayableCents ?? simPreview?.totalFinancedCents ?? 0;
+  // Rule 1B-G: 250ms animated count-down when adjusting Gift Bonus
+  const targetSimTotal = simPreview?.totalCustomerPayableCents ?? 0;
   useEffect(() => {
     if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       setAnimatedSimTotal(targetSimTotal);
@@ -553,11 +573,11 @@ export const ClientCreditHub: React.FC = () => {
     setSimSubmitting(true);
     try {
       await albaCreditApi.submitCreditRequest({
-        serviceModality: simModality,
-        servicePeriodKey: computePeriodKey(simModality),
-        installmentCount: simCount,
-        dueDates: activeSimDates,
-        estimatedTotalUsdCents: simPreview.totalFinancedCents,
+        serviceModality: effectiveSimModality,
+        servicePeriodKey: computePeriodKey(effectiveSimModality),
+        installmentCount: effectiveSimCount,
+        dueDates: simPreview.installments.map((i) => i.dueDate),
+        estimatedTotalUsdCents: simPreview.totalCustomerPayableCents,
         bonusReservedCents: effectiveSimBonusCents,
         contractAccepted: simAcceptedTerms,
       });
@@ -737,6 +757,122 @@ export const ClientCreditHub: React.FC = () => {
             </div>
             <Badge tone="info">Nivel {activeTierRule.label}</Badge>
           </div>
+
+          {/* 0. Anillo de Membresía (Conteo de días en hora Caracas + botón Renovar desde 5 días antes) */}
+          {(() => {
+            const memInfo = evaluateMembershipDisplay(creditProfile?.membership || null, today);
+            const ringColor =
+              memInfo.color === 'green'
+                ? '#10b981'
+                : memInfo.color === 'amber'
+                  ? '#f59e0b'
+                  : memInfo.color === 'red'
+                    ? '#f43f5e'
+                    : '#64748b';
+            const badgeTone =
+              memInfo.color === 'green'
+                ? 'success'
+                : memInfo.color === 'amber'
+                  ? 'warning'
+                  : memInfo.color === 'red'
+                    ? 'danger'
+                    : 'neutral';
+            const pct = memInfo.hasMembership
+              ? Math.max(4, Math.min(100, Math.round((memInfo.daysLeft / Math.max(1, memInfo.totalDays)) * 100)))
+              : 0;
+            const ringData = [
+              { name: 'restante', value: pct },
+              { name: 'usado', value: Math.max(0, 100 - pct) },
+            ];
+            return (
+              <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 transition-all duration-250">
+                <div className="flex items-center gap-4">
+                  <div className="relative h-20 w-20 shrink-0">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={ringData}
+                          dataKey="value"
+                          innerRadius={27}
+                          outerRadius={36}
+                          startAngle={90}
+                          endAngle={-270}
+                          stroke="none"
+                          animationDuration={250}
+                        >
+                          <Cell fill={ringColor} />
+                          <Cell fill="#1e293b" />
+                        </Pie>
+                      </PieChart>
+                    </ResponsiveContainer>
+                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center tabular-nums">
+                      <span className="text-base font-extrabold text-white">{memInfo.daysLeft}</span>
+                      <span className="text-[9px] font-bold uppercase text-[#94a3b8]">
+                        {memInfo.plan === 'sesion' ? 'uso' : 'días'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge tone={badgeTone}>
+                        {memInfo.color === 'green'
+                          ? 'Activa'
+                          : memInfo.color === 'amber'
+                            ? 'Por vencer'
+                            : memInfo.color === 'red'
+                              ? 'Urgente'
+                              : 'Vencida'}
+                      </Badge>
+                      {memInfo.plan && (
+                        <span className="text-[11px] font-bold uppercase text-[#94a3b8]">{memInfo.plan}</span>
+                      )}
+                    </div>
+                    <p className="text-sm font-extrabold text-white tabular-nums">{memInfo.label}</p>
+                    <p className="text-[11px] text-[#94a3b8]">
+                      {memInfo.endDate && memInfo.plan !== 'sesion'
+                        ? `Fecha final: ${formatShortDate(memInfo.endDate)}`
+                        : memInfo.plan === 'sesion'
+                          ? 'Se descuenta al verificar tu entrada en caja'
+                          : 'Activa tu plan de contado o a cuotas'}
+                    </p>
+                  </div>
+                </div>
+
+                {memInfo.canRenew && (
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => {
+                        setContadoPrefill({ service: memInfo.plan === 'semana' ? 'semana' : 'mensualidad' });
+                        setPayMode('contado');
+                        setContadoWizardOpen(true);
+                        setTab('pagar');
+                      }}
+                      className="min-h-[46px] w-full rounded-[12px]"
+                    >
+                      Renovar · Contado
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={hasOverdue}
+                      onClick={() => {
+                        setSimModality(memInfo.plan === 'semana' ? 'semana' : 'mensualidad');
+                        setSimCount(memInfo.plan === 'semana' ? 1 : 2);
+                        setSimStep(0);
+                        setSimBonusCents(0);
+                        setSimOpen(true);
+                      }}
+                      className="min-h-[46px] w-full rounded-[12px]"
+                    >
+                      {hasOverdue ? 'Fiado (paga atraso)' : 'Renovar · Fiado'}
+                    </Button>
+                  </div>
+                )}
+              </Card>
+            );
+          })()}
 
           {/* Compliance Alert Banner (Red when overdue, Amber when paused by payment review, Emerald when approved agreement) */}
           {complianceEval.overdueDays > 0 && !complianceEval.pausedByReview && !complianceEval.pausedByAgreement && (
@@ -1727,87 +1863,128 @@ export const ClientCreditHub: React.FC = () => {
             <div className="space-y-2.5">
               {(
                 [
-                  { id: 'sesion', name: 'Sesión individual', price: '$1.50' },
-                  { id: 'semana', name: 'Plan semanal', price: '$5.00' },
-                  { id: 'mensualidad', name: 'Mensualidad completa', price: '$18.00' },
+                  {
+                    id: 'mensualidad',
+                    name: 'Mensualidad completa',
+                    sub: '30 días · Inicial + 1 o 2 cuotas (días 14 y 28)',
+                    price: '$18.00',
+                  },
+                  {
+                    id: 'semana',
+                    name: 'Plan semanal',
+                    sub: '7 días · Inicial + 1 cuota (día 7)',
+                    price: '$5.00',
+                  },
                 ] as const
               ).map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setSimModality(opt.id)}
-                  className={`flex min-h-[56px] w-full items-center justify-between rounded-2xl border px-4 text-sm font-bold ${
-                    simModality === opt.id ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                  onClick={() => {
+                    setSimModality(opt.id);
+                    if (opt.id === 'semana') setSimCount(1);
+                  }}
+                  className={`flex min-h-[60px] w-full items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-left transition-colors duration-[250ms] ${
+                    effectiveSimModality === opt.id
+                      ? 'border-[#f97316] bg-orange-500/15 text-white'
+                      : 'border-[#1e293b] bg-[#090b10] text-slate-300'
                   }`}
                 >
-                  <span>{opt.name}</span>
-                  <span className="text-orange-300 tabular-nums">{opt.price}</span>
+                  <div className="min-w-0">
+                    <span className="block text-sm font-bold">{opt.name}</span>
+                    <span className="block text-[11px] text-[#94a3b8]">{opt.sub}</span>
+                  </div>
+                  <span className="shrink-0 text-sm font-extrabold text-orange-300 tabular-nums">{opt.price}</span>
                 </button>
               ))}
+              <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#1e293b] bg-[#090b10] px-3.5 py-2.5 text-[11px] text-[#94a3b8]">
+                <span>Sesión individual ($1.50) es solo de contado.</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSimOpen(false);
+                    setPayMode('contado');
+                    setContadoWizardOpen(true);
+                    setTab('pagar');
+                  }}
+                  className="shrink-0 font-bold text-[#f97316] underline"
+                >
+                  Pagar contado
+                </button>
+              </div>
             </div>
           )}
 
           {simStep === 1 && (
             <div className="space-y-4">
-              <div className="grid grid-cols-3 gap-2">
-                {[1, 2, 3].map((n) => {
-                  const { feeBps } = computeInstallmentSurchargeBps(n, ruleVersion);
-                  return (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => {
-                        setSimCount(n);
-                        setSimSelectedDays([]);
-                      }}
-                      className={`min-h-[56px] rounded-xl border px-2 py-2 text-center transition ${
-                        simCount === n ? 'border-[#f97316] bg-orange-500/15 text-white' : 'border-[#1e293b] bg-[#090b10] text-slate-300'
-                      }`}
-                    >
-                      <span className="block text-sm font-extrabold">
-                        {n} cuota{n > 1 ? 's' : ''}
-                      </span>
-                      <span className="block text-[10px] font-bold text-orange-300 tabular-nums">
-                        {n * 15}d · +{(feeBps / 100).toFixed(1)}%
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+              {effectiveSimModality === 'mensualidad' ? (
+                <div className="grid grid-cols-2 gap-2.5">
+                  {([1, 2] as const).map((n) => {
+                    const feeBps = getTierSurchargeBps(currentTierId, n, ruleVersion);
+                    return (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setSimCount(n)}
+                        className={`min-h-[64px] rounded-2xl border px-3 py-2.5 text-center transition-colors duration-[250ms] ${
+                          effectiveSimCount === n
+                            ? 'border-[#f97316] bg-orange-500/15 text-white'
+                            : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                        }`}
+                      >
+                        <span className="block text-sm font-extrabold">
+                          Inicial + {n} cuota{n > 1 ? 's' : ''}
+                        </span>
+                        <span className="block text-[11px] font-bold text-orange-300 tabular-nums">
+                          {n === 1 ? 'Día 14' : 'Días 14 y 28'} · +{(feeBps / 100).toFixed(1)}%
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-2xl border border-[#f97316] bg-orange-500/15 px-4 py-3 text-center">
+                  <p className="text-sm font-extrabold text-white">Plan Semanal: Inicial + 1 cuota</p>
+                  <p className="mt-0.5 text-[11px] font-bold text-orange-300 tabular-nums">
+                    Vence al día 7 · +{(getTierSurchargeBps(currentTierId, 1, ruleVersion) / 100).toFixed(1)}% sobre lo financiado
+                  </p>
+                </div>
+              )}
 
-              <div className="space-y-2.5 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-white">Calendario automático de pagos</span>
-                  <Badge tone="info">Perfil: {smartSimCalendar.perfilSolicitud}</Badge>
-                </div>
-                <p className="text-[11px] text-[#94a3b8]">
-                  Las fechas se calculan automáticamente según tu fecha de solicitud (si cae fin de semana se adelanta al viernes).
-                </p>
-                <div className="space-y-1.5 pt-1 tabular-nums">
-                  {smartSimCalendar.fechasPagoIso.map((iso, idx) => (
-                    <div
-                      key={`${iso}_${idx}`}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-[#1e293b] bg-[#0f172a] px-3 py-2"
-                    >
-                      <span className="font-bold text-slate-200">
-                        Cuota {idx + 1}
-                        {smartSimCalendar.ajustesDiaHabil[idx] && (
-                          <span className="ml-1.5 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
-                            Ajustada a día hábil
-                          </span>
-                        )}
-                      </span>
-                      <span className="font-extrabold text-white">{formatShortDate(iso)}</span>
+              {simPreview && (
+                <div className="space-y-2.5 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-white">Calendario fijo del plan</span>
+                    <Badge tone="info">Nivel {activeTierRule.label}</Badge>
+                  </div>
+                  <p className="text-[11px] text-[#94a3b8]">
+                    Las fechas son fijas y se activan al aprobar tu inicial (hora de Caracas).
+                  </p>
+                  <div className="space-y-1.5 pt-1 tabular-nums">
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-[#f97316]/40 bg-orange-500/10 px-3 py-2">
+                      <span className="font-bold text-orange-200">Hoy pagas (Inicial {simPreview.downPaymentPercent}%)</span>
+                      <span className="font-extrabold text-[#f97316]">{formatUsdCents(simPreview.downPaymentCents)}</span>
                     </div>
-                  ))}
+                    {simPreview.installments.map((inst) => (
+                      <div
+                        key={inst.installmentNumber}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-[#1e293b] bg-[#0f172a] px-3 py-2"
+                      >
+                        <span className="font-bold text-slate-200">
+                          Cuota {inst.installmentNumber} · {formatShortDate(inst.dueDate)}
+                        </span>
+                        <span className="font-extrabold text-white">{formatUsdCents(inst.amountUsdCents)}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
 
           {simStep === 2 && simPreview && (
             <div className="space-y-3 text-xs">
-              {/* Rule 1B-A: Optional Gift Bonus slider ($0 to max 50% of purchase) */}
+              {/* Optional Gift Bonus slider ($0 to max 50% of purchase) */}
               {simBonusCap.maxUsableCents > 0 && (
                 <div className="space-y-2 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5">
                   <div className="flex items-center justify-between">
@@ -1840,10 +2017,10 @@ export const ClientCreditHub: React.FC = () => {
                 </div>
               )}
 
-              {/* Desglose con Inicial Obligatoria */}
-              <div className="space-y-3 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 tabular-nums transition-all duration-300">
+              {/* Resumen claro: Hoy pagas · Luego · Total · Solo $X más que de contado */}
+              <div className="space-y-3 rounded-2xl border border-[#1e293b] bg-[#090b10] p-4 tabular-nums transition-all duration-[250ms]">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#94a3b8]">Precio</span>
+                  <span className="text-[#94a3b8]">Precio de contado</span>
                   <strong className="text-white">{formatUsdCents(simPreview.cashPriceCents)}</strong>
                 </div>
                 {simPreview.bonusAppliedCents > 0 && (
@@ -1855,7 +2032,7 @@ export const ClientCreditHub: React.FC = () => {
                 <div className="rounded-2xl border border-[#f97316]/60 bg-orange-500/15 px-3.5 py-3">
                   <div className="flex items-baseline justify-between gap-2">
                     <span className="text-xs font-extrabold uppercase tracking-wide text-orange-200">
-                      Pagas hoy ({simPreview.downPaymentPercent}%)
+                      Hoy pagas ({simPreview.downPaymentPercent}%)
                     </span>
                     <span className="text-2xl font-extrabold text-[#f97316]">
                       {formatUsdCents(simPreview.downPaymentCents)}
@@ -1865,24 +2042,30 @@ export const ClientCreditHub: React.FC = () => {
                     Inicial obligatoria nivel {activeTierRule.label} · Sin recargo · +{(Math.round((simPreview.downPaymentCents / 100) * 0.5 * 100) / 100)} pts al aprobarse
                   </p>
                 </div>
-                <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
-                  <div>
-                    <p className="text-[#94a3b8]">Financiado</p>
-                    <p className="font-bold text-white">{formatUsdCents(simPreview.financedPrincipalCents)}</p>
+
+                <div className="grid grid-cols-2 gap-2.5 pt-1 text-xs">
+                  <div className="rounded-xl border border-[#1e293b] bg-[#0f172a] p-2.5">
+                    <p className="text-[11px] text-[#94a3b8]">Luego ({effectiveSimCount} cuota{effectiveSimCount > 1 ? 's' : ''})</p>
+                    <p className="mt-0.5 text-base font-extrabold text-white">{formatUsdCents(simPreview.totalFinancedCents)}</p>
+                    <p className="text-[10px] text-amber-300">
+                      Recargo {(simPreview.financingFeeBps / 100).toFixed(1)}% sobre {formatUsdCents(simPreview.financedPrincipalCents)}
+                    </p>
                   </div>
-                  <div>
-                    <p className="text-[#94a3b8]">Recargo ({(simPreview.financingFeeBps / 100).toFixed(1)}%)</p>
-                    <p className="font-bold text-amber-300">{formatUsdCents(simPreview.financingFeeCents)}</p>
-                  </div>
-                  <div className="text-right">
-                    <p className="text-[#94a3b8]">Total</p>
-                    <p className="font-extrabold text-white">{formatUsdCents(animatedSimTotal || simPreview.totalCustomerPayableCents)}</p>
+                  <div className="rounded-xl border border-[#1e293b] bg-[#0f172a] p-2.5 text-right">
+                    <p className="text-[11px] text-[#94a3b8]">Total</p>
+                    <p className="mt-0.5 text-base font-extrabold text-white">
+                      {formatUsdCents(animatedSimTotal || simPreview.totalCustomerPayableCents)}
+                    </p>
+                    <p className="text-[10px] font-bold text-emerald-400">
+                      Solo {formatUsdCents(simPreview.financingFeeCents)} más que de contado
+                    </p>
                   </div>
                 </div>
               </div>
+
               <div className="space-y-1 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3 tabular-nums">
                 <p className="mb-1 text-[11px] font-bold text-[#94a3b8]">
-                  Resto en {simCount} cuota{simCount === 1 ? '' : 's'} ({formatUsdCents(simPreview.totalFinancedCents)}):
+                  Detalle de cuotas ({effectiveSimCount === 1 ? (effectiveSimModality === 'semana' ? 'día 7' : 'día 14') : 'días 14 y 28'}):
                 </p>
                 {simPreview.installments.map((inst) => (
                   <div key={inst.installmentNumber} className="flex justify-between">
