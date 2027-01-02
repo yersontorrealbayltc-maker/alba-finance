@@ -12,6 +12,7 @@ import {
   validateSpecialOfferForCustomer,
 } from './routes/offersRoutes.js';
 import { mountBackupRoutes } from './routes/backupRoutes.js';
+import { mountFiscalInflationRoutes } from './routes/fiscalInflationRoutes.js';
 import {
   DEFAULT_GYM_CLOSED_CONFIG,
   applyMembershipActivation,
@@ -4771,6 +4772,8 @@ export function createAlbaCreditRouter(options = {}) {
         description = '',
         receiptImageDataUrl = '',
         recurringMonthly = false,
+        hasInvoice = false,
+        invoiceNumber = '',
         idempotencyKey = '',
       } = req.body || {};
       const cents = Math.round(Number(amountUsdCents || 0));
@@ -4817,6 +4820,8 @@ export function createAlbaCreditRouter(options = {}) {
           description: String(description || category).trim(),
           receiptImageDataUrl: String(receiptImageDataUrl || '').slice(0, 350000) || null,
           recurringMonthly: Boolean(recurringMonthly),
+          hasInvoice: Boolean(hasInvoice),
+          invoiceNumber: Boolean(hasInvoice) ? String(invoiceNumber || '').trim().slice(0, 60) || null : null,
           createdBy: req.albaAuth.uid,
           createdAt: now,
         };
@@ -7619,9 +7624,10 @@ export function createAlbaCreditRouter(options = {}) {
     }
   });
 
-  // Modular domain routes (Special Offers & Backup/Restore Verification)
+  // Modular domain routes (Special Offers, Backup/Restore, Fiscal & Inflation)
   mountOffersRoutes(router, { resolveServices, getNowMs });
   mountBackupRoutes(router, { resolveServices, getNowMs });
+  mountFiscalInflationRoutes(router, { resolveServices, getNowMs });
 
   return router;
 }

@@ -18,6 +18,8 @@ const SENSITIVE_PATH_PREFIXES = [
   '/bcv/sync',
   '/backups',
   '/audit',
+  '/fiscal',
+  '/inflation',
 ];
 
 /**

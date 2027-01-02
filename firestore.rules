@@ -1012,5 +1012,25 @@ service cloud.firestore {
       allow get, list: if isOwner();
       allow write: if false;
     }
+
+    match /fiscal_config/{docId} {
+      allow get, list: if isOwner();
+      allow write: if false;
+    }
+
+    match /fiscal_obligations/{oblId} {
+      allow get, list: if isOwner();
+      allow write: if false;
+    }
+
+    match /inpc_series/{monthId} {
+      allow get, list: if isOwner();
+      allow write: if false;
+    }
+
+    match /ves_usages/{usageId} {
+      allow get, list: if isOwner();
+      allow write: if false;
+    }
   }
 }

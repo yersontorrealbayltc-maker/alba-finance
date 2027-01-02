@@ -279,6 +279,8 @@ export const albaCreditApi = {
     description?: string;
     receiptImageDataUrl?: string;
     recurringMonthly?: boolean;
+    hasInvoice?: boolean;
+    invoiceNumber?: string;
     idempotencyKey?: string;
   }) {
     return apiRequest<{ id: string; amountUsdCents: number; status: string }>('/finance/expenses', {
@@ -774,6 +776,74 @@ export const albaCreditApi = {
     return apiRequest<AdminOfferDto>(`/offers/${encodeURIComponent(offerId)}/duplicate`, {
       method: 'POST',
     });
+  },
+
+  // A. Fiscal (Finanzas -> Impuestos)
+  getFiscalSummary(params: { mode?: 'mensual' | 'anual'; year?: string; month?: string } = {}) {
+    const qs = new URLSearchParams();
+    if (params.mode) qs.set('mode', params.mode);
+    if (params.year) qs.set('year', params.year);
+    if (params.month) qs.set('month', params.month);
+    const q = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{
+      serverTodayCaracas: string;
+      config: import('../../shared/albaCredit/fiscalInflationEngine').FiscalConfig;
+      obligations: import('../../shared/albaCredit/fiscalInflationEngine').FiscalObligation[];
+      ledger: ReturnType<typeof import('../../shared/albaCredit/fiscalInflationEngine').computeFiscalLedger>;
+    }>(`/fiscal/summary${q}`);
+  },
+
+  updateFiscalConfig(payload: Partial<import('../../shared/albaCredit/fiscalInflationEngine').FiscalConfig>) {
+    return apiRequest<{ ok: boolean; config: import('../../shared/albaCredit/fiscalInflationEngine').FiscalConfig }>(
+      '/fiscal/config',
+      { method: 'PUT', body: JSON.stringify(payload) }
+    );
+  },
+
+  updateFiscalObligations(obligations: import('../../shared/albaCredit/fiscalInflationEngine').FiscalObligation[]) {
+    return apiRequest<{ ok: boolean; obligations: import('../../shared/albaCredit/fiscalInflationEngine').FiscalObligation[] }>(
+      '/fiscal/obligations',
+      { method: 'PUT', body: JSON.stringify({ obligations }) }
+    );
+  },
+
+  // B. Inflación (Finanzas -> Inflación)
+  getInflationSummary() {
+    return apiRequest<{
+      serverTodayCaracas: string;
+      inpcSeries: import('../../shared/albaCredit/fiscalInflationEngine').InpcRecord[];
+      metrics: ReturnType<typeof import('../../shared/albaCredit/fiscalInflationEngine').computeInflationMetrics>;
+    }>('/inflation/summary');
+  },
+
+  syncInpcBcv() {
+    return apiRequest<{
+      synced: boolean;
+      fallbackRequired?: boolean;
+      message?: string;
+      record?: import('../../shared/albaCredit/fiscalInflationEngine').InpcRecord;
+    }>('/inflation/inpc/sync', { method: 'POST', body: JSON.stringify({}) });
+  },
+
+  saveManualInpc(payload: { month: string; value: number; note?: string }) {
+    return apiRequest<{ ok: boolean; record: import('../../shared/albaCredit/fiscalInflationEngine').InpcRecord }>(
+      '/inflation/inpc/manual',
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  },
+
+  recordVesUsage(payload: {
+    ledgerId: string;
+    usedVesCents: number;
+    usedDate: string;
+    destination: 'gasto' | 'cambio_divisas' | 'otro';
+    note?: string;
+  }) {
+    return apiRequest<{
+      ok: boolean;
+      usage: import('../../shared/albaCredit/fiscalInflationEngine').VesUsageRecord;
+      remainingVesCents: number;
+    }>('/inflation/ves-usage', { method: 'POST', body: JSON.stringify(payload) });
   },
 };
 

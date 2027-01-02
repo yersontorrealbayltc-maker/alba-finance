@@ -39,8 +39,10 @@ import { openPrintablePdf } from '../../utils/pdfExport';
 import { Badge, Button, Card, DateRange, EmptyState, Input, MoneyInput } from '../ui/Primitives';
 import { BottomSheet, Modal } from '../ui/Overlays';
 import { useToast } from '../ui/ToastProvider';
+import { OwnerFiscalTab } from './OwnerFiscalTab';
+import { OwnerInflationTab } from './OwnerInflationTab';
 
-export type FinanzasTab = 'balance' | 'movimientos' | 'gastos' | 'proyeccion';
+export type FinanzasTab = 'balance' | 'movimientos' | 'gastos' | 'proyeccion' | 'impuestos' | 'inflacion';
 export type PeriodPreset = 'hoy' | '7d' | 'mes' | 'anio' | 'personalizado';
 
 interface Props {
@@ -117,6 +119,8 @@ export const OwnerFinanzasModule: React.FC<Props> = ({
   const [expDesc, setExpDesc] = useState('');
   const [expReceipt, setExpReceipt] = useState('');
   const [expRecurring, setExpRecurring] = useState(false);
+  const [expHasInvoice, setExpHasInvoice] = useState(false);
+  const [expInvoiceNumber, setExpInvoiceNumber] = useState('');
   const [savingExp, setSavingExp] = useState(false);
 
   // Distribution saving
@@ -209,11 +213,15 @@ export const OwnerFinanzasModule: React.FC<Props> = ({
         description: expDesc.trim() || expCategory,
         receiptImageDataUrl: expReceipt,
         recurringMonthly: expRecurring,
+        hasInvoice: expHasInvoice,
+        invoiceNumber: expHasInvoice ? expInvoiceNumber.trim() : '',
       });
       setExpAmount('');
       setExpDesc('');
       setExpReceipt('');
       setExpRecurring(false);
+      setExpHasInvoice(false);
+      setExpInvoiceNumber('');
       setExpenseOpen(false);
       toast.success('Gasto registrado', expRecurring ? 'Se repetirá automáticamente cada mes.' : 'Caja actualizada.');
     } catch (err) {
@@ -407,14 +415,16 @@ export const OwnerFinanzasModule: React.FC<Props> = ({
         <DateRange from={customFrom} to={customTo} onChange={onCustomRangeChange} />
       )}
 
-      {/* 4 Tabs in 2x2 Grid on mobile (never horizontal scroll) */}
-      <div className="grid grid-cols-2 gap-2 rounded-[16px] border border-[#1e293b] bg-[#0f172a] p-1.5 sm:grid-cols-4">
+      {/* 6 Tabs in 2x3 Grid on mobile (never horizontal scroll) */}
+      <div className="grid grid-cols-2 gap-2 rounded-[16px] border border-[#1e293b] bg-[#0f172a] p-1.5 sm:grid-cols-3 lg:grid-cols-6">
         {(
           [
             { id: 'balance', label: 'Balance' },
             { id: 'movimientos', label: `Movimientos (${filteredMovements.length})` },
             { id: 'gastos', label: `Gastos (${expenseEntries.length})` },
             { id: 'proyeccion', label: 'Proyección' },
+            { id: 'impuestos', label: 'Impuestos' },
+            { id: 'inflacion', label: 'Inflación' },
           ] as const
         ).map((t) => (
           <button
@@ -803,6 +813,12 @@ export const OwnerFinanzasModule: React.FC<Props> = ({
         </div>
       )}
 
+      {/* TAB 5: IMPUESTOS (FISCAL) */}
+      {tab === 'impuestos' && <OwnerFiscalTab />}
+
+      {/* TAB 6: INFLACIÓN */}
+      {tab === 'inflacion' && <OwnerInflationTab />}
+
       {/* BottomSheet: Detalle de movimiento y Reversar */}
       <BottomSheet
         open={selectedEntry !== null}
@@ -945,6 +961,29 @@ export const OwnerFinanzasModule: React.FC<Props> = ({
                 <input type="file" accept="image/*" capture="environment" onChange={handleExpenseFile} className="hidden" />
               </label>
             </div>
+          </div>
+
+          <div className="space-y-2 rounded-[14px] border border-[#1e293b] bg-[#090b10] p-3.5 text-xs">
+            <label className="flex cursor-pointer items-center justify-between">
+              <div>
+                <p className="font-bold text-white">Con factura fiscal</p>
+                <p className="text-[11px] text-[#94a3b8]">Clasifica este gasto en el libro de Impuestos</p>
+              </div>
+              <input
+                type="checkbox"
+                checked={expHasInvoice}
+                onChange={(e) => setExpHasInvoice(e.target.checked)}
+                className="h-5 w-5 accent-[#f97316]"
+              />
+            </label>
+            {expHasInvoice && (
+              <Input
+                label="N° de factura (opcional)"
+                placeholder="Ej. 0001-0004521"
+                value={expInvoiceNumber}
+                onChange={(e) => setExpInvoiceNumber(e.target.value)}
+              />
+            )}
           </div>
 
           <label className="flex cursor-pointer items-center justify-between rounded-[14px] border border-[#1e293b] bg-[#090b10] p-3.5 text-xs">
