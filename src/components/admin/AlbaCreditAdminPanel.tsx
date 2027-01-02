@@ -17,7 +17,6 @@ import { albaCreditApi } from '../../services/albaCreditClient';
 import { addDaysIso, computePeriodKey, formatShortDate, todayIsoDate } from '../../utils/financeEngine';
 import type { UserProfile } from '../../types';
 import {
-  INFLACION_MENSUAL_BCV,
   SERVICE_CASH_PRICES_CENTS,
   SIMULATION_DEFAULT_RULE_VERSION,
   type BankAccountConfig,
@@ -30,8 +29,7 @@ import {
   type ServiceModality,
 } from '../../../shared/albaCredit/types';
 import { formatUsdCents, formatVesCents } from '../../../shared/albaCredit/money';
-import { computeInstallmentSurchargeBps, previewCreditPlan } from '../../../shared/albaCredit/installmentEngine';
-import { calcularCalendarioPagos, parseIsoToUtcNoon } from '../../../shared/albaCredit/smartCalendarEngine';
+import { computeUnifiedPlanQuote, getTierSurchargeBps } from '../../../shared/albaCredit/plansEngine';
 import { evaluateInflationMonitor } from '../../../shared/albaCredit/inflationMonitor';
 import { summarizeDoubleLedger } from '../../../shared/albaCredit/paymentVerificationEngine';
 import { Client360AndRequestsSection } from './Client360AndRequestsSection';
@@ -227,13 +225,19 @@ export const AlbaCreditAdminPanel: React.FC = () => {
       setErr('Selecciona un cliente para originar el contrato.');
       return;
     }
-    const surcharge = computeInstallmentSurchargeBps(origCount, rules);
-    const activeDates = calcularCalendarioPagos({
-      fechaSolicitud: parseIsoToUtcNoon(todayIsoDate()),
-      cuotas: (origCount <= 1 ? 1 : origCount === 2 ? 2 : 3) as 1 | 2 | 3,
-      montoPrincipal: SERVICE_CASH_PRICES_CENTS[origModality] / 100,
-      recargoPorcentaje: surcharge.feeBps / 10000,
-    }).fechasPagoIso;
+    if (origModality === 'sesion') {
+      setErr('La sesión individual ($1.50) es solo de contado.');
+      return;
+    }
+    const safeCount: 1 | 2 = origModality === 'semana' ? 1 : origCount === 1 ? 1 : 2;
+    const quote = computeUnifiedPlanQuote({
+      serviceModality: origModality,
+      tierId: 'bronce',
+      installmentCount: safeCount,
+      startDateIso: todayIsoDate(),
+      ruleVersion: rules,
+    });
+    const activeDates = quote.installments.map((i) => i.dueDate);
     setBusy(true);
     setErr(null);
     setMsg(null);
@@ -243,12 +247,12 @@ export const AlbaCreditAdminPanel: React.FC = () => {
         serviceModality: origModality,
         servicePeriodKey: origPeriodKey.trim(),
         cashPriceCents: SERVICE_CASH_PRICES_CENTS[origModality],
-        installmentCount: origCount,
+        installmentCount: safeCount,
         dueDates: activeDates,
         acceptedByCustomerAt: new Date().toISOString(),
         idempotencyKey: `${origCustomerId}_${origPeriodKey.trim()}_${Date.now()}`,
       });
-      setMsg('Contrato Alba Credit originado atómicamente con cuotas y ledger registrados.');
+      setMsg('Contrato Alba Credit originado atómicamente con cuotas fijas y ledger registrados.');
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'No se pudo originar el contrato.');
     } finally {
@@ -727,61 +731,27 @@ export const AlbaCreditAdminPanel: React.FC = () => {
               </div>
             ))}
           </div>
-          {/* Dynamic 15-day surcharge & BCV monthly inflation controls */}
+          {/* Tabla única de recargos por nivel (sin fórmula de inflación) */}
           <div className="space-y-3 rounded-2xl border border-orange-500/25 bg-slate-950/70 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-extrabold text-white">
-                Ajuste mensual de recargos por inflación BCV (1/2/3 cuotas cada 15 días)
+                Recargos fijos sobre lo financiado (2 cuotas · 1 cuota aplica exactamente la mitad)
               </p>
-              {(rules.bcvMonthlyInflationRate ?? INFLACION_MENSUAL_BCV) > 0.1 && (
-                <span className="rounded-full bg-rose-500/20 px-2.5 py-0.5 text-[10px] font-extrabold text-rose-300">
-                  Inflación &gt;10%: +5% automático aplicado
-                </span>
-              )}
+              <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                Sin fórmula de inflación (deuda en USD a tasa BCV)
+              </span>
             </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block">
-                <span className="text-[11px] text-slate-400">Inflación mensual BCV (%)</span>
-                <input
-                  type="number"
-                  step="0.1"
-                  min="0"
-                  max="100"
-                  value={Number(((rules.bcvMonthlyInflationRate ?? INFLACION_MENSUAL_BCV) * 100).toFixed(2))}
-                  onChange={(e) => {
-                    const pct = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-                    setRules({ ...rules, bcvMonthlyInflationRate: Math.round(pct * 100) / 10000 });
-                  }}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-bold text-white tabular-nums"
-                />
-              </label>
-              <label className="block">
-                <span className="text-[11px] text-slate-400">Mora cada 15 días sobre cuota vencida (%)</span>
-                <input
-                  type="number"
-                  step="0.05"
-                  min="0"
-                  max="10"
-                  value={Number(((rules.lateFeeRatePer15DaysBps ?? 75) / 100).toFixed(2))}
-                  onChange={(e) => {
-                    const pct = Math.max(0, Math.min(10, Number(e.target.value) || 0));
-                    setRules({ ...rules, lateFeeRatePer15DaysBps: Math.round(pct * 100) });
-                  }}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-bold text-white tabular-nums"
-                />
-              </label>
-            </div>
-            <div className="grid grid-cols-3 gap-2 text-center text-[11px] tabular-nums">
-              {[1, 2, 3].map((n) => {
-                const s = computeInstallmentSurchargeBps(n, rules);
+            <div className="grid grid-cols-2 gap-2 text-center text-[11px] sm:grid-cols-4 tabular-nums">
+              {(['bronce', 'plata', 'oro', 'platino'] as const).map((tid) => {
+                const bps2 = getTierSurchargeBps(tid, 2, rules);
+                const bps1 = getTierSurchargeBps(tid, 1, rules);
                 return (
-                  <div key={n} className="rounded-xl border border-slate-800 bg-slate-900/80 p-2">
-                    <span className="block text-slate-400">
-                      {n} cuota{n > 1 ? 's' : ''} ({n * 15}d)
-                    </span>
-                    <strong className="text-sm font-extrabold text-orange-300">
-                      {(s.feeBps / 100).toFixed(1)}%
+                  <div key={tid} className="rounded-xl border border-slate-800 bg-slate-900/80 p-2.5">
+                    <span className="block font-bold uppercase text-slate-300">{tid}</span>
+                    <strong className="block text-sm font-extrabold text-orange-300">
+                      2c: {(bps2 / 100).toFixed(1)}%
                     </strong>
+                    <span className="block text-[10px] text-slate-400">1c: {(bps1 / 100).toFixed(1)}%</span>
                   </div>
                 );
               })}
@@ -801,29 +771,27 @@ export const AlbaCreditAdminPanel: React.FC = () => {
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-bold text-white">Originar nuevo contrato Alba Credit (1 a 3 cuotas)</h2>
+            <h2 className="text-sm font-bold text-white">Originar nuevo contrato Alba Credit (Inicial + 1 o 2 cuotas)</h2>
             <p className="text-[11px] text-slate-400">
-              Cálculo autoritativo en centavos en el backend, con tope de 3 cuotas por mes calendario y fotografía contractual inmutable.
+              Mensualidad: 1 cuota (día 14) o 2 cuotas (días 14 y 28). Semana: 1 cuota (día 7). Sesión: solo contado.
             </p>
           </div>
           {(() => {
-            try {
-              const prev = previewCreditPlan({
-                cashPriceCents: SERVICE_CASH_PRICES_CENTS[origModality],
-                tierId: 'bronce',
-                installmentCount: origCount,
-                ruleVersion: rules,
-                dueDates: origDueDates.slice(0, origCount),
-              });
-              return (
-                <div className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-1.5 text-right text-[11px] tabular-nums">
-                  <span className="text-slate-400">Contado {formatUsdCents(prev.cashPriceCents)} · Total </span>
-                  <strong className="text-orange-300">{formatUsdCents(prev.totalFinancedCents)}</strong>
-                </div>
-              );
-            } catch {
-              return null;
-            }
+            const safeMod: 'mensualidad' | 'semana' = origModality === 'semana' ? 'semana' : 'mensualidad';
+            const safeCount: 1 | 2 = safeMod === 'semana' ? 1 : origCount === 1 ? 1 : 2;
+            const prev = computeUnifiedPlanQuote({
+              serviceModality: safeMod,
+              tierId: 'bronce',
+              installmentCount: safeCount,
+              startDateIso: todayIsoDate(),
+              ruleVersion: rules,
+            });
+            return (
+              <div className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-1.5 text-right text-[11px] tabular-nums">
+                <span className="text-slate-400">Hoy {formatUsdCents(prev.downPaymentCents)} · Total </span>
+                <strong className="text-orange-300">{formatUsdCents(prev.totalPayableCents)}</strong>
+              </div>
+            );
           })()}
         </div>
 
@@ -843,17 +811,17 @@ export const AlbaCreditAdminPanel: React.FC = () => {
           </select>
 
           <select
-            value={origModality}
+            value={origModality === 'sesion' ? 'mensualidad' : origModality}
             onChange={(e) => {
               const mod = e.target.value as ServiceModality;
               setOrigModality(mod);
               setOrigPeriodKey(computePeriodKey(mod));
+              if (mod === 'semana') setOrigCount(1);
             }}
             className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
           >
-            <option value="sesion">Sesión ($1.50)</option>
-            <option value="semana">Semana ($5.00)</option>
-            <option value="mensualidad">Mensualidad ($18.00)</option>
+            <option value="mensualidad">Mensualidad ($18.00 · 30d)</option>
+            <option value="semana">Semana ($5.00 · 7d)</option>
           </select>
 
           <input
@@ -866,41 +834,43 @@ export const AlbaCreditAdminPanel: React.FC = () => {
           />
 
           <select
-            value={origCount}
+            value={origModality === 'semana' ? 1 : origCount === 1 ? 1 : 2}
             onChange={(e) => setOrigCount(Number(e.target.value))}
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            disabled={origModality === 'semana'}
+            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white disabled:opacity-60"
           >
-            <option value={1}>1 cuota</option>
-            <option value={2}>2 cuotas</option>
-            <option value={3}>3 cuotas (máximo)</option>
+            <option value={1}>Inicial + 1 cuota ({origModality === 'semana' ? 'día 7' : 'día 14'})</option>
+            {origModality !== 'semana' && <option value={2}>Inicial + 2 cuotas (días 14 y 28)</option>}
           </select>
         </div>
 
         {(() => {
-          const s = computeInstallmentSurchargeBps(origCount, rules);
-          const cal = calcularCalendarioPagos({
-            fechaSolicitud: parseIsoToUtcNoon(todayIsoDate()),
-            cuotas: (origCount <= 1 ? 1 : origCount === 2 ? 2 : 3) as 1 | 2 | 3,
-            montoPrincipal: SERVICE_CASH_PRICES_CENTS[origModality] / 100,
-            recargoPorcentaje: s.feeBps / 10000,
+          const safeMod: 'mensualidad' | 'semana' = origModality === 'semana' ? 'semana' : 'mensualidad';
+          const safeCount: 1 | 2 = safeMod === 'semana' ? 1 : origCount === 1 ? 1 : 2;
+          const q = computeUnifiedPlanQuote({
+            serviceModality: safeMod,
+            tierId: 'bronce',
+            installmentCount: safeCount,
+            startDateIso: todayIsoDate(),
+            ruleVersion: rules,
           });
           return (
-            <div className="space-y-2 rounded-2xl border border-slate-800 bg-slate-950/70 p-3">
-              <p className="text-[11px] font-bold text-slate-300">
-                Fechas calculadas automáticamente por el Motor Inteligente (perfil: {cal.perfilSolicitud}, no editables):
-              </p>
-              <div className="grid gap-2 sm:grid-cols-3">
-                {cal.fechasPagoIso.map((iso, idx) => (
-                  <div key={`${iso}_${idx}`} className="rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs">
-                    <span className="block text-[10px] text-slate-400">
-                      Cuota {idx + 1}
-                      {cal.ajustesDiaHabil[idx] && (
-                        <span className="ml-1 rounded bg-sky-500/20 px-1 py-0.5 text-[9px] font-bold text-sky-300">
-                          Viernes hábil
-                        </span>
-                      )}
-                    </span>
-                    <strong className="text-white tabular-nums">{formatShortDate(iso)}</strong>
+            <div className="space-y-2 rounded-2xl border border-slate-800 bg-slate-950/70 p-3 text-xs tabular-nums">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-orange-300">
+                  Hoy pagas: {formatUsdCents(q.downPaymentCents)} ({q.downPaymentPercent}%)
+                </span>
+                <span className="text-slate-300">Luego: {formatUsdCents(q.laterTotalCents)}</span>
+                <span className="font-extrabold text-white">Total: {formatUsdCents(q.totalPayableCents)}</span>
+                <span className="font-bold text-emerald-400">
+                  Solo {formatUsdCents(q.surchargeCents)} más que de contado
+                </span>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {q.installments.map((inst) => (
+                  <div key={inst.installmentNumber} className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs">
+                    <span className="text-slate-400">Cuota {inst.installmentNumber} · {formatShortDate(inst.dueDate)}</span>
+                    <strong className="text-white">{formatUsdCents(inst.amountUsdCents)}</strong>
                   </div>
                 ))}
               </div>

@@ -46,11 +46,7 @@ import { ShiftClosingPanel } from '../components/staff/ShiftClosingPanel';
 import { StaffBankVerificationPanel } from '../components/staff/StaffBankVerificationPanel';
 import { SIMULATION_DEFAULT_RULE_VERSION, type CreditProfile } from '../../shared/albaCredit/types';
 import { computeMaxUsableBonusCents, getEffectiveBonusBalanceCents } from '../../shared/albaCredit/levelsEngine';
-import {
-  computeInstallmentSurchargeBps,
-  previewCreditPlan,
-} from '../../shared/albaCredit/installmentEngine';
-import { calcularCalendarioPagos, parseIsoToUtcNoon } from '../../shared/albaCredit/smartCalendarEngine';
+import { computeUnifiedPlanQuote, getTierSurchargeBps } from '../../shared/albaCredit/plansEngine';
 
 type StaffTab = 'inicio' | 'clientes' | 'registrar' | 'cobros' | 'turno';
 type ClientChip = 'todos' | 'al_dia' | 'por_vencer' | 'vencidos' | 'kyc';
@@ -282,22 +278,32 @@ export const StaffCashierPage: React.FC = () => {
   }).maxUsableCents;
   const regBonusAppliedCents = regUseBonus ? regMaxBonusForServiceCents : 0;
 
-  const regSurcharge = computeInstallmentSurchargeBps(regInstallments, SIMULATION_DEFAULT_RULE_VERSION);
-  const regSmartCalendar = calcularCalendarioPagos({
-    fechaSolicitud: parseIsoToUtcNoon(today),
-    cuotas: (regInstallments <= 1 ? 1 : regInstallments === 2 ? 2 : 3) as 1 | 2 | 3,
-    montoPrincipal: Math.max(0.01, (Math.round(activeService.priceUsd * 100) - regBonusAppliedCents) / 100),
-    recargoPorcentaje: regSurcharge.feeBps / 10000,
-  });
-  const regDueDates = regSmartCalendar.fechasPagoIso;
-  const regCreditPreview = previewCreditPlan({
-    cashPriceCents: Math.round(activeService.priceUsd * 100),
-    bonusAppliedCents: regBonusAppliedCents,
-    tierId: regCreditProfile?.tierId || 'bronce',
-    installmentCount: regInstallments,
+  const regEffectiveModality: 'mensualidad' | 'semana' =
+    activeService.modality === 'semana' ? 'semana' : 'mensualidad';
+  const regEffectiveInstallments: 1 | 2 =
+    regEffectiveModality === 'semana' ? 1 : regInstallments === 1 ? 1 : 2;
+  const regTierId = regCreditProfile?.tierId || 'bronce';
+  const regUnifiedQuote = computeUnifiedPlanQuote({
+    serviceModality: regEffectiveModality,
+    tierId: regTierId,
+    installmentCount: regEffectiveInstallments,
+    startDateIso: today,
+    bonusRequestedCents: regBonusAppliedCents,
     ruleVersion: SIMULATION_DEFAULT_RULE_VERSION,
-    dueDates: regDueDates,
   });
+  const regDueDates = regUnifiedQuote.installments.map((i) => i.dueDate);
+  const regCreditPreview = {
+    cashPriceCents: regUnifiedQuote.cashPriceCents,
+    bonusAppliedCents: regUnifiedQuote.bonusAppliedCents,
+    downPaymentPercent: regUnifiedQuote.downPaymentPercent,
+    downPaymentCents: regUnifiedQuote.downPaymentCents,
+    financedPrincipalCents: regUnifiedQuote.financedPrincipalCents,
+    financingFeeBps: regUnifiedQuote.surchargeBps,
+    financingFeeCents: regUnifiedQuote.surchargeCents,
+    totalFinancedCents: regUnifiedQuote.laterTotalCents,
+    totalCustomerPayableCents: regUnifiedQuote.totalPayableCents,
+    installments: regUnifiedQuote.installments,
+  };
 
   const handleOpenShift = async () => {
     if (!online) {
@@ -350,14 +356,18 @@ export const StaffCashierPage: React.FC = () => {
             : `+${sale.pointsEarned} pts acreditados automáticamente.`
         );
       } else if (regMode === 'credito') {
-        const dueDates = regSmartCalendar.fechasPagoIso;
-        const idemKey = `POS_CR_${regCustomer.uid}_${activeService.modality}_${regInstallments}_${today}_${regBonusAppliedCents}`;
+        if (activeService.modality === 'sesion') {
+          toast.error('Solo contado', 'La sesión individual ($1.50) es solo de contado.');
+          return;
+        }
+        const dueDates = regDueDates;
+        const idemKey = `POS_CR_${regCustomer.uid}_${regEffectiveModality}_${regEffectiveInstallments}_${today}_${regBonusAppliedCents}`;
         await albaCreditApi.originateContract({
           customerId: regCustomer.uid,
-          serviceModality: activeService.modality,
-          servicePeriodKey: computePeriodKey(activeService.modality),
+          serviceModality: regEffectiveModality,
+          servicePeriodKey: computePeriodKey(regEffectiveModality),
           cashPriceCents: Math.round(activeService.priceUsd * 100),
-          installmentCount: regInstallments,
+          installmentCount: regEffectiveInstallments,
           dueDates,
           bonusAppliedCents: regBonusAppliedCents,
           acceptedByCustomerAt: new Date().toISOString(),
@@ -770,77 +780,100 @@ export const StaffCashierPage: React.FC = () => {
 
                   {regMode === 'credito' && (
                     <div className="space-y-3">
-                      <div>
-                        <p className="mb-1.5 text-xs font-semibold text-slate-300">
-                          Número de cuotas (pago cada 15 días)
-                        </p>
-                        <div className="grid grid-cols-3 gap-2">
-                          {[1, 2, 3].map((n) => {
-                            const { feeBps } = computeInstallmentSurchargeBps(n, SIMULATION_DEFAULT_RULE_VERSION);
-                            return (
-                              <button
-                                key={n}
-                                type="button"
-                                onClick={() => setRegInstallments(n)}
-                                className={`min-h-[54px] rounded-xl border px-2 py-2 text-center transition ${
-                                  regInstallments === n
-                                    ? 'border-[#f97316] bg-orange-500/15 text-white'
-                                    : 'border-[#1e293b] bg-[#090b10] text-slate-300'
-                                }`}
-                              >
-                                <span className="block text-xs font-extrabold">
-                                  {n} cuota{n > 1 ? 's' : ''}
-                                </span>
-                                <span className="block text-[10px] text-orange-300 tabular-nums">
-                                  {n * 15}d · +{(feeBps / 100).toFixed(1)}%
-                                </span>
-                              </button>
-                            );
-                          })}
+                      {activeService.modality === 'sesion' ? (
+                        <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+                          <span>La sesión individual ($1.50) es solo de contado.</span>
+                          <Button size="sm" variant="primary" onClick={() => setRegMode('contado')}>
+                            Cambiar a contado
+                          </Button>
                         </div>
-                      </div>
+                      ) : (
+                        <>
+                          <div>
+                            <p className="mb-1.5 text-xs font-semibold text-slate-300">
+                              Plan de cuotas fijas ({regEffectiveModality === 'mensualidad' ? 'días 14 y 28' : 'día 7'})
+                            </p>
+                            {regEffectiveModality === 'mensualidad' ? (
+                              <div className="grid grid-cols-2 gap-2">
+                                {([1, 2] as const).map((n) => {
+                                  const feeBps = getTierSurchargeBps(regTierId, n, SIMULATION_DEFAULT_RULE_VERSION);
+                                  return (
+                                    <button
+                                      key={n}
+                                      type="button"
+                                      onClick={() => setRegInstallments(n)}
+                                      className={`min-h-[54px] rounded-xl border px-2 py-2 text-center transition-colors duration-[250ms] ${
+                                        regEffectiveInstallments === n
+                                          ? 'border-[#f97316] bg-orange-500/15 text-white'
+                                          : 'border-[#1e293b] bg-[#090b10] text-slate-300'
+                                      }`}
+                                    >
+                                      <span className="block text-xs font-extrabold">
+                                        Inicial + {n} cuota{n > 1 ? 's' : ''}
+                                      </span>
+                                      <span className="block text-[10px] text-orange-300 tabular-nums">
+                                        {n === 1 ? 'Día 14' : 'Días 14 y 28'} · +{(feeBps / 100).toFixed(1)}%
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div className="rounded-xl border border-[#f97316] bg-orange-500/15 px-3 py-2.5 text-center text-xs">
+                                <strong className="text-white">Semana: Inicial + 1 cuota (día 7)</strong>
+                                <span className="ml-2 text-orange-300 tabular-nums">
+                                  +{(getTierSurchargeBps(regTierId, 1, SIMULATION_DEFAULT_RULE_VERSION) / 100).toFixed(1)}%
+                                </span>
+                              </div>
+                            )}
+                          </div>
 
-                      {/* Real-time 15-day credit plan breakdown */}
-                      <div className="space-y-1.5 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-xs tabular-nums">
-                        <div className="flex justify-between">
-                          <span className="text-[#94a3b8]">Recargo ({regInstallments * 15} días)</span>
-                          <strong className="text-orange-300">
-                            +{(regCreditPreview.financingFeeBps / 100).toFixed(1)}% ({formatMoney(regCreditPreview.financingFeeCents / 100)})
-                          </strong>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-[#94a3b8]">Total a pagar</span>
-                          <strong className="text-sm font-extrabold text-white">
-                            {formatMoney(regCreditPreview.totalFinancedCents / 100)}
-                          </strong>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-[#94a3b8]">Monto de cada cuota</span>
-                          <strong className="text-emerald-300">
-                            {formatMoney((regCreditPreview.installments[0]?.amountUsdCents || 0) / 100)} × {regInstallments}
-                          </strong>
-                        </div>
-                        <div className="space-y-1 border-t border-[#1e293b] pt-2">
-                          <p className="text-[11px] font-bold text-[#94a3b8]">
-                            Fechas calculadas automáticamente (perfil: {regSmartCalendar.perfilSolicitud}):
-                          </p>
-                          {regCreditPreview.installments.map((inst, idx) => (
-                            <div key={inst.installmentNumber} className="flex items-center justify-between gap-2 text-[11px]">
-                              <span className="text-slate-300">
-                                Cuota {inst.installmentNumber}
-                                {regSmartCalendar.ajustesDiaHabil[idx] && (
-                                  <span className="ml-1.5 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
-                                    Ajustada a día hábil
-                                  </span>
-                                )}
+                          {/* Real-time unified plan breakdown */}
+                          <div className="space-y-1.5 rounded-2xl border border-[#1e293b] bg-[#090b10] p-3.5 text-xs tabular-nums">
+                            <div className="flex justify-between">
+                              <span className="font-bold text-orange-300">
+                                Hoy pagas (Inicial {regCreditPreview.downPaymentPercent}%)
                               </span>
-                              <span className="font-bold text-white">
-                                {formatShortDate(inst.dueDate)} · {formatMoney(inst.amountUsdCents / 100)}
-                              </span>
+                              <strong className="text-sm font-extrabold text-[#f97316]">
+                                {formatMoney(regCreditPreview.downPaymentCents / 100)}
+                              </strong>
                             </div>
-                          ))}
-                        </div>
-                      </div>
+                            <div className="flex justify-between">
+                              <span className="text-[#94a3b8]">
+                                Luego ({regEffectiveInstallments} cuota{regEffectiveInstallments > 1 ? 's' : ''})
+                              </span>
+                              <strong className="text-white">
+                                {formatMoney(regCreditPreview.totalFinancedCents / 100)}
+                              </strong>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-[#94a3b8]">Total</span>
+                              <strong className="text-sm font-extrabold text-white">
+                                {formatMoney(regCreditPreview.totalCustomerPayableCents / 100)}
+                              </strong>
+                            </div>
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-[#94a3b8]">
+                                Recargo +{(regCreditPreview.financingFeeBps / 100).toFixed(1)}% sobre {formatMoney(regCreditPreview.financedPrincipalCents / 100)}
+                              </span>
+                              <strong className="text-emerald-400">
+                                Solo {formatMoney(regCreditPreview.financingFeeCents / 100)} más que de contado
+                              </strong>
+                            </div>
+                            <div className="space-y-1 border-t border-[#1e293b] pt-2">
+                              <p className="text-[11px] font-bold text-[#94a3b8]">Fechas fijas del plan:</p>
+                              {regCreditPreview.installments.map((inst) => (
+                                <div key={inst.installmentNumber} className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="text-slate-300">Cuota {inst.installmentNumber}</span>
+                                  <span className="font-bold text-white">
+                                    {formatShortDate(inst.dueDate)} · {formatMoney(inst.amountUsdCents / 100)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </>
+                      )}
 
                       {regCustomer && (
                         <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
