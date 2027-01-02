@@ -60,9 +60,9 @@ import {
 } from '../../shared/albaCredit/complianceEngine';
 import {
   computeUnifiedPlanQuote,
-  evaluateMembershipDisplay,
   getTierSurchargeBps,
 } from '../../shared/albaCredit/plansEngine';
+import type { ComputedMembershipSnapshot } from '../../shared/albaCredit/membershipEngine';
 import { Badge, Button, Card, DateRange, EmptyState, HelpTerm, Input, Skeleton, Stepper, Tabs } from '../components/ui/Primitives';
 import { BottomNav, BottomSheet, CoachMark, Modal } from '../components/ui/Overlays';
 import { useToast } from '../components/ui/ToastProvider';
@@ -133,6 +133,70 @@ export const ClientCreditHub: React.FC = () => {
     fetchedAt?: string | null;
     warning?: string;
   } | null>(null);
+
+  // Authoritative server-clock membership snapshot (NEVER uses device new Date() / todayIsoDate())
+  const [serverMembership, setServerMembership] = useState<ComputedMembershipSnapshot | null>(null);
+  const [membershipStale, setMembershipStale] = useState(false);
+  const [membershipLoading, setMembershipLoading] = useState(true);
+
+  useEffect(() => {
+    const activeUid = firebaseUser?.uid || null;
+    if (!activeUid) {
+      setServerMembership(null);
+      setMembershipStale(false);
+      setMembershipLoading(false);
+      return;
+    }
+    const cacheKey = `alba_membership_cache_${activeUid}`;
+    let cancelled = false;
+
+    const loadCached = (): ComputedMembershipSnapshot | null => {
+      try {
+        const raw = localStorage.getItem(cacheKey);
+        return raw ? (JSON.parse(raw) as ComputedMembershipSnapshot) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const cached = loadCached();
+    if (cached && !serverMembership) {
+      setServerMembership(cached);
+    }
+
+    const fetchServerMembership = async () => {
+      setMembershipLoading(true);
+      try {
+        const res = await albaCreditApi.getMyMembership();
+        if (cancelled) return;
+        setServerMembership(res.snapshot);
+        setMembershipStale(false);
+        try {
+          localStorage.setItem(cacheKey, JSON.stringify(res.snapshot));
+        } catch {
+          // ignore storage quota errors
+        }
+      } catch {
+        if (cancelled) return;
+        const fallback = loadCached();
+        if (fallback) setServerMembership(fallback);
+        setMembershipStale(true);
+      } finally {
+        if (!cancelled) setMembershipLoading(false);
+      }
+    };
+
+    fetchServerMembership();
+    const onOnline = () => fetchServerMembership();
+    const onOffline = () => setMembershipStale(true);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [firebaseUser?.uid, creditProfile?.membership?.updatedAt]);
 
   // Pay wizard pre-selection & Contado mode
   const [payMode, setPayMode] = useState<'cuotas' | 'contado'>('cuotas');
@@ -758,9 +822,40 @@ export const ClientCreditHub: React.FC = () => {
             <Badge tone="info">Nivel {activeTierRule.label}</Badge>
           </div>
 
-          {/* 0. Anillo de Membresía (Conteo de días en hora Caracas + botón Renovar desde 5 días antes) */}
+          {/* 0. Anillo de Membresía (Reloj exclusivo del servidor America/Caracas — nunca new Date() del teléfono) */}
           {(() => {
-            const memInfo = evaluateMembershipDisplay(creditProfile?.membership || null, today);
+            if (membershipLoading && !serverMembership) {
+              return (
+                <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4">
+                  <div className="flex items-center gap-4">
+                    <Skeleton className="h-20 w-20 rounded-full" />
+                    <div className="flex-1 space-y-2">
+                      <Skeleton className="h-4 w-24 rounded-lg" />
+                      <Skeleton className="h-5 w-44 rounded-lg" />
+                      <Skeleton className="h-3 w-32 rounded-lg" />
+                    </div>
+                  </div>
+                </Card>
+              );
+            }
+            const memInfo = serverMembership || {
+              serverTodayCaracas: '',
+              hasMembership: false,
+              plan: null,
+              startDate: null,
+              endDate: null,
+              daysLeft: 0,
+              totalOpenDays: 30,
+              usesRemaining: 0,
+              status: 'sin_plan' as const,
+              color: 'gray' as const,
+              label: 'Sin membresía activa',
+              canRenew: true,
+              gymClosedToday: false,
+              closedTodayReason: null,
+              activeAdjustmentsCount: 0,
+              netAdjustmentDays: 0,
+            };
             const ringColor =
               memInfo.color === 'green'
                 ? '#10b981'
@@ -778,14 +873,14 @@ export const ClientCreditHub: React.FC = () => {
                     ? 'danger'
                     : 'neutral';
             const pct = memInfo.hasMembership
-              ? Math.max(4, Math.min(100, Math.round((memInfo.daysLeft / Math.max(1, memInfo.totalDays)) * 100)))
+              ? Math.max(4, Math.min(100, Math.round((memInfo.daysLeft / Math.max(1, memInfo.totalOpenDays)) * 100)))
               : 0;
             const ringData = [
               { name: 'restante', value: pct },
               { name: 'usado', value: Math.max(0, 100 - pct) },
             ];
             return (
-              <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 transition-all duration-250">
+              <Card className="space-y-3 rounded-[16px] border-[#1e293b] bg-[#0f172a] p-4 transition-all duration-[250ms]">
                 <div className="flex items-center gap-4">
                   <div className="relative h-20 w-20 shrink-0">
                     <ResponsiveContainer width="100%" height="100%">
@@ -826,6 +921,9 @@ export const ClientCreditHub: React.FC = () => {
                       {memInfo.plan && (
                         <span className="text-[11px] font-bold uppercase text-[#94a3b8]">{memInfo.plan}</span>
                       )}
+                      {membershipStale && (
+                        <Badge tone="warning">Sin actualizar</Badge>
+                      )}
                     </div>
                     <p className="text-sm font-extrabold text-white tabular-nums">{memInfo.label}</p>
                     <p className="text-[11px] text-[#94a3b8]">
@@ -837,6 +935,17 @@ export const ClientCreditHub: React.FC = () => {
                     </p>
                   </div>
                 </div>
+
+                {memInfo.gymClosedToday && (
+                  <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs font-bold text-sky-200">
+                    Gym cerrado hoy: tu día no se descuenta
+                    {memInfo.closedTodayReason ? (
+                      <span className="block text-[11px] font-normal text-sky-200/80">
+                        {memInfo.closedTodayReason}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
 
                 {memInfo.canRenew && (
                   <div className="grid grid-cols-2 gap-2 pt-1">

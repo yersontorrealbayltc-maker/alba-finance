@@ -7,11 +7,36 @@ import express from 'express';
 import { getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
+import {
+  DEFAULT_GYM_CLOSED_CONFIG,
+  applyMembershipActivation,
+  formatCaracasTodayIso,
+  getClosedDayReason,
+  getDefaultClosedDatesForYear,
+  isMembershipActiveOnDate,
+  recomputeMembershipFromHistory,
+  revertMembershipActivation,
+} from '../shared/albaCredit/membershipEngineCore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const OWNER_EMAIL = 'yersontorrealbayltc@gmail.com';
 const TIER_ORDER = ['bronce', 'plata', 'oro', 'platino'];
+
+async function getGymClosedConfig(adminDb) {
+  try {
+    const snap = await adminDb.collection('gym_closed_calendar').doc('default').get();
+    if (!snap.exists) return { ...DEFAULT_GYM_CLOSED_CONFIG };
+    const d = snap.data() || {};
+    return {
+      extraClosedDates: Array.isArray(d.extraClosedDates) ? d.extraClosedDates : [],
+      removedDefaultClosedDates: Array.isArray(d.removedDefaultClosedDates) ? d.removedDefaultClosedDates : [],
+      weeklyClosedDays: Array.isArray(d.weeklyClosedDays) ? d.weeklyClosedDays : [],
+    };
+  } catch {
+    return { ...DEFAULT_GYM_CLOSED_CONFIG };
+  }
+}
 
 const DEFAULT_VENEZUELA_HOLIDAYS = [
   '2026-01-01',
@@ -951,7 +976,10 @@ export function createAlbaCreditRouter(options = {}) {
         return;
       }
 
-      const rules = await getActiveRuleVersion(adminDb);
+      const [rules, closedConfig] = await Promise.all([
+        getActiveRuleVersion(adminDb),
+        getGymClosedConfig(adminDb),
+      ]);
       if (!rules.albaCreditEnabled) {
         res.status(403).json({ error: 'Alba Credit está deshabilitado por feature flag.' });
         return;
@@ -1237,10 +1265,21 @@ export function createAlbaCreditRouter(options = {}) {
         }
 
         const nextUsed = profile.usedCreditCents + totalFinancedCents;
+        const { membership: contractMembership } = applyMembershipActivation({
+          existing: profile.membership || null,
+          sourceId: contractId,
+          sourceType: 'contrato_caja',
+          plan: serviceModality,
+          serverTodayCaracas: fechaInicio,
+          config: closedConfig,
+          nowIso: now,
+        });
         const updatedProfile = {
           ...profile,
           usedCreditCents: nextUsed,
           availableCreditCents: Math.max(0, nextBonusBal - nextReserved),
+          gymAccessStatus: 'al_dia',
+          membership: contractMembership,
           lastReviewedAt: now,
         };
         tx.set(profileRef, updatedProfile);
@@ -1706,7 +1745,10 @@ export function createAlbaCreditRouter(options = {}) {
       const { adminDb } = resolveServices();
       const { reportId } = req.params;
       const { confirmedUsdCents } = req.body || {};
-      const rules = await getActiveRuleVersion(adminDb);
+      const [rules, closedConfig] = await Promise.all([
+        getActiveRuleVersion(adminDb),
+        getGymClosedConfig(adminDb),
+      ]);
       const now = new Date().toISOString();
 
       const out = await adminDb.runTransaction(async (tx) => {
@@ -1839,12 +1881,15 @@ export function createAlbaCreditRouter(options = {}) {
           const nextPoints = Math.round((Number(profile.points || 0) + ptsEarned) * 100) / 100;
           const nextUsed = Math.max(0, Number(profile.usedCreditCents || 0) + totalFinancedCents);
 
-          const nextMembership = computeServerActivatedMembership(
-            reqDoc.serviceModality || 'mensualidad',
-            caracasTodayIso(),
-            profile.membership || null,
-            now
-          );
+          const { membership: nextMembership } = applyMembershipActivation({
+            existing: profile.membership || null,
+            sourceId: reportId,
+            sourceType: 'inicial_credito',
+            plan: reqDoc.serviceModality || 'mensualidad',
+            serverTodayCaracas: caracasTodayIso(),
+            config: closedConfig,
+            nowIso: now,
+          });
 
           tx.set(profileRef, {
             ...profile,
@@ -2051,12 +2096,15 @@ export function createAlbaCreditRouter(options = {}) {
             nextGranted.push(nextTier);
           }
 
-          const nextMembershipContado = computeServerActivatedMembership(
-            report.serviceModality || 'mensualidad',
-            caracasTodayIso(),
-            profile.membership || null,
-            now
-          );
+          const { membership: nextMembershipContado } = applyMembershipActivation({
+            existing: profile.membership || null,
+            sourceId: reportId,
+            sourceType: 'contado_app',
+            plan: report.serviceModality || 'mensualidad',
+            serverTodayCaracas: caracasTodayIso(),
+            config: closedConfig,
+            nowIso: now,
+          });
 
           tx.set(profileRef, {
             ...draftProfile,
@@ -2799,6 +2847,7 @@ export function createAlbaCreditRouter(options = {}) {
     try {
       const { adminDb } = resolveServices();
       const { reportId } = req.params;
+      const closedConfig = await getGymClosedConfig(adminDb);
       const now = new Date().toISOString();
 
       const out = await adminDb.runTransaction(async (tx) => {
@@ -2877,10 +2926,19 @@ export function createAlbaCreditRouter(options = {}) {
             const nextUsed = Math.max(0, Number(p.usedCreditCents || 0) - financedToCancel);
             const prevBonus = typeof p.bonusBalanceCents === 'number' ? p.bonusBalanceCents : p.creditLimitCents ?? 0;
             const nextBonus = prevBonus + bonusToRestore;
+            const revMem = revertMembershipActivation({
+              existing: p.membership || null,
+              sourceId: reportId,
+              reason: `Reverso inicial: ${String(reason).trim()}`,
+              serverTodayCaracas: caracasTodayIso(),
+              config: closedConfig,
+              nowIso: now,
+            });
             tx.update(profileRef, {
               usedCreditCents: nextUsed,
               bonusBalanceCents: nextBonus,
               availableCreditCents: Math.max(0, nextBonus - Number(p.bonusReservedCents || 0)),
+              ...(revMem.reverted && revMem.membership ? { membership: revMem.membership } : {}),
               lastReviewedAt: now,
             });
           }
@@ -2943,6 +3001,8 @@ export function createAlbaCreditRouter(options = {}) {
             rep.serviceModality && rep.serviceModality !== 'sesion' && periodKey
               ? adminDb.collection('cash_period_locks').doc(`${rep.customerId}_${periodKey.replace(/[^A-Za-z0-9_-]/g, '_')}`)
               : null;
+          const contadoProfRef = adminDb.collection('credit_profiles').doc(rep.customerId);
+          const contadoProfSnap = await tx.get(contadoProfRef);
 
           tx.update(reportRef, {
             status: 'REJECTED',
@@ -2950,6 +3010,23 @@ export function createAlbaCreditRouter(options = {}) {
             reversedAt: now,
             reversedBy: req.albaAuth.uid,
           });
+          if (contadoProfSnap.exists) {
+            const p = contadoProfSnap.data();
+            const revMem = revertMembershipActivation({
+              existing: p.membership || null,
+              sourceId: reportId,
+              reason: `Reverso contado: ${String(reason).trim()}`,
+              serverTodayCaracas: caracasTodayIso(),
+              config: closedConfig,
+              nowIso: now,
+            });
+            if (revMem.reverted && revMem.membership) {
+              tx.update(contadoProfRef, {
+                membership: revMem.membership,
+                lastReviewedAt: now,
+              });
+            }
+          }
           if (periodLockRef) {
             tx.set(periodLockRef, {
               customerId: rep.customerId,
@@ -4170,7 +4247,10 @@ export function createAlbaCreditRouter(options = {}) {
         return;
       }
 
-      const rules = await getActiveRuleVersion(adminDb);
+      const [rules, closedConfig] = await Promise.all([
+        getActiveRuleVersion(adminDb),
+        getGymClosedConfig(adminDb),
+      ]);
       const now = new Date().toISOString();
 
       const out = await adminDb.runTransaction(async (tx) => {
@@ -4350,7 +4430,15 @@ export function createAlbaCreditRouter(options = {}) {
         });
 
         const nextMembershipCash = inferredModality
-          ? computeServerActivatedMembership(inferredModality, caracasTodayIso(), profile.membership, now)
+          ? applyMembershipActivation({
+              existing: profile.membership || null,
+              sourceId: saleId,
+              sourceType: 'contado_caja',
+              plan: inferredModality,
+              serverTodayCaracas: caracasTodayIso(),
+              config: closedConfig,
+              nowIso: now,
+            }).membership
           : profile.membership || null;
 
         tx.set(profileRef, {
@@ -4501,6 +4589,7 @@ export function createAlbaCreditRouter(options = {}) {
     try {
       const { adminDb } = resolveServices();
       const { entryId } = req.params;
+      const closedConfig = await getGymClosedConfig(adminDb);
       const now = new Date().toISOString();
 
       const revEntry = await adminDb.runTransaction(async (tx) => {
@@ -4513,6 +4602,13 @@ export function createAlbaCreditRouter(options = {}) {
         const orig = origSnap.data();
         if (orig.status !== 'pagado') throw new Error('Solo se pueden reversar movimientos confirmados.');
         if (orig.kind === 'reverso') throw new Error('No se puede reversar un reverso.');
+
+        const linkedSourceId =
+          orig.paymentReportId ||
+          (String(entryId).startsWith('MOV_CAJA_') ? String(entryId).slice('MOV_CAJA_'.length) : null) ||
+          (orig.contractId && orig.contractId !== 'CONTADO' ? orig.contractId : null);
+        const profRef = orig.customerId && linkedSourceId ? adminDb.collection('credit_profiles').doc(orig.customerId) : null;
+        const profSnap = profRef ? await tx.get(profRef) : null;
 
         const cents =
           typeof orig.amountUsdCents === 'number'
@@ -4543,6 +4639,20 @@ export function createAlbaCreditRouter(options = {}) {
           createdAt: now,
         };
         tx.set(revRef, entry);
+        if (profRef && profSnap?.exists && linkedSourceId) {
+          const p = profSnap.data();
+          const revMem = revertMembershipActivation({
+            existing: p.membership || null,
+            sourceId: linkedSourceId,
+            reason: `Reverso movimiento ${entryId}: ${String(reason).trim()}`,
+            serverTodayCaracas: caracasTodayIso(),
+            config: closedConfig,
+            nowIso: now,
+          });
+          if (revMem.reverted && revMem.membership) {
+            tx.update(profRef, { membership: revMem.membership, lastReviewedAt: now });
+          }
+        }
         tx.set(adminDb.collection('audit_logs').doc(), {
           actorUid: req.albaAuth.uid,
           actorEmail: req.albaAuth.email,
@@ -6017,7 +6127,8 @@ export function createAlbaCreditRouter(options = {}) {
       const { adminDb } = resolveServices();
       const { customerId } = req.params;
       const now = new Date().toISOString();
-      const todayIso = caracasTodayIso();
+      const todayIso = formatCaracasTodayIso();
+      const closedConfig = await getGymClosedConfig(adminDb);
 
       const out = await adminDb.runTransaction(async (tx) => {
         const profRef = adminDb.collection('credit_profiles').doc(customerId);
@@ -6050,13 +6161,20 @@ export function createAlbaCreditRouter(options = {}) {
           });
           return { allowed: true, gymAccessStatus: 'al_dia', sessionDeducted: true, usesRemaining: nextUses, membership: nextMem };
         }
-        const activeByDate = Boolean(m && m.endDate && diffIsoDaysServer(todayIso, m.endDate) >= 0);
+        const snap = recomputeMembershipFromHistory({
+          membership: m,
+          serverTodayCaracas: todayIso,
+          config: closedConfig,
+        });
         return {
           allowed: true,
           gymAccessStatus: 'al_dia',
           sessionDeducted: false,
-          membershipActive: activeByDate,
-          daysLeft: m?.endDate ? Math.max(0, diffIsoDaysServer(todayIso, m.endDate)) : 0,
+          membershipActive: snap.hasMembership,
+          daysLeft: snap.daysLeft,
+          endDate: snap.endDate,
+          gymClosedToday: snap.gymClosedToday,
+          serverTodayCaracas: todayIso,
         };
       });
 
@@ -6067,11 +6185,12 @@ export function createAlbaCreditRouter(options = {}) {
   });
 
   async function buildAdminMembershipRows(adminDb, todayIso) {
-    const [usersSnap, profSnap, instSnap, legacySnap] = await Promise.all([
+    const [usersSnap, profSnap, instSnap, legacySnap, closedConfig] = await Promise.all([
       adminDb.collection('users').get(),
       adminDb.collection('credit_profiles').get(),
       adminDb.collection('credit_installments').get(),
       adminDb.collection('fiado_accounts').get(),
+      getGymClosedConfig(adminDb),
     ]);
 
     const profByUid = new Map(profSnap.docs.map((d) => [d.id, d.data()]));
@@ -6104,22 +6223,19 @@ export function createAlbaCreditRouter(options = {}) {
       const overdueDays = overdueDaysByUid.get(uid) || 0;
       const m = prof?.membership || null;
 
-      let plan = m?.plan || null;
-      let endDate = m?.endDate || null;
-      let totalDays = m?.totalDays || 0;
-      let usesRemaining = m?.plan === 'sesion' ? Math.max(0, Number(m.usesRemaining || 0)) : 0;
-      let daysLeft = null;
-      let membershipStatus = 'sin_plan';
+      const snap = recomputeMembershipFromHistory({
+        membership: m,
+        serverTodayCaracas: todayIso,
+        config: closedConfig,
+      });
 
-      if (m) {
-        if (m.plan === 'sesion') {
-          membershipStatus = usesRemaining > 0 ? 'activa' : 'vencida';
-          daysLeft = usesRemaining;
-        } else if (m.endDate) {
-          daysLeft = diffIsoDaysServer(todayIso, m.endDate);
-          membershipStatus = daysLeft >= 0 ? 'activa' : 'vencida';
-        }
-      }
+      const plan = snap.plan;
+      const endDate = snap.endDate;
+      const totalDays = snap.totalOpenDays;
+      const usesRemaining = snap.usesRemaining;
+      const daysLeft = m ? snap.daysLeft : null;
+      const membershipStatus =
+        snap.status === 'usada' ? 'vencida' : snap.status;
 
       // Urgency score (higher = more urgent): overdue debt > expired > expiring <= 3d > active
       let urgency = 0;
@@ -6136,11 +6252,14 @@ export function createAlbaCreditRouter(options = {}) {
         idNumber: String(u.idNumber || ''),
         tierId: prof?.tierId || 'bronce',
         plan,
+        startDate: snap.startDate,
         endDate,
         totalDays,
         daysLeft,
         usesRemaining,
         membershipStatus,
+        gymClosedToday: snap.gymClosedToday,
+        closedTodayReason: snap.closedTodayReason,
         debtUsdCents,
         overdueDays,
         gymAccessStatus: prof?.gymAccessStatus || 'al_dia',
@@ -6151,6 +6270,600 @@ export function createAlbaCreditRouter(options = {}) {
     return rows;
   }
 
+  // Client authoritative membership snapshot (server clock America/Caracas ONLY)
+  router.get('/memberships/me', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const uid = req.albaAuth.uid;
+      const serverTodayCaracas = formatCaracasTodayIso();
+      const [profSnap, closedConfig] = await Promise.all([
+        adminDb.collection('credit_profiles').doc(uid).get(),
+        getGymClosedConfig(adminDb),
+      ]);
+      const prof = profSnap.exists ? profSnap.data() : null;
+      const m = prof?.membership || null;
+      const snapshot = recomputeMembershipFromHistory({
+        membership: m,
+        serverTodayCaracas,
+        config: closedConfig,
+      });
+      res.json({
+        snapshot,
+        adjustments: Array.isArray(m?.adjustments) ? m.adjustments.slice(-10).reverse() : [],
+        serverNowIso: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error consultando membresía.' });
+    }
+  });
+
+  // Closed days calendar config (owner edits; authenticated reads)
+  router.get('/memberships/closed-calendar', async (req, res) => {
+    try {
+      const { adminDb } = resolveServices();
+      const serverTodayCaracas = formatCaracasTodayIso();
+      const year = Number(req.query.year || serverTodayCaracas.slice(0, 4)) || 2027;
+      const config = await getGymClosedConfig(adminDb);
+      res.json({
+        serverTodayCaracas,
+        year,
+        defaultClosedDates: getDefaultClosedDatesForYear(year),
+        config,
+        gymClosedToday: getClosedDayReason(serverTodayCaracas, config) !== null,
+        closedTodayReason: getClosedDayReason(serverTodayCaracas, config),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error consultando calendario.' });
+    }
+  });
+
+  router.put('/memberships/closed-calendar', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede editar los días cerrados del gimnasio.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { extraClosedDates, removedDefaultClosedDates, weeklyClosedDays } = req.body || {};
+      const cleanDateList = (arr) =>
+        Array.from(
+          new Set(
+            (Array.isArray(arr) ? arr : [])
+              .map((s) => String(s || '').trim().slice(0, 10))
+              .filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s))
+          )
+        ).sort();
+      const cleanWeekly = Array.from(
+        new Set(
+          (Array.isArray(weeklyClosedDays) ? weeklyClosedDays : [])
+            .map((n) => Number(n))
+            .filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
+        )
+      ).sort((a, b) => a - b);
+
+      const now = new Date().toISOString();
+      const nextConfig = {
+        extraClosedDates: cleanDateList(extraClosedDates),
+        removedDefaultClosedDates: cleanDateList(removedDefaultClosedDates),
+        weeklyClosedDays: cleanWeekly,
+        updatedBy: req.albaAuth.uid,
+        updatedAt: now,
+      };
+      await adminDb.collection('gym_closed_calendar').doc('default').set(nextConfig);
+      await adminDb.collection('audit_logs').doc().set({
+        actorUid: req.albaAuth.uid,
+        actorEmail: req.albaAuth.email,
+        action: 'UPDATE_GYM_CLOSED_CALENDAR',
+        targetId: 'default',
+        details: `Días especiales: ${nextConfig.extraClosedDates.length} · Semanales: [${nextConfig.weeklyClosedDays.join(',')}]`,
+        createdAt: now,
+      });
+      res.json(nextConfig);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error guardando calendario.' });
+    }
+  });
+
+  // Preview how many active clients will receive +1 day for "Cerré el gym"
+  router.get('/memberships/closure-preview', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede previsualizar cierres del gimnasio.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const dateIso = String(req.query.date || formatCaracasTodayIso()).trim().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) {
+        res.status(400).json({ error: 'Fecha inválida (use YYYY-MM-DD).' });
+        return;
+      }
+      const closureId = `CLOSURE_${dateIso}`;
+      const [closureSnap, profSnap, closedConfig] = await Promise.all([
+        adminDb.collection('gym_closures').doc(closureId).get(),
+        adminDb.collection('credit_profiles').get(),
+        getGymClosedConfig(adminDb),
+      ]);
+      const alreadyApplied = Boolean(closureSnap.exists && !closureSnap.data()?.undoneAt);
+      const affected = [];
+      for (const d of profSnap.docs) {
+        const p = d.data();
+        const m = p?.membership || null;
+        if (!m || m.plan === 'sesion') continue;
+        const alreadyHas = Array.isArray(m.adjustments) && m.adjustments.some((a) => a.id === closureId && !a.undoneAt);
+        if (alreadyHas) continue;
+        if (isMembershipActiveOnDate({ membership: m, targetDateIso: dateIso, config: closedConfig })) {
+          affected.push({
+            uid: d.id,
+            fullName: p.customerName || d.id,
+            plan: m.plan,
+          });
+        }
+      }
+      res.json({
+        date: dateIso,
+        closureId,
+        alreadyApplied,
+        affectedCount: affected.length,
+        sample: affected.slice(0, 10),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error calculando vista previa.' });
+    }
+  });
+
+  // "Cerré el gym": adds +1 open day to all active clients on `date`, idempotent per date!
+  router.post('/memberships/close-gym', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede registrar un cierre del gimnasio.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const dateIso = String(req.body?.date || formatCaracasTodayIso()).trim().slice(0, 10);
+      const reason = String(req.body?.reason || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) {
+        res.status(400).json({ error: 'Fecha inválida (use YYYY-MM-DD).' });
+        return;
+      }
+      if (reason.length < 3) {
+        res.status(400).json({ error: 'Indica el motivo del cierre (mínimo 3 caracteres).' });
+        return;
+      }
+
+      const closureId = `CLOSURE_${dateIso}`;
+      const closureRef = adminDb.collection('gym_closures').doc(closureId);
+      const existingClosure = await closureRef.get();
+      if (existingClosure.exists && !existingClosure.data()?.undoneAt) {
+        res.status(409).json({
+          error: `La fecha ${dateIso} ya fue registrada como cierre anteriormente. No se puede sumar dos veces.`,
+          closure: existingClosure.data(),
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const serverTodayCaracas = formatCaracasTodayIso();
+      const [profSnap, closedConfig] = await Promise.all([
+        adminDb.collection('credit_profiles').get(),
+        getGymClosedConfig(adminDb),
+      ]);
+
+      const affectedUids = [];
+      for (const d of profSnap.docs) {
+        const p = d.data();
+        const m = p?.membership || null;
+        if (!m || m.plan === 'sesion') continue;
+        if (!isMembershipActiveOnDate({ membership: m, targetDateIso: dateIso, config: closedConfig })) continue;
+
+        const existingAdjs = Array.isArray(m.adjustments) ? [...m.adjustments] : [];
+        if (existingAdjs.some((a) => a.id === closureId && !a.undoneAt)) continue;
+
+        const nextAdjs = [
+          ...existingAdjs.filter((a) => a.id !== closureId),
+          {
+            id: closureId,
+            kind: 'gym_closure',
+            deltaDays: 1,
+            referenceDate: dateIso,
+            reason,
+            actorUid: req.albaAuth.uid,
+            actorEmail: req.albaAuth.email || OWNER_EMAIL,
+            createdAt: now,
+            undoneAt: null,
+            undoneBy: null,
+          },
+        ];
+
+        const draftMem = { ...m, adjustments: nextAdjs, updatedAt: now };
+        const nextSnap = recomputeMembershipFromHistory({
+          membership: draftMem,
+          serverTodayCaracas,
+          config: closedConfig,
+        });
+        draftMem.endDate = nextSnap.endDate || m.endDate;
+        draftMem.totalDays = nextSnap.totalOpenDays;
+        draftMem.status = nextSnap.status === 'activa' ? 'activa' : 'vencida';
+
+        await adminDb.collection('credit_profiles').doc(d.id).update({
+          membership: draftMem,
+          lastReviewedAt: now,
+        });
+
+        await adminDb.collection('notifications').doc(`NOTIF_${closureId}_${d.id}`).set({
+          recipientUid: d.id,
+          title: 'Se sumó +1 día a tu membresía',
+          body: `Por cierre del gimnasio el ${dateIso} (${reason}), extendimos tu membresía 1 día sin costo. Nueva fecha fin: ${draftMem.endDate}.`,
+          category: 'membresia_ajuste',
+          read: false,
+          createdAt: now,
+        });
+
+        affectedUids.push(d.id);
+      }
+
+      const closureDoc = {
+        id: closureId,
+        date: dateIso,
+        reason,
+        affectedCount: affectedUids.length,
+        affectedUids,
+        actorUid: req.albaAuth.uid,
+        actorEmail: req.albaAuth.email || OWNER_EMAIL,
+        createdAt: now,
+        undoneAt: null,
+        undoneBy: null,
+      };
+      await closureRef.set(closureDoc);
+
+      await adminDb.collection('audit_logs').doc().set({
+        actorUid: req.albaAuth.uid,
+        actorEmail: req.albaAuth.email,
+        action: 'GYM_CLOSURE_ADD_DAY',
+        targetId: closureId,
+        details: `Cierre ${dateIso} (${reason}) · +1 día sumado a ${affectedUids.length} clientes activos`,
+        createdAt: now,
+      });
+
+      res.status(201).json(closureDoc);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error aplicando cierre del gym.' });
+    }
+  });
+
+  // Undo "Cerré el gym" for a given date
+  router.post('/memberships/close-gym/:date/undo', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede deshacer un cierre.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const dateIso = String(req.params.date || '').trim().slice(0, 10);
+      const closureId = `CLOSURE_${dateIso}`;
+      const closureRef = adminDb.collection('gym_closures').doc(closureId);
+      const closureSnap = await closureRef.get();
+      if (!closureSnap.exists) {
+        res.status(404).json({ error: 'Cierre no encontrado.' });
+        return;
+      }
+      const closure = closureSnap.data();
+      if (closure.undoneAt) {
+        res.status(409).json({ error: 'Este cierre ya fue deshecho anteriormente.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const serverTodayCaracas = formatCaracasTodayIso();
+      const closedConfig = await getGymClosedConfig(adminDb);
+      const uids = Array.isArray(closure.affectedUids) ? closure.affectedUids : [];
+      let revertedCount = 0;
+
+      for (const uid of uids) {
+        const pRef = adminDb.collection('credit_profiles').doc(uid);
+        const pSnap = await pRef.get();
+        if (!pSnap.exists) continue;
+        const p = pSnap.data();
+        const m = p?.membership;
+        if (!m || !Array.isArray(m.adjustments)) continue;
+
+        let changed = false;
+        const nextAdjs = m.adjustments.map((a) => {
+          if (a.id === closureId && !a.undoneAt) {
+            changed = true;
+            return { ...a, undoneAt: now, undoneBy: req.albaAuth.uid };
+          }
+          return a;
+        });
+        if (!changed) continue;
+
+        const draftMem = { ...m, adjustments: nextAdjs, updatedAt: now };
+        const nextSnap = recomputeMembershipFromHistory({
+          membership: draftMem,
+          serverTodayCaracas,
+          config: closedConfig,
+        });
+        draftMem.endDate = nextSnap.endDate || m.endDate;
+        draftMem.totalDays = nextSnap.totalOpenDays;
+        draftMem.status = nextSnap.status === 'activa' ? 'activa' : 'vencida';
+
+        await pRef.update({ membership: draftMem, lastReviewedAt: now });
+        revertedCount += 1;
+      }
+
+      await closureRef.update({
+        undoneAt: now,
+        undoneBy: req.albaAuth.uid,
+      });
+
+      await adminDb.collection('audit_logs').doc().set({
+        actorUid: req.albaAuth.uid,
+        actorEmail: req.albaAuth.email,
+        action: 'GYM_CLOSURE_UNDO',
+        targetId: closureId,
+        details: `Deshecho cierre ${dateIso} · revertido en ${revertedCount} clientes`,
+        createdAt: now,
+      });
+
+      res.json({ undone: true, date: dateIso, revertedCount });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error deshaciendo cierre.' });
+    }
+  });
+
+  // List recent gym closures for Admin "Deshacer"
+  router.get('/memberships/closures', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede consultar el historial de cierres.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const snap = await adminDb.collection('gym_closures').get();
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+        .slice(0, 25);
+      res.json({ items: list });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error listando cierres.' });
+    }
+  });
+
+  // Owner per-client "+1 día" / "-1 día" manual adjustment with mandatory reason
+  router.post('/memberships/:customerId/adjust', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede ajustar días manualmente.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { customerId } = req.params;
+      const deltaDays = Math.trunc(Number(req.body?.deltaDays || 0));
+      const reason = String(req.body?.reason || '').trim();
+      if (deltaDays === 0 || Math.abs(deltaDays) > 30) {
+        res.status(400).json({ error: 'Indica un ajuste válido (ej. +1 o -1 día).' });
+        return;
+      }
+      if (reason.length < 3) {
+        res.status(400).json({ error: 'El motivo es obligatorio (mínimo 3 caracteres).' });
+        return;
+      }
+
+      const closedConfig = await getGymClosedConfig(adminDb);
+      const serverTodayCaracas = formatCaracasTodayIso();
+      const now = new Date().toISOString();
+
+      const out = await adminDb.runTransaction(async (tx) => {
+        const profRef = adminDb.collection('credit_profiles').doc(customerId);
+        const profSnap = await tx.get(profRef);
+        if (!profSnap.exists) throw new Error('Perfil de cliente no encontrado.');
+        const p = profSnap.data();
+        const m = p?.membership;
+        if (!m || m.plan === 'sesion') {
+          throw new Error('Este cliente no tiene una membresía por días activa o editable.');
+        }
+
+        const adjId = `ADJ_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        const adjRecord = {
+          id: adjId,
+          kind: 'manual_owner',
+          deltaDays,
+          referenceDate: serverTodayCaracas,
+          reason,
+          actorUid: req.albaAuth.uid,
+          actorEmail: req.albaAuth.email || OWNER_EMAIL,
+          createdAt: now,
+          undoneAt: null,
+          undoneBy: null,
+        };
+        const nextAdjs = [...(Array.isArray(m.adjustments) ? m.adjustments : []), adjRecord];
+        const draftMem = { ...m, adjustments: nextAdjs, updatedAt: now };
+        const nextSnap = recomputeMembershipFromHistory({
+          membership: draftMem,
+          serverTodayCaracas,
+          config: closedConfig,
+        });
+        draftMem.endDate = nextSnap.endDate || m.endDate;
+        draftMem.totalDays = nextSnap.totalOpenDays;
+        draftMem.status = nextSnap.status === 'activa' ? 'activa' : 'vencida';
+
+        tx.update(profRef, { membership: draftMem, lastReviewedAt: now });
+        tx.set(adminDb.collection('audit_logs').doc(), {
+          actorUid: req.albaAuth.uid,
+          actorEmail: req.albaAuth.email,
+          action: 'MANUAL_MEMBERSHIP_ADJUST',
+          targetId: customerId,
+          details: `${deltaDays > 0 ? `+${deltaDays}` : deltaDays} día(s) · Motivo: ${reason} · Nueva fecha fin: ${draftMem.endDate}`,
+          createdAt: now,
+        });
+        if (deltaDays > 0) {
+          tx.set(adminDb.collection('notifications').doc(), {
+            recipientUid: customerId,
+            title: `Se sumó +${deltaDays} día${deltaDays === 1 ? '' : 's'} a tu membresía`,
+            body: `${reason}. Nueva fecha fin: ${draftMem.endDate}.`,
+            category: 'membresia_ajuste',
+            read: false,
+            createdAt: now,
+          });
+        }
+        return { adjustment: adjRecord, snapshot: nextSnap };
+      });
+
+      res.status(201).json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error ajustando días.' });
+    }
+  });
+
+  // Owner per-client adjustment & activation history
+  router.get('/memberships/:customerId/history', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede ver el historial de ajustes.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const { customerId } = req.params;
+      const serverTodayCaracas = formatCaracasTodayIso();
+      const [profSnap, closedConfig] = await Promise.all([
+        adminDb.collection('credit_profiles').doc(customerId).get(),
+        getGymClosedConfig(adminDb),
+      ]);
+      const p = profSnap.exists ? profSnap.data() : null;
+      const m = p?.membership || null;
+      const snapshot = recomputeMembershipFromHistory({
+        membership: m,
+        serverTodayCaracas,
+        config: closedConfig,
+      });
+      res.json({
+        customerId,
+        snapshot,
+        adjustments: Array.isArray(m?.adjustments) ? [...m.adjustments].reverse() : [],
+        activations: Array.isArray(m?.activations) ? [...m.activations].reverse() : [],
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error consultando historial.' });
+    }
+  });
+
+  // Dry-run recalculation preview of existing active memberships (NEVER takes days away)
+  router.get('/memberships/recalculate-preview', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede ejecutar la vista previa de recálculo.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const serverTodayCaracas = formatCaracasTodayIso();
+      const [profSnap, closedConfig] = await Promise.all([
+        adminDb.collection('credit_profiles').get(),
+        getGymClosedConfig(adminDb),
+      ]);
+
+      const items = [];
+      for (const d of profSnap.docs) {
+        const p = d.data();
+        const m = p?.membership || null;
+        if (!m || m.plan === 'sesion' || !m.startDate) continue;
+        const oldEnd = m.endDate || null;
+        const oldDaysLeft = oldEnd ? Math.max(0, diffIsoDaysServer(serverTodayCaracas, oldEnd)) : 0;
+        if (oldEnd && oldEnd < serverTodayCaracas) continue; // only active memberships
+
+        // Preserve floor so we NEVER take days away from any existing client
+        const draft = {
+          ...m,
+          preservedFloorEndDate: oldEnd && (!m.preservedFloorEndDate || oldEnd > m.preservedFloorEndDate)
+            ? oldEnd
+            : m.preservedFloorEndDate || oldEnd,
+        };
+        const snap = recomputeMembershipFromHistory({
+          membership: draft,
+          serverTodayCaracas,
+          config: closedConfig,
+        });
+        const newEnd = snap.endDate && oldEnd && snap.endDate < oldEnd ? oldEnd : snap.endDate;
+        items.push({
+          uid: d.id,
+          fullName: p.customerName || d.id,
+          plan: m.plan,
+          startDate: m.startDate,
+          before: { endDate: oldEnd, daysLeft: oldDaysLeft },
+          after: { endDate: newEnd, daysLeft: snap.daysLeft },
+          gainedDays: newEnd && oldEnd ? Math.max(0, diffIsoDaysServer(oldEnd, newEnd)) : 0,
+        });
+      }
+
+      res.json({
+        serverTodayCaracas,
+        totalActive: items.length,
+        changedCount: items.filter((i) => i.before.endDate !== i.after.endDate).length,
+        items,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error generando vista previa.' });
+    }
+  });
+
+  // Apply recalculation ONLY after explicit owner approval (never reduces any endDate)
+  router.post('/memberships/recalculate-apply', async (req, res) => {
+    if (req.albaAuth.role !== 'owner') {
+      res.status(403).json({ error: 'Solo el dueño puede aplicar el recálculo.' });
+      return;
+    }
+    try {
+      const { adminDb } = resolveServices();
+      const serverTodayCaracas = formatCaracasTodayIso();
+      const now = new Date().toISOString();
+      const [profSnap, closedConfig] = await Promise.all([
+        adminDb.collection('credit_profiles').get(),
+        getGymClosedConfig(adminDb),
+      ]);
+
+      let updated = 0;
+      for (const d of profSnap.docs) {
+        const p = d.data();
+        const m = p?.membership || null;
+        if (!m || m.plan === 'sesion' || !m.startDate) continue;
+        const oldEnd = m.endDate || null;
+        if (oldEnd && oldEnd < serverTodayCaracas) continue;
+
+        const floorEnd = oldEnd && (!m.preservedFloorEndDate || oldEnd > m.preservedFloorEndDate)
+          ? oldEnd
+          : m.preservedFloorEndDate || oldEnd;
+        const draft = { ...m, preservedFloorEndDate: floorEnd, updatedAt: now };
+        const snap = recomputeMembershipFromHistory({
+          membership: draft,
+          serverTodayCaracas,
+          config: closedConfig,
+        });
+        const safeEnd = snap.endDate && floorEnd && snap.endDate < floorEnd ? floorEnd : snap.endDate;
+        draft.endDate = safeEnd || oldEnd;
+        draft.totalDays = snap.totalOpenDays;
+        draft.status = snap.status === 'activa' ? 'activa' : 'vencida';
+
+        await adminDb.collection('credit_profiles').doc(d.id).update({
+          membership: draft,
+          lastReviewedAt: now,
+        });
+        updated += 1;
+      }
+
+      await adminDb.collection('audit_logs').doc().set({
+        actorUid: req.albaAuth.uid,
+        actorEmail: req.albaAuth.email,
+        action: 'MEMBERSHIPS_RECALCULATE_APPLY',
+        targetId: 'bulk',
+        details: `Recálculo aprobado por dueño aplicado a ${updated} membresías activas (sin quitar días a nadie)`,
+        createdAt: now,
+      });
+
+      res.json({ applied: true, updated, serverTodayCaracas });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error aplicando recálculo.' });
+    }
+  });
+
   // Admin Summary: 4 counters (Activos, Vencen en 3 días, Vencidos, Con deuda)
   router.get('/memberships/admin-summary', async (req, res) => {
     if (req.albaAuth.role !== 'owner') {
@@ -6159,7 +6872,7 @@ export function createAlbaCreditRouter(options = {}) {
     }
     try {
       const { adminDb } = resolveServices();
-      const todayIso = caracasTodayIso();
+      const todayIso = formatCaracasTodayIso();
       const rows = await buildAdminMembershipRows(adminDb, todayIso);
       let active = 0;
       let expiringIn3Days = 0;
@@ -6192,7 +6905,7 @@ export function createAlbaCreditRouter(options = {}) {
     }
     try {
       const { adminDb } = resolveServices();
-      const todayIso = caracasTodayIso();
+      const todayIso = formatCaracasTodayIso();
       const filter = String(req.query.filter || 'all');
       const q = String(req.query.q || '').trim().toLowerCase();
       const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
@@ -6230,6 +6943,7 @@ export function createAlbaCreditRouter(options = {}) {
       const items = rows.slice(startIdx, startIdx + pageSize);
 
       res.json({
+        serverTodayCaracas: todayIso,
         page: safePage,
         pageSize,
         total,

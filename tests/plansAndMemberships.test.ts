@@ -349,12 +349,12 @@ describe('HTTP Integration: Session Check-in, Fixed Plans, and 1,000 Paginated C
           updatedAt: caracasNow.toISOString(),
         };
       } else if (i <= 550) {
-        // Expiring in 0..3 days
+        // Expiring in 1..3 open days (semana starting 5..6 days ago, skipping Jan 1)
         membership = {
-          plan: 'mensualidad',
-          startDate: fmt(-28),
-          endDate: fmt(i % 4), // 0, 1, 2, or 3 days left
-          totalDays: 30,
+          plan: 'semana',
+          startDate: fmt(-6),
+          endDate: fmt(1),
+          totalDays: 7,
           usesRemaining: 0,
           status: 'activa',
           updatedAt: caracasNow.toISOString(),

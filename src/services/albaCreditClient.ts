@@ -531,4 +531,115 @@ export const albaCreditApi = {
       }>;
     }>(`/memberships/admin-list?${qs.toString()}`);
   },
+
+  getMyMembership() {
+    return apiRequest<{
+      snapshot: import('../../shared/albaCredit/membershipEngine').ComputedMembershipSnapshot;
+      adjustments: import('../../shared/albaCredit/membershipEngine').MembershipAdjustmentRecord[];
+      serverNowIso: string;
+    }>('/memberships/me');
+  },
+
+  getClosedCalendar(year?: number) {
+    const qs = year ? `?year=${year}` : '';
+    return apiRequest<{
+      serverTodayCaracas: string;
+      year: number;
+      defaultClosedDates: Record<string, string>;
+      config: import('../../shared/albaCredit/membershipEngine').GymClosedCalendarConfig;
+      gymClosedToday: boolean;
+      closedTodayReason: string | null;
+    }>(`/memberships/closed-calendar${qs}`);
+  },
+
+  updateClosedCalendar(payload: import('../../shared/albaCredit/membershipEngine').GymClosedCalendarConfig) {
+    return apiRequest<import('../../shared/albaCredit/membershipEngine').GymClosedCalendarConfig>(
+      '/memberships/closed-calendar',
+      { method: 'PUT', body: JSON.stringify(payload) }
+    );
+  },
+
+  previewGymClosure(dateIso: string) {
+    return apiRequest<{
+      date: string;
+      closureId: string;
+      alreadyApplied: boolean;
+      affectedCount: number;
+      sample: Array<{ uid: string; fullName: string; plan: string }>;
+    }>(`/memberships/closure-preview?date=${encodeURIComponent(dateIso)}`);
+  },
+
+  closeGymForDate(payload: { date: string; reason: string }) {
+    return apiRequest<{
+      id: string;
+      date: string;
+      reason: string;
+      affectedCount: number;
+      createdAt: string;
+    }>('/memberships/close-gym', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  undoGymClosure(dateIso: string) {
+    return apiRequest<{ undone: boolean; date: string; revertedCount: number }>(
+      `/memberships/close-gym/${encodeURIComponent(dateIso)}/undo`,
+      { method: 'POST' }
+    );
+  },
+
+  listGymClosures() {
+    return apiRequest<{
+      items: Array<{
+        id: string;
+        date: string;
+        reason: string;
+        affectedCount: number;
+        actorEmail: string;
+        createdAt: string;
+        undoneAt?: string | null;
+      }>;
+    }>('/memberships/closures');
+  },
+
+  adjustClientMembershipDays(customerId: string, payload: { deltaDays: number; reason: string }) {
+    return apiRequest<{
+      adjustment: import('../../shared/albaCredit/membershipEngine').MembershipAdjustmentRecord;
+      snapshot: import('../../shared/albaCredit/membershipEngine').ComputedMembershipSnapshot;
+    }>(`/memberships/${encodeURIComponent(customerId)}/adjust`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getClientMembershipHistory(customerId: string) {
+    return apiRequest<{
+      customerId: string;
+      snapshot: import('../../shared/albaCredit/membershipEngine').ComputedMembershipSnapshot;
+      adjustments: import('../../shared/albaCredit/membershipEngine').MembershipAdjustmentRecord[];
+      activations: import('../../shared/albaCredit/membershipEngine').MembershipActivationRecord[];
+    }>(`/memberships/${encodeURIComponent(customerId)}/history`);
+  },
+
+  previewMembershipRecalculate() {
+    return apiRequest<{
+      serverTodayCaracas: string;
+      totalActive: number;
+      changedCount: number;
+      items: Array<{
+        uid: string;
+        fullName: string;
+        plan: string;
+        startDate: string;
+        before: { endDate: string | null; daysLeft: number };
+        after: { endDate: string | null; daysLeft: number };
+        gainedDays: number;
+      }>;
+    }>('/memberships/recalculate-preview');
+  },
+
+  applyMembershipRecalculate() {
+    return apiRequest<{ applied: boolean; updated: number; serverTodayCaracas: string }>(
+      '/memberships/recalculate-apply',
+      { method: 'POST' }
+    );
+  },
 };
